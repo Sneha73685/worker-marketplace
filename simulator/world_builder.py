@@ -11,20 +11,24 @@ Owns the root world_seed and derives every generation stage's RNG stream via
 a fixed named spawn_key (canonical-architecture.md Section 26) -- never a
 shared sequential stream.
 
-Full orchestration is still deferred. M1-A added compute_world_id, the
-world-identity helper (Section 25). M1-B added sample_join_times, the timing
-helper worker_gen.py/customer_gen.py use for observable joined_at. M1-C adds
-no new helper here -- task_gen.py reuses WORLD_START directly (see its
-_sample_posted_at) to keep task postings on the same timeline as worker/
-customer joins, rather than introducing a second temporal system. Neither
-helper imports worker_gen/customer_gen/task_gen, so no import cycle exists
-yet; a future orchestrator that calls into those modules from this one
-should do so with a local (function-scope) import if it also wants to keep
-exposing these helpers at module scope.
+M1-A added compute_world_id, the world-identity helper (Section 25). M1-B
+added sample_join_times, the timing helper worker_gen.py/customer_gen.py use
+for observable joined_at. M1-C reused WORLD_START directly in task_gen.py's
+_sample_posted_at rather than adding a new helper here. M1-D completes M1's
+canonical scope (Section 30's M1 row: "Hidden+observable generation,
+world_meta, split.parquet") with compute_split_assignment, build_world_meta,
+and build_world -- the orchestration function that finally ties every M1-A/
+B/C generation function together in Section 8's order and persists
+everything, including the two artifacts only a full build can produce.
+Candidate filtering onward (Section 8's remaining stages) is not implemented
+here or called from here -- that is M2+.
 """
 
 import hashlib
 import json
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -74,3 +78,195 @@ def compute_world_id(world_seed: int, world_config: dict, taxonomy: dict, zones:
     canonical = json.dumps(payload, sort_keys=True, default=str)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return digest[:16]
+
+
+# ---------------------------------------------------------------------------
+# Split assignment (canonical-architecture.md Sections 5, 20)
+# ---------------------------------------------------------------------------
+
+# The temporal 60/20/20 split fractions are the one part of split.parquet
+# Section 20 gives an exact number for; "random_debug" is named there only
+# as "a distinctly-named alternate assignment for pipeline sanity-checks
+# only" with no generation mechanics specified (is it a random 60/20/20
+# re-partition, or a single flat label for a full-dataset smoke pass?).
+# Because that mechanism is genuinely unspecified and belongs more to
+# experiments/-level split-strategy selection (out of scope this milestone),
+# compute_split_assignment implements ONLY the fully-specified temporal
+# strategy: split_name always in {train, val, test}. split_name is stored as
+# a plain string column, not a fixed enum, so adding random_debug later
+# requires no schema change.
+SPLIT_TRAIN_FRACTION = 0.6
+SPLIT_VAL_FRACTION = 0.2
+
+
+def compute_split_assignment(tasks: pd.DataFrame, world_start: pd.Timestamp = WORLD_START) -> pd.DataFrame:
+    """
+    The canonical temporal split (Section 20): sort tasks by posted_at,
+    ties broken deterministically by task_id, then assign the first 60% to
+    train, the next 20% to val, and the remaining 20% to test. Purely
+    deterministic -- no RNG namespace is consumed or needed.
+
+    Returns a DataFrame with exactly task_id, split_name, day_index
+    (Section 5), day_index being the integer number of days between
+    WORLD_START and each task's posted_at (its calendar day within the
+    generation window).
+    """
+    if len(tasks) == 0:
+        raise ValueError("compute_split_assignment: tasks is empty")
+
+    ordered = tasks[["task_id", "posted_at"]].sort_values(["posted_at", "task_id"]).reset_index(drop=True)
+    n = len(ordered)
+    train_cutoff = int(np.floor(n * SPLIT_TRAIN_FRACTION))
+    val_cutoff = int(np.floor(n * (SPLIT_TRAIN_FRACTION + SPLIT_VAL_FRACTION)))
+
+    split_name = np.empty(n, dtype=object)
+    split_name[:train_cutoff] = "train"
+    split_name[train_cutoff:val_cutoff] = "val"
+    split_name[val_cutoff:] = "test"
+
+    day_index = (ordered["posted_at"].dt.normalize() - world_start).dt.days
+
+    return pd.DataFrame({
+        "task_id": ordered["task_id"].to_numpy(),
+        "split_name": split_name,
+        "day_index": day_index.to_numpy(),
+    })
+
+
+# ---------------------------------------------------------------------------
+# World metadata (canonical-architecture.md Sections 5, 25)
+# ---------------------------------------------------------------------------
+
+def _current_git_commit(repo_root: Path = None):
+    """
+    Best-effort current git commit hash (Section 25: generation_code_commit
+    must cover the entire simulator/ package -- i.e. the whole repository
+    commit, since simulator/ is versioned with everything else). Returns
+    None if not run inside a git repository or git is unavailable --
+    provenance metadata that generation should degrade gracefully without,
+    not something worth failing a build over.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root or Path(__file__).resolve().parent.parent,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        return result.stdout.strip()
+    except Exception:
+        return None
+
+
+def build_world_meta(
+    world_seed: int,
+    world_id: str,
+    *,
+    generation_code_commit=None,
+    generation_timestamp: datetime = None,
+) -> dict:
+    """
+    world_meta.json content (Section 5): world_seed, config_hash,
+    generation_code_commit, generation_timestamp, and generation-affecting
+    dependency versions (numpy, pandas).
+
+    config_hash reuses world_id itself -- compute_world_id is the single
+    canonical world-identity formula (Section 25); this never computes a
+    second, separately-defined hash.
+    """
+    return {
+        "world_seed": world_seed,
+        "config_hash": world_id,
+        "generation_code_commit": (
+            generation_code_commit if generation_code_commit is not None else _current_git_commit()
+        ),
+        "generation_timestamp": (generation_timestamp or datetime.now(timezone.utc)).isoformat(),
+        "dependency_versions": {
+            "numpy": np.__version__,
+            "pandas": pd.__version__,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Full M1 orchestration (Section 8's worker/customer/task portion)
+# ---------------------------------------------------------------------------
+
+def build_world(
+    world_seed: int,
+    world_config: dict,
+    taxonomy: dict,
+    zones: dict,
+    *,
+    ground_truth_root="data/ground_truth",
+    observable_root="data/observable",
+    cache_root="data/cache/worlds",
+) -> dict:
+    """
+    Runs Section 8's generation order through time-ordered task generation
+    (hidden worker -> observable worker -> hidden customer -> observable
+    customer -> task generation), computes the canonical split assignment,
+    and persists every M1 table plus world_meta.json. Candidate filtering
+    onward (Section 8's remaining stages: suitability, exposure, behavior
+    cascade, persistence of interactions) is M2+ and is not called here.
+
+    world_config, taxonomy, zones are assumed already loaded/validated via
+    simulator.config_loader -- this function does not re-validate them.
+    """
+    from simulator.customer_gen import generate_observable_customers
+    from simulator.hidden_state import (
+        generate_hidden_customers,
+        generate_hidden_tasks,
+        generate_hidden_workers,
+    )
+    from simulator.persistence import (
+        write_hidden_customer_state,
+        write_hidden_task_state,
+        write_hidden_worker_state,
+        write_observable_customers,
+        write_observable_tasks,
+        write_observable_workers,
+        write_split_assignment,
+        write_world_meta,
+    )
+    from simulator.task_gen import generate_observable_tasks
+    from simulator.worker_gen import generate_observable_workers
+
+    world_id = compute_world_id(world_seed, world_config, taxonomy, zones)
+
+    hidden_workers = generate_hidden_workers(world_seed, world_config["n_workers"], taxonomy)
+    observable_workers = generate_observable_workers(hidden_workers, world_seed, taxonomy, zones, world_config)
+
+    hidden_customers = generate_hidden_customers(world_seed, world_config["n_customers"])
+    observable_customers = generate_observable_customers(hidden_customers, world_seed, zones, world_config)
+
+    hidden_tasks = generate_hidden_tasks(world_seed, world_config["n_tasks"], taxonomy)
+    observable_tasks = generate_observable_tasks(
+        hidden_tasks, world_seed, taxonomy, observable_customers, world_config
+    )
+
+    split_assignment = compute_split_assignment(observable_tasks)
+    meta = build_world_meta(world_seed, world_id)
+
+    write_hidden_worker_state(hidden_workers, world_id, ground_truth_root=ground_truth_root)
+    write_observable_workers(observable_workers, world_id, observable_root=observable_root)
+    write_hidden_customer_state(hidden_customers, world_id, ground_truth_root=ground_truth_root)
+    write_observable_customers(observable_customers, world_id, observable_root=observable_root)
+    write_hidden_task_state(hidden_tasks, world_id, ground_truth_root=ground_truth_root)
+    write_observable_tasks(observable_tasks, world_id, observable_root=observable_root)
+    write_split_assignment(split_assignment, world_id, observable_root=observable_root)
+    write_world_meta(meta, world_id, cache_root=cache_root)
+
+    return {
+        "world_id": world_id,
+        "hidden_workers": hidden_workers,
+        "observable_workers": observable_workers,
+        "hidden_customers": hidden_customers,
+        "observable_customers": observable_customers,
+        "hidden_tasks": hidden_tasks,
+        "observable_tasks": observable_tasks,
+        "split_assignment": split_assignment,
+        "world_meta": meta,
+    }

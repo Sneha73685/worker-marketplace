@@ -18,6 +18,7 @@ Parquet library/version differences can change file bytes without changing
 logical content. The helpers below implement that canonicalization step.
 """
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -217,3 +218,60 @@ def write_hidden_task_state(
 def read_hidden_task_state(world_id: str, ground_truth_root="data/ground_truth") -> pd.DataFrame:
     """Read data/ground_truth/<world_id>/hidden_task_state.parquet."""
     return pd.read_parquet(hidden_task_state_path(world_id, ground_truth_root))
+
+
+# ---------------------------------------------------------------------------
+# M1-D: split assignment (observable) and world metadata (cache/provenance).
+# These complete M1's canonical scope (Section 30's M1 row: "Hidden+
+# observable generation, world_meta, split.parquet"). No later-milestone
+# table (interactions, suitability, ...) is added here.
+# ---------------------------------------------------------------------------
+
+SPLIT_ASSIGNMENT_FILENAME = "split.parquet"
+
+
+def split_assignment_path(world_id: str, observable_root="data/observable") -> Path:
+    return Path(observable_root) / world_id / SPLIT_ASSIGNMENT_FILENAME
+
+
+def write_split_assignment(
+    df: pd.DataFrame, world_id: str, observable_root="data/observable"
+) -> Path:
+    """Write to data/observable/<world_id>/split.parquet."""
+    path = split_assignment_path(world_id, observable_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False)
+    return path
+
+
+def read_split_assignment(world_id: str, observable_root="data/observable") -> pd.DataFrame:
+    """Read data/observable/<world_id>/split.parquet."""
+    return pd.read_parquet(split_assignment_path(world_id, observable_root))
+
+
+WORLD_META_FILENAME = "world_meta.json"
+
+
+def world_meta_path(world_id: str, cache_root="data/cache/worlds") -> Path:
+    return Path(cache_root) / world_id / WORLD_META_FILENAME
+
+
+def write_world_meta(meta: dict, world_id: str, cache_root="data/cache/worlds") -> Path:
+    """
+    Write to data/cache/worlds/<world_id>/world_meta.json -- the repository's
+    existing data/cache/worlds/ root (canonical-architecture.md Section 3),
+    matching Section 25's framing of world_meta.json as cache-validity
+    provenance rather than a generated data table.
+    """
+    path = world_meta_path(world_id, cache_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as f:
+        json.dump(meta, f, indent=2, sort_keys=True)
+    return path
+
+
+def read_world_meta(world_id: str, cache_root="data/cache/worlds") -> dict:
+    """Read data/cache/worlds/<world_id>/world_meta.json."""
+    path = world_meta_path(world_id, cache_root)
+    with path.open("r") as f:
+        return json.load(f)
