@@ -1,0 +1,111 @@
+# Static service/skill taxonomy config.
+# Grounded in India's NSDC Sector Skill Council Qualification Pack (QP-NOS) structure,
+# per taxonomy-design.md -- NOT a literal import of any external standard.
+# Read by simulator/ (generation) and features/ (category-match, bridge eligibility).
+# This file, unlike world/model/experiment configs, is committed static reference data.
+
+categories:
+  - category_id: plumbing
+  - category_id: electrical
+  - category_id: carpentry
+  - category_id: appliance_repair
+  - category_id: cleaning
+  - category_id: painting
+
+# ~25-30 domain-specific sub-skills, 4-6 per category, anchored to the ~5-unit NOS granularity.
+sub_skills:
+  - { skill_id: plumbing_pipe_fitting,        category_id: plumbing }
+  - { skill_id: plumbing_drainage,            category_id: plumbing }
+  - { skill_id: plumbing_fixture_install,     category_id: plumbing }
+  - { skill_id: plumbing_leak_repair,         category_id: plumbing }
+  - { skill_id: plumbing_water_heater,        category_id: plumbing }
+
+  - { skill_id: electrical_wiring,            category_id: electrical }
+  - { skill_id: electrical_switchboard,       category_id: electrical }
+  - { skill_id: electrical_fault_finding,     category_id: electrical }
+  - { skill_id: electrical_fan_ac_install,    category_id: electrical }
+  - { skill_id: electrical_lighting,          category_id: electrical }
+
+  - { skill_id: carpentry_furniture_repair,   category_id: carpentry }
+  - { skill_id: carpentry_door_window,        category_id: carpentry }
+  - { skill_id: carpentry_custom_fitting,     category_id: carpentry }
+  - { skill_id: carpentry_polish_finish,      category_id: carpentry }
+
+  - { skill_id: appliance_washing_machine,    category_id: appliance_repair }
+  - { skill_id: appliance_refrigerator,       category_id: appliance_repair }
+  - { skill_id: appliance_microwave,          category_id: appliance_repair }
+  - { skill_id: appliance_fault_diagnosis,    category_id: appliance_repair }
+  - { skill_id: appliance_motor_repair,       category_id: appliance_repair }
+
+  - { skill_id: cleaning_deep_clean,          category_id: cleaning }
+  - { skill_id: cleaning_kitchen_bathroom,    category_id: cleaning }
+  - { skill_id: cleaning_sofa_upholstery,     category_id: cleaning }
+  - { skill_id: cleaning_post_construction,   category_id: cleaning }
+
+  - { skill_id: painting_interior_wall,       category_id: painting }
+  - { skill_id: painting_exterior_wall,       category_id: painting }
+  - { skill_id: painting_surface_prep,        category_id: painting }
+  - { skill_id: painting_waterproofing,       category_id: painting }
+
+# Shared crosscutting skills -- feed the reliability trait, NOT specialization-match.
+crosscutting_skills:
+  - { skill_id: crosscutting_professionalism }
+  - { skill_id: crosscutting_safety }
+  - { skill_id: crosscutting_communication }
+
+# Deliberately sparse cross-category bridge skills (2-4 total), representing real overlaps.
+# grants_categories: which categories a worker declaring this skill becomes eligible for,
+# in addition to their own declared_category (see canonical-architecture.md Section 9).
+bridge_skills:
+  - skill_id: bridge_basic_electrical_fault_finding
+    grants_categories: [electrical, appliance_repair]
+  - skill_id: bridge_basic_plumbing_fixture_work
+    grants_categories: [plumbing, carpentry]
+  - skill_id: bridge_general_handyman
+    grants_categories: [carpentry, painting]
+
+# Task types authored separately from any occupational standard (customer phrasing != worker
+# competence). Each is a weighted many-to-many mapping onto skills, plus a difficulty tag and
+# a symptom-vs-service phrasing bank reference. Phrasing bank CONTENT (the actual template
+# strings) is a data-generation-strategy concern for M1+, not M0 -- only the reference
+# structure is declared here.
+task_types:
+  - task_type_id: leaking_pipe
+    category_weights: { plumbing: 1.0 }
+    difficulty_tag: medium
+    phrasing_bank: { symptom_key: leaking_pipe_symptom, service_key: leaking_pipe_service }
+
+  - task_type_id: water_heater_install
+    category_weights: { plumbing: 1.0 }
+    difficulty_tag: high
+    phrasing_bank: { symptom_key: water_heater_symptom, service_key: water_heater_service }
+
+  - task_type_id: switchboard_fault
+    category_weights: { electrical: 1.0 }
+    difficulty_tag: medium
+    phrasing_bank: { symptom_key: switchboard_symptom, service_key: switchboard_service }
+
+  - task_type_id: fan_not_working
+    category_weights: { electrical: 0.7, appliance_repair: 0.3 }
+    difficulty_tag: low
+    phrasing_bank: { symptom_key: fan_not_working_symptom, service_key: fan_not_working_service }
+
+  - task_type_id: furniture_repair
+    category_weights: { carpentry: 1.0 }
+    difficulty_tag: low
+    phrasing_bank: { symptom_key: furniture_repair_symptom, service_key: furniture_repair_service }
+
+  - task_type_id: washing_machine_not_draining
+    category_weights: { appliance_repair: 1.0 }
+    difficulty_tag: medium
+    phrasing_bank: { symptom_key: wm_drain_symptom, service_key: wm_drain_service }
+
+  - task_type_id: full_home_deep_clean
+    category_weights: { cleaning: 1.0 }
+    difficulty_tag: low
+    phrasing_bank: { symptom_key: deep_clean_symptom, service_key: deep_clean_service }
+
+  - task_type_id: interior_wall_painting
+    category_weights: { painting: 1.0 }
+    difficulty_tag: medium
+    phrasing_bank: { symptom_key: painting_symptom, service_key: painting_service }

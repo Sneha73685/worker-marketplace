@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+.ipynb_checkpoints/
+
+# virtual environments
+.venv/
+venv/
+env/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# logs
+*.log
+
+# generated world/experiment data -- never committed, regenerated from config+code+seed
+data/observable/*
+!data/observable/.gitkeep
+data/ground_truth/*
+!data/ground_truth/.gitkeep
+data/cache/**
+!data/cache/worlds/.gitkeep
+
+# generated per-run artifacts
+runs/*
+!runs/.gitkeep
+
+# generated (non-static) config instances -- static taxonomy.yaml/zones.yaml ARE committed;
+# world/model/experiment config *instances* placed here during later milestones are not,
+# unless explicitly added
+config/world/*
+!config/world/.gitkeep
+config/model/*
+!config/model/.gitkeep
+config/experiment/*
+!config/experiment/.gitkeep

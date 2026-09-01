@@ -1,0 +1,26 @@
+# Static zone config -- Bengaluru primary metro (geography-design.md).
+# NOT a GIS digital twin: ~15-25 hand-picked representative zones, each reduced to a
+# lat/long centroid + a coarse density tier derived from real ward-level census data.
+# Distance between zones = haversine(centroid_a, centroid_b) x detour_factor
+# (see canonical-architecture.md Section 9) -- never real road-network routing.
+# This file, unlike world/model/experiment configs, is committed static reference data.
+
+zones:
+  - { zone_id: indiranagar,        name: "Indiranagar",         lat: 12.9784, long: 77.6408, density_tier: high }
+  - { zone_id: koramangala,        name: "Koramangala",         lat: 12.9352, long: 77.6245, density_tier: high }
+  - { zone_id: jayanagar,          name: "Jayanagar",           lat: 12.9308, long: 77.5838, density_tier: high }
+  - { zone_id: malleswaram,        name: "Malleswaram",         lat: 13.0035, long: 77.5647, density_tier: high }
+  - { zone_id: basavanagudi,       name: "Basavanagudi",        lat: 12.9422, long: 77.5750, density_tier: high }
+  - { zone_id: rajajinagar,        name: "Rajajinagar",         lat: 12.9986, long: 77.5554, density_tier: high }
+  - { zone_id: hsr_layout,         name: "HSR Layout",          lat: 12.9116, long: 77.6389, density_tier: medium }
+  - { zone_id: btm_layout,         name: "BTM Layout",          lat: 12.9166, long: 77.6101, density_tier: medium }
+  - { zone_id: jp_nagar,           name: "JP Nagar",            lat: 12.9077, long: 77.5851, density_tier: medium }
+  - { zone_id: marathahalli,       name: "Marathahalli",        lat: 12.9569, long: 77.7011, density_tier: medium }
+  - { zone_id: vijayanagar,        name: "Vijayanagar",         lat: 12.9719, long: 77.5340, density_tier: medium }
+  - { zone_id: rt_nagar,           name: "RT Nagar",            lat: 13.0230, long: 77.5950, density_tier: medium }
+  - { zone_id: banashankari,       name: "Banashankari",        lat: 12.9250, long: 77.5468, density_tier: medium }
+  - { zone_id: hebbal,             name: "Hebbal",              lat: 13.0358, long: 77.5970, density_tier: medium }
+  - { zone_id: whitefield,         name: "Whitefield",          lat: 12.9698, long: 77.7500, density_tier: low }
+  - { zone_id: electronic_city,    name: "Electronic City",     lat: 12.8452, long: 77.6602, density_tier: low }
+  - { zone_id: sarjapur_road,      name: "Sarjapur Road",       lat: 12.9010, long: 77.6874, density_tier: low }
+  - { zone_id: yelahanka,          name: "Yelahanka",           lat: 13.1007, long: 77.5963, density_tier: low }
