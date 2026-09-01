@@ -12,13 +12,15 @@ a fixed named spawn_key (canonical-architecture.md Section 26) -- never a
 shared sequential stream.
 
 Full orchestration is still deferred. M1-A added compute_world_id, the
-world-identity helper (Section 25). M1-B adds sample_join_times, the one
-timing helper both worker_gen.py and customer_gen.py need for a consistent
-observable joined_at distribution -- reusable unchanged by the later
-complete builder. Neither helper imports worker_gen/customer_gen, so no
-import cycle exists yet; a future orchestrator that calls into those modules
-from this one should do so with a local (function-scope) import if it also
-wants to keep exposing these helpers at module scope.
+world-identity helper (Section 25). M1-B added sample_join_times, the timing
+helper worker_gen.py/customer_gen.py use for observable joined_at. M1-C adds
+no new helper here -- task_gen.py reuses WORLD_START directly (see its
+_sample_posted_at) to keep task postings on the same timeline as worker/
+customer joins, rather than introducing a second temporal system. Neither
+helper imports worker_gen/customer_gen/task_gen, so no import cycle exists
+yet; a future orchestrator that calls into those modules from this one
+should do so with a local (function-scope) import if it also wants to keep
+exposing these helpers at module scope.
 """
 
 import hashlib

@@ -6,9 +6,7 @@ Generates hidden latent state (canonical-architecture.md Section 5):
     bio_quality_noise (M1-A).
   - customer: customer_type, price_sensitivity, trust_sensitivity,
     comparison_thoroughness (M1-B).
-Hidden task state (true_task_type, true_requirement_vector, true_difficulty),
-also named for this module by the frozen repository tree, is deferred to a
-later M1 slice.
+  - task: true_task_type, true_requirement_vector, true_difficulty (M1-C).
 
 Nothing outside simulator/ may import this module (canonical-architecture.md
 Section 4) -- enforced by tests/test_no_leakage_imports.py. Downstream
@@ -244,4 +242,113 @@ def generate_hidden_customers(
         "price_sensitivity": price_sensitivity,
         "trust_sensitivity": trust_sensitivity,
         "comparison_thoroughness": comparison_thoroughness,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Hidden task state (canonical-architecture.md Section 5, M1-C)
+# ---------------------------------------------------------------------------
+
+# Named RNG namespace for task generation (Section 26): SeedSequence(
+# world_seed, spawn_key=(5,)). Sub-keyed per field, same rationale as the
+# worker/customer hidden namespaces above. Sub-keys 0-2 are this module's
+# (hidden-side); task_gen.py's observable emission uses 3+ under the same
+# (5,) namespace -- still one stage, sub-keyed rather than sharing a stream.
+TASK_GEN_SPAWN_KEY = (5,)
+_TASK_TYPE_KEY = (5, 0)
+_REQUIREMENT_VECTOR_KEY = (5, 1)
+_DIFFICULTY_KEY = (5, 2)
+
+# Provisional calibration (canonical-architecture.md Section 32 leaves these
+# open). Requirement-vector Dirichlet alpha: every domain sub-skill gets a
+# small floor alpha (keeps every dimension representable, Dirichlet requires
+# strictly positive alpha), plus an amount proportional to its category's
+# weight in the chosen task_type -- so the requirement vector concentrates on
+# the categories task_type actually calls for, in the same taxonomy
+# sub_skill ordering used for true_specialization_vector (directly
+# comparable later for specialization_match).
+REQUIREMENT_FLOOR_ALPHA = 0.1
+REQUIREMENT_ALPHA_SCALE = 5.0
+
+# true_difficulty: Beta(mean, concentration) keyed off the task_type's
+# taxonomy difficulty_tag (low/medium/high) -- same "typical value + noise"
+# pattern as CUSTOMER_TYPE_PROFILES above.
+DIFFICULTY_TAG_MEANS = {"low": 0.25, "medium": 0.5, "high": 0.75}
+DIFFICULTY_CONCENTRATION = 8.0
+
+HIDDEN_TASK_COLUMNS = (
+    "task_id",
+    "true_task_type",
+    "true_requirement_vector",
+    "true_difficulty",
+)
+
+
+def generate_task_ids(n_tasks: int) -> list:
+    """Deterministic task IDs, same convention as generate_worker_ids."""
+    width = max(6, len(str(n_tasks)))
+    return [f"task_{i:0{width}d}" for i in range(1, n_tasks + 1)]
+
+
+def generate_hidden_tasks(
+    world_seed: int,
+    n_tasks: int,
+    taxonomy: dict,
+    *,
+    difficulty_tag_means: dict = DIFFICULTY_TAG_MEANS,
+    difficulty_concentration: float = DIFFICULTY_CONCENTRATION,
+) -> pd.DataFrame:
+    """
+    Generate hidden task state for n_tasks tasks.
+
+    true_task_type is drawn uniformly over taxonomy.task_types; the
+    requirement vector is a Dirichlet skill-budget draw shaped by that
+    task_type's category_weights (same dimensionality/ordering as
+    true_specialization_vector -- taxonomy domain sub_skills only); true_
+    difficulty is a Beta draw centered on the task_type's difficulty_tag.
+    Uses ONLY the task-generation RNG namespace (Section 26): SeedSequence(
+    world_seed, spawn_key=(5,)).
+    """
+    if n_tasks <= 0:
+        raise ValueError("generate_hidden_tasks: n_tasks must be positive")
+
+    task_types = taxonomy.get("task_types") or []
+    if not task_types:
+        raise ValueError("generate_hidden_tasks: taxonomy has no task_types")
+    task_type_ids = [t["task_type_id"] for t in task_types]
+    category_weights_by_type = {t["task_type_id"]: (t.get("category_weights") or {}) for t in task_types}
+    difficulty_tag_by_type = {t["task_type_id"]: t.get("difficulty_tag", "medium") for t in task_types}
+
+    sub_skill_ids = _domain_sub_skill_ids(taxonomy)
+    n_dims = len(sub_skill_ids)
+    if n_dims == 0:
+        raise ValueError("generate_hidden_tasks: taxonomy has no domain sub_skills")
+    sub_skill_category_ids = [s["category_id"] for s in (taxonomy.get("sub_skills") or [])]
+
+    type_rng = _stage_rng(world_seed, _TASK_TYPE_KEY)
+    requirement_rng = _stage_rng(world_seed, _REQUIREMENT_VECTOR_KEY)
+    difficulty_rng = _stage_rng(world_seed, _DIFFICULTY_KEY)
+
+    chosen_types = type_rng.choice(task_type_ids, size=n_tasks)
+
+    requirement_vectors = []
+    difficulty = np.empty(n_tasks)
+    for i in range(n_tasks):
+        task_type = chosen_types[i]
+        weights = category_weights_by_type[task_type]
+        alpha = np.array([
+            REQUIREMENT_FLOOR_ALPHA + REQUIREMENT_ALPHA_SCALE * weights.get(cat, 0.0)
+            for cat in sub_skill_category_ids
+        ])
+        requirement_vectors.append(requirement_rng.dirichlet(alpha))
+
+        mean = difficulty_tag_means.get(difficulty_tag_by_type[task_type], 0.5)
+        mean = min(max(mean, 1e-6), 1 - 1e-6)
+        difficulty[i] = difficulty_rng.beta(mean * difficulty_concentration, (1.0 - mean) * difficulty_concentration)
+
+    return pd.DataFrame({
+        "task_id": generate_task_ids(n_tasks),
+        "true_task_type": chosen_types,
+        "true_requirement_vector": [v.tolist() for v in requirement_vectors],
+        "true_difficulty": difficulty,
     })

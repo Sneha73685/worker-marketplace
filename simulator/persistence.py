@@ -170,3 +170,50 @@ def write_observable_customers(
 def read_observable_customers(world_id: str, observable_root="data/observable") -> pd.DataFrame:
     """Read data/observable/<world_id>/customers.parquet."""
     return pd.read_parquet(observable_customers_path(world_id, observable_root))
+
+
+# ---------------------------------------------------------------------------
+# M1-C tables: observable tasks, hidden task state. split.parquet and every
+# later table (interactions, suitability, ...) are still out of scope.
+# ---------------------------------------------------------------------------
+
+OBSERVABLE_TASKS_FILENAME = "tasks.parquet"
+HIDDEN_TASK_STATE_FILENAME = "hidden_task_state.parquet"
+
+
+def observable_tasks_path(world_id: str, observable_root="data/observable") -> Path:
+    return Path(observable_root) / world_id / OBSERVABLE_TASKS_FILENAME
+
+
+def write_observable_tasks(
+    df: pd.DataFrame, world_id: str, observable_root="data/observable"
+) -> Path:
+    """Write to data/observable/<world_id>/tasks.parquet."""
+    path = observable_tasks_path(world_id, observable_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False)
+    return path
+
+
+def read_observable_tasks(world_id: str, observable_root="data/observable") -> pd.DataFrame:
+    """Read data/observable/<world_id>/tasks.parquet."""
+    return pd.read_parquet(observable_tasks_path(world_id, observable_root))
+
+
+def hidden_task_state_path(world_id: str, ground_truth_root="data/ground_truth") -> Path:
+    return Path(ground_truth_root) / world_id / HIDDEN_TASK_STATE_FILENAME
+
+
+def write_hidden_task_state(
+    df: pd.DataFrame, world_id: str, ground_truth_root="data/ground_truth"
+) -> Path:
+    """Write to data/ground_truth/<world_id>/hidden_task_state.parquet."""
+    path = hidden_task_state_path(world_id, ground_truth_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False)
+    return path
+
+
+def read_hidden_task_state(world_id: str, ground_truth_root="data/ground_truth") -> pd.DataFrame:
+    """Read data/ground_truth/<world_id>/hidden_task_state.parquet."""
+    return pd.read_parquet(hidden_task_state_path(world_id, ground_truth_root))
