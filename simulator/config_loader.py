@@ -13,6 +13,7 @@ validation is kept minimal rather than inventing a policy.
 No simulator generation logic lives here -- only configuration plumbing.
 """
 
+import math
 from pathlib import Path
 
 import yaml
@@ -272,9 +273,16 @@ def validate_model_config(cfg: dict) -> None:
         if not isinstance(weights, dict) or not weights:
             raise ConfigValidationError("model config (b1): weights mapping is required")
         for name, w in weights.items():
-            if not _is_number(w) or w < 0:
+            # Ranking Layer design pass, empirically confirmed gap: a NaN or
+            # infinite weight is a valid `float` and `nan < 0`/`inf < 0` are
+            # both False, so `w < 0` alone silently accepts either -- the
+            # `math.isfinite` check closes exactly that gap. Negative and
+            # non-numeric weights were already correctly rejected before
+            # this change and still are; zero remains valid (Section 7:
+            # "non-negative", not "positive").
+            if not _is_number(w) or w < 0 or not math.isfinite(w):
                 raise ConfigValidationError(
-                    f"model config (b1): weight {name!r} must be non-negative, got {w!r}"
+                    f"model config (b1): weight {name!r} must be a non-negative, finite number, got {w!r}"
                 )
 
     if model_type in ("m3", "m4"):

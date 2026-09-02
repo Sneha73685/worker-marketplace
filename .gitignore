@@ -40,5 +40,6 @@ config/world/*
 !config/world/.gitkeep
 config/model/*
 !config/model/.gitkeep
+!config/model/b1_weights.yaml
 config/experiment/*
 !config/experiment/.gitkeep

@@ -1,0 +1,17 @@
+# B1 hand-crafted linear-weighted baseline (canonical-architecture.md
+# Section 17). Fixed, hand-set baseline weights -- non-negative, finite
+# (simulator/config_loader.py's model_type == "b1" validation branch).
+# Loaded via simulator.config_loader.load_and_validate_model_config; the
+# "weights" mapping below is what gets passed to models.b1_weighted.B1Weighted.
+
+model_type: b1
+model_seed: 0
+
+weights:
+  distance_ratio: 1.0
+  category_match: 2.0
+  lexical_overlap: 1.0
+  years_experience: 0.25
+  price_fit: 1.0
+  verification_flag: 0.25
+  smoothed_reputation: 0.5
