@@ -303,3 +303,54 @@ def write_suitability(
 def read_suitability(world_id: str, ground_truth_root="data/ground_truth") -> pd.DataFrame:
     """Read data/ground_truth/<world_id>/suitability.parquet."""
     return pd.read_parquet(suitability_path(world_id, ground_truth_root))
+
+
+# ---------------------------------------------------------------------------
+# Interactions (observable) and hidden behavior draws (ground truth) --
+# canonical-architecture.md Section 5. One interaction row per SHOWN worker
+# (never per full W(q)); behavior draws are debug/ground-truth artifacts,
+# one row only for stages actually reached (simulator/behavior_model.py).
+# No exposure.parquet exists -- exposure is an intermediate in-memory
+# artifact consumed to produce interactions, never persisted on its own.
+# ---------------------------------------------------------------------------
+
+INTERACTIONS_FILENAME = "interactions.parquet"
+BEHAVIOR_DRAWS_FILENAME = "behavior_draws.parquet"
+
+
+def interactions_path(world_id: str, observable_root="data/observable") -> Path:
+    return Path(observable_root) / world_id / INTERACTIONS_FILENAME
+
+
+def write_interactions(
+    df: pd.DataFrame, world_id: str, observable_root="data/observable"
+) -> Path:
+    """Write to data/observable/<world_id>/interactions.parquet."""
+    path = interactions_path(world_id, observable_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False)
+    return path
+
+
+def read_interactions(world_id: str, observable_root="data/observable") -> pd.DataFrame:
+    """Read data/observable/<world_id>/interactions.parquet."""
+    return pd.read_parquet(interactions_path(world_id, observable_root))
+
+
+def behavior_draws_path(world_id: str, ground_truth_root="data/ground_truth") -> Path:
+    return Path(ground_truth_root) / world_id / BEHAVIOR_DRAWS_FILENAME
+
+
+def write_behavior_draws(
+    df: pd.DataFrame, world_id: str, ground_truth_root="data/ground_truth"
+) -> Path:
+    """Write to data/ground_truth/<world_id>/behavior_draws.parquet."""
+    path = behavior_draws_path(world_id, ground_truth_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False)
+    return path
+
+
+def read_behavior_draws(world_id: str, ground_truth_root="data/ground_truth") -> pd.DataFrame:
+    """Read data/ground_truth/<world_id>/behavior_draws.parquet."""
+    return pd.read_parquet(behavior_draws_path(world_id, ground_truth_root))

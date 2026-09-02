@@ -12,10 +12,12 @@ import pytest
 from simulator.config_loader import load_and_validate_taxonomy, load_and_validate_zones
 from simulator.hidden_state import generate_hidden_workers
 from simulator.persistence import (
+    behavior_draws_path,
     dataframes_logically_equal,
     hidden_customer_state_path,
     hidden_task_state_path,
     hidden_worker_state_path,
+    interactions_path,
     observable_customers_path,
     observable_tasks_path,
     observable_workers_path,
@@ -61,6 +63,7 @@ def make_world_config(**overrides) -> dict:
     cfg = {
         "world_seed": 800, "n_workers": 40, "n_customers": 25, "n_tasks": 150,
         "window_days": 90, "detour_factor": 1.3,
+        "exposure_top_n": 5, "baseline_policy_epsilon": 0.15,
     }
     cfg.update(overrides)
     return cfg
@@ -89,6 +92,7 @@ def test_build_world_returns_all_expected_tables(tmp_path):
         "world_id", "hidden_workers", "observable_workers", "hidden_customers",
         "observable_customers", "hidden_tasks", "observable_tasks",
         "split_assignment", "world_meta", "suitability",
+        "exposure", "interactions", "behavior_draws",
     }
     assert set(result.keys()) == expected_keys
     assert len(result["observable_workers"]) == world_config["n_workers"]
@@ -115,6 +119,8 @@ def test_build_world_persists_every_m1_artifact_to_the_correct_location(tmp_path
         split_assignment_path(world_id, roots["observable_root"]),
         world_meta_path(world_id, roots["cache_root"]),
         suitability_path(world_id, roots["ground_truth_root"]),
+        interactions_path(world_id, roots["observable_root"]),
+        behavior_draws_path(world_id, roots["ground_truth_root"]),
     ]
     for path in expected_paths:
         assert path.exists(), f"missing artifact: {path}"
@@ -159,8 +165,8 @@ def test_hidden_and_observable_artifacts_are_physically_separate(tmp_path):
     assert str(roots["observable_root"]) not in str(roots["ground_truth_root"])
     ground_truth_files = list(roots["ground_truth_root"].rglob("*.parquet"))
     observable_files = list(roots["observable_root"].rglob("*.parquet"))
-    assert len(ground_truth_files) == 4  # workers, customers, tasks hidden state, suitability
-    assert len(observable_files) == 4  # workers, customers, tasks, split
+    assert len(ground_truth_files) == 5  # workers, customers, tasks hidden state, suitability, behavior_draws
+    assert len(observable_files) == 5  # workers, customers, tasks, split, interactions
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +214,9 @@ def test_build_world_reproducible_for_same_seed_and_config(tmp_path):
         ("hidden_tasks", "task_id"), ("observable_tasks", "task_id"),
         ("split_assignment", "task_id"),
         ("suitability", ["task_id", "worker_id"]),
+        ("exposure", ["task_id", "worker_id"]),
+        ("interactions", ["task_id", "worker_id"]),
+        ("behavior_draws", ["task_id", "worker_id", "stage"]),
     ]:
         assert dataframes_logically_equal(result_a[key], result_b[key], primary_key=primary_key), key
 
@@ -264,6 +273,7 @@ def test_real_taxonomy_and_zones_end_to_end(project_root, tmp_path):
     world_config = {
         "world_seed": 950, "n_workers": 100, "n_customers": 60, "n_tasks": 500,
         "window_days": 90, "detour_factor": 1.3,
+        "exposure_top_n": 5, "baseline_policy_epsilon": 0.15,
     }
 
     result = build_world(950, world_config, taxonomy, zones, **_roots(tmp_path))
@@ -274,9 +284,29 @@ def test_real_taxonomy_and_zones_end_to_end(project_root, tmp_path):
     assert len(result["suitability"]) > 0
     assert set(result["suitability"]["task_id"]).issubset(set(result["observable_tasks"]["task_id"]))
 
+    assert len(result["interactions"]) > 0
+    assert len(result["interactions"]) == len(result["exposure"])
+    assert set(result["interactions"]["task_id"]).issubset(set(result["observable_tasks"]["task_id"]))
+    assert result["interactions"].groupby("task_id")["funnel_depth"].apply(lambda s: (s >= 3).sum() <= 1).all()
+
     joined_by_customer = result["observable_customers"].set_index("customer_id")["joined_at"]
     joined_at_for_task = result["observable_tasks"]["customer_id"].map(joined_by_customer)
     assert (result["observable_tasks"]["posted_at"] >= joined_at_for_task).all()
 
     counts = result["split_assignment"]["split_name"].value_counts(normalize=True)
     assert counts["train"] == pytest.approx(0.6, abs=0.02)
+
+
+def test_no_exposure_only_parquet_is_ever_persisted(tmp_path):
+    """Section 18 of the behavior-cascade milestone: exposure is an
+    intermediate in-memory artifact only -- no exposure.parquet file is
+    ever written, under either store root."""
+    taxonomy = make_small_taxonomy()
+    zones = make_small_zones()
+    world_config = make_world_config()
+    roots = _roots(tmp_path)
+
+    build_world(world_config["world_seed"], world_config, taxonomy, zones, **roots)
+
+    all_files = list(roots["ground_truth_root"].rglob("*.parquet")) + list(roots["observable_root"].rglob("*.parquet"))
+    assert not any("exposure" in f.name for f in all_files)

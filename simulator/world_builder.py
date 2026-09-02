@@ -16,12 +16,17 @@ added sample_join_times, the timing helper worker_gen.py/customer_gen.py use
 for observable joined_at. M1-C reused WORLD_START directly in task_gen.py's
 _sample_posted_at rather than adding a new helper here. M1-D completed M1's
 canonical scope (Section 30's M1 row) with compute_split_assignment,
-build_world_meta, and build_world. This pass extends build_world through
-candidate pool / suitability (Sections 9, 10) -- the next two stages in
-Section 8's order -- by calling simulator.candidate_filter (via
-simulator.suitability) and persisting suitability.parquet. Baseline exposure
-onward (behavior cascade, completion/rating, interaction persistence) is
-still not implemented here or called from here -- that is M2+.
+build_world_meta, and build_world. A later pass extended build_world through
+candidate pool / suitability (Sections 9, 10) by calling
+simulator.candidate_filter (via simulator.suitability) and persisting
+suitability.parquet. This pass completes Section 8's generation order:
+baseline exposure (simulator.exposure_policy, Sections 11-12) -> behavior
+cascade -> interaction log (simulator.behavior_model, Section 13) --
+finishing M2's canonical scope (Section 30's M2 row). Exposure's output is
+an intermediate in-memory artifact only (no exposure.parquet is persisted --
+Section 9: W(q)/exposure are cheap to recompute and persisting them would
+create a second source of truth); only the resulting interactions.parquet
+(observable) and behavior_draws.parquet (ground truth) are written.
 """
 
 import hashlib
@@ -205,27 +210,31 @@ def build_world(
     cache_root="data/cache/worlds",
 ) -> dict:
     """
-    Runs Section 8's generation order through candidate pool / suitability:
-    hidden worker -> observable worker -> hidden customer -> observable
-    customer -> hidden task -> observable task -> split assignment -> world
-    metadata -> candidate pool / suitability (Sections 9, 10) -- and
-    persists every resulting table. Baseline exposure onward (Section 8's
-    remaining stages: behavior cascade, completion/rating, interaction
-    persistence) is M2+ and is not called here.
+    Runs Section 8's full generation order: hidden worker -> observable
+    worker -> hidden customer -> observable customer -> hidden task ->
+    observable task -> split assignment -> world metadata -> candidate pool
+    / suitability (Sections 9, 10) -> baseline exposure (Sections 11-12) ->
+    behavior cascade / interaction log (Section 13) -- and persists every
+    canonical table. Exposure's output is consumed in-memory only (never
+    persisted as its own table).
 
     world_config, taxonomy, zones are assumed already loaded/validated via
     simulator.config_loader -- this function does not re-validate them.
     """
+    from simulator.behavior_model import generate_behavior
     from simulator.customer_gen import generate_observable_customers
+    from simulator.exposure_policy import generate_exposure
     from simulator.hidden_state import (
         generate_hidden_customers,
         generate_hidden_tasks,
         generate_hidden_workers,
     )
     from simulator.persistence import (
+        write_behavior_draws,
         write_hidden_customer_state,
         write_hidden_task_state,
         write_hidden_worker_state,
+        write_interactions,
         write_observable_customers,
         write_observable_tasks,
         write_observable_workers,
@@ -265,6 +274,28 @@ def build_world(
         world_config["detour_factor"],
     )
 
+    exposure = generate_exposure(
+        world_seed,
+        observable_tasks,
+        observable_workers,
+        taxonomy,
+        zones,
+        world_config["detour_factor"],
+        world_config["baseline_policy_epsilon"],
+        world_config["exposure_top_n"],
+    )
+
+    interactions, behavior_draws = generate_behavior(
+        world_seed,
+        observable_tasks,
+        observable_workers,
+        hidden_workers,
+        hidden_customers,
+        suitability,
+        exposure,
+        taxonomy,
+    )
+
     write_hidden_worker_state(hidden_workers, world_id, ground_truth_root=ground_truth_root)
     write_observable_workers(observable_workers, world_id, observable_root=observable_root)
     write_hidden_customer_state(hidden_customers, world_id, ground_truth_root=ground_truth_root)
@@ -274,6 +305,8 @@ def build_world(
     write_split_assignment(split_assignment, world_id, observable_root=observable_root)
     write_world_meta(meta, world_id, cache_root=cache_root)
     write_suitability(suitability, world_id, ground_truth_root=ground_truth_root)
+    write_interactions(interactions, world_id, observable_root=observable_root)
+    write_behavior_draws(behavior_draws, world_id, ground_truth_root=ground_truth_root)
 
     return {
         "world_id": world_id,
@@ -286,4 +319,7 @@ def build_world(
         "split_assignment": split_assignment,
         "world_meta": meta,
         "suitability": suitability,
+        "exposure": exposure,
+        "interactions": interactions,
+        "behavior_draws": behavior_draws,
     }
