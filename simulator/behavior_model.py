@@ -40,6 +40,41 @@ deterministic and documented (Section 14/15), never global np.random state,
 never keyed by which model produced a ranking (that distinction belongs only
 to replay's separate spawn_key=(1000, task_id) namespace, not touched here).
 
+RNG PLUMBING (approved design, RNG Plumbing Design Review): `run_cascade`'s
+`rng` parameter is a small draw-source abstraction, not a raw
+np.random.Generator directly -- it exposes exactly one method,
+`for_stage(worker_id, stage) -> np.random.Generator`, and every stochastic
+draw site below calls that before ever calling `.random()`/`.normal(...)`.
+Two implementations live in this module:
+
+  - `SequentialDrawSource` wraps the single (8,)-namespace Generator
+    `generate_behavior` owns; `for_stage` ignores its arguments and always
+    returns that same Generator -- a pure pass-through adapter that
+    preserves today's exact sequential draw ordering/values byte-for-byte
+    (proven, not merely asserted, by a golden-output regression test in
+    tests/test_behavior_model.py). This is what `generate_behavior` uses.
+
+  - `KeyedReplayDrawSource` (constructed from `world_seed` and `task_id`)
+    derives a FRESH, independent Generator per (task_id, worker_id, stage)
+    triple via SeedSequence(entropy=world_seed, spawn_key=(1000,
+    task_id_int, worker_id_int, STAGE_SEED_INDEX[stage])) -- never Python
+    hash(), never traversal order, never model identity. This is what
+    simulator/replay.py will use (not implemented here); it is what makes
+    paired counterfactual comparison across different rankings sound: a
+    worker's draw at a given stage is the same raw realization regardless
+    of what rank it is assigned or which other workers share the ranking.
+    Rank is deliberately never part of this key -- rank only ever changes a
+    rank-dependent PROBABILITY (examination_probability, view_probability),
+    never the underlying stochastic realization compared against it.
+
+Both classes cover all SIX stochastic draw points in the cascade
+(examination, view, contact, booking_decision, completion, rating) via the
+fixed, named `STAGE_SEED_INDEX` below -- not just the four
+BEHAVIOR_DRAW_STAGES that happen to produce a persisted behavior_draws row.
+`task_id`/`worker_id` are converted to ints via `_extract_id_int` (the
+zero-padded numeric-suffix convention every ID family in this codebase
+already uses), never `hash()`, never object identity.
+
 ANTI-CHEATING DISCIPLINE (Section 26 of the milestone brief): every
 suitability(S)-influenced probability (contact/booking/completion) is passed
 through a bounded logistic and then hard-clipped to [PROB_FLOOR, PROB_CEIL]
@@ -122,6 +157,108 @@ PROB_CEIL = 0.97
 def _stage_rng(world_seed: int, spawn_key: tuple) -> np.random.Generator:
     seed_seq = np.random.SeedSequence(entropy=world_seed, spawn_key=spawn_key)
     return np.random.default_rng(seed_seq)
+
+
+# ---------------------------------------------------------------------------
+# RNG plumbing: draw-source abstraction (RNG Plumbing Design Review,
+# approved). See the module docstring's "RNG PLUMBING" paragraph above for
+# the full rationale. This section adds no new probability/calibration
+# logic -- it only changes WHERE run_cascade's random numbers come from.
+# ---------------------------------------------------------------------------
+
+def _extract_id_int(id_str: str) -> int:
+    """
+    Deterministically recover the integer suffix from a canonical generated
+    ID of the form "<prefix>_<digits>" -- e.g. "worker_000001" -> 1,
+    "task_000042" -> 42 -- the zero-padded numeric-suffix convention every ID
+    family in this codebase already uses (hidden_state.generate_worker_ids /
+    generate_task_ids). Used only to build a SeedSequence spawn_key: never
+    Python hash(), never object identity, never process-specific state, so
+    the result is reproducible across processes and machines.
+
+    Fails loudly with ValueError on any id_str that doesn't match this
+    convention -- deliberately never guesses or falls back silently, since a
+    silently-wrong id-to-int mapping would corrupt reproducibility in a way
+    that could pass undetected.
+    """
+    if not isinstance(id_str, str) or "_" not in id_str:
+        raise ValueError(f"_extract_id_int: id_str must be '<prefix>_<digits>', got {id_str!r}")
+    suffix = id_str.rsplit("_", 1)[-1]
+    if not suffix.isdigit():
+        raise ValueError(f"_extract_id_int: id_str must be '<prefix>_<digits>', got {id_str!r}")
+    return int(suffix)
+
+
+# Fixed, named stage index (canonical-architecture.md Section 26's "named
+# spawn_key integers, not positional .spawn(N)" principle, applied here) --
+# covers all six stochastic draw points in run_cascade, including
+# completion/rating, which never produce a persisted behavior_draws row but
+# are stochastic draws nonetheless and must not accidentally share a stream
+# with any other stage.
+STAGE_SEED_INDEX = {
+    "examination": 0,
+    "view": 1,
+    "contact": 2,
+    "booking_decision": 3,
+    "completion": 4,
+    "rating": 5,
+}
+
+
+class SequentialDrawSource:
+    """
+    Generation-time draw source (namespace (8,)): wraps the single Generator
+    `generate_behavior` owns for the whole world-build call. `for_stage`
+    ignores worker_id/stage entirely and always returns that SAME wrapped
+    Generator -- a pure pass-through adapter. Because the call order/count
+    run_cascade makes is unchanged by this indirection, this preserves
+    today's exact sequential draw sequence and values byte-for-byte; it is
+    not a new behavior, only a new call shape.
+    """
+
+    def __init__(self, rng: np.random.Generator):
+        self._rng = rng
+
+    def for_stage(self, worker_id, stage) -> np.random.Generator:
+        return self._rng
+
+
+class KeyedReplayDrawSource:
+    """
+    Replay-time draw source (namespace (1000,)): one FRESH, independent
+    Generator per (task_id, worker_id, stage) triple, derived from
+    SeedSequence(entropy=world_seed, spawn_key=(1000, task_id_int,
+    worker_id_int, STAGE_SEED_INDEX[stage])). Constructed once per replayed
+    task from (world_seed, task_id) only -- never a model name/id/ordering,
+    so replaying the same task under different rankings is always
+    model-identity-independent (canonical-architecture.md Section 13/26).
+
+    Every for_stage() call is a fresh, self-contained derivation with no
+    shared mutable cursor between calls, so:
+      - a worker's draw at a given stage never depends on what rank it is
+        assigned, what order for_stage() happens to be called in, or which
+        other workers are present in the ranking (traversal-order-
+        independent -- the property the pre-refactor single-shared-Generator
+        design did not have, see the RNG Plumbing Design Review);
+      - a worker never reaching a stage has zero effect on any other
+        worker's or stage's draw, since there is no shared stream to shift.
+
+    Rank is deliberately never part of the key: rank only ever changes a
+    rank-dependent PROBABILITY (examination_probability, view_probability),
+    never the underlying stochastic realization it is compared against.
+    """
+
+    def __init__(self, world_seed: int, task_id: str):
+        self._world_seed = world_seed
+        self._task_id_int = _extract_id_int(task_id)
+
+    def for_stage(self, worker_id, stage) -> np.random.Generator:
+        worker_id_int = _extract_id_int(worker_id)
+        seed_seq = np.random.SeedSequence(
+            entropy=self._world_seed,
+            spawn_key=(1000, self._task_id_int, worker_id_int, STAGE_SEED_INDEX[stage]),
+        )
+        return np.random.default_rng(seed_seq)
 
 
 # ---------------------------------------------------------------------------
@@ -482,7 +619,7 @@ def _stage_offset(stage: str, rank_position: int) -> pd.Timedelta:
 # The cascade itself (Sections 3, 21, 22)
 # ---------------------------------------------------------------------------
 
-def run_cascade(shown_list: pd.DataFrame, hidden_state_bundle: dict, rng: np.random.Generator) -> dict:
+def run_cascade(shown_list: pd.DataFrame, hidden_state_bundle: dict, rng) -> dict:
     """
     Run the full behavior cascade for one task's shown workers (Section 3):
     impression -> examination -> view -> contact -> booking decision, then
@@ -510,9 +647,18 @@ def run_cascade(shown_list: pd.DataFrame, hidden_state_bundle: dict, rng: np.ran
         }
         Named "hidden_state_bundle" per Section 13's locked parameter name
         for both generation and replay call sites (see module docstring).
-    rng : np.random.Generator
-        Already derived from the canonical (8,) namespace by the caller;
-        this function never constructs its own SeedSequence.
+    rng : draw-source abstraction exposing for_stage(worker_id, stage) -> np.random.Generator
+        NOT a raw np.random.Generator directly (RNG Plumbing Design Review,
+        approved) -- either a SequentialDrawSource (generation call site,
+        wraps the canonical (8,) namespace Generator, preserves today's
+        exact sequential draw sequence) or a KeyedReplayDrawSource (replay
+        call site, namespace (1000,), one independent Generator per
+        (task_id, worker_id, stage)). run_cascade itself never constructs a
+        SeedSequence and never knows which kind of source it was given --
+        it only ever calls `rng.for_stage(worker_id, stage)` and then
+        `.random()`/`.normal(...)` on the result, at each of its six
+        stochastic draw points (examination, view, contact,
+        booking_decision, completion, rating).
 
     A worker who fails any stage does not proceed to later stages (Section
     3): examination failure -> funnel_depth 0, no further draws for that
@@ -554,7 +700,7 @@ def run_cascade(shown_list: pd.DataFrame, hidden_state_bundle: dict, rng: np.ran
         viewed_at = contacted_at = booked_at = completed_at = pd.NaT
 
         exam_p = examination_probability(rank_position, customer["comparison_thoroughness"], urgency)
-        exam_outcome = bool(rng.random() < exam_p)
+        exam_outcome = bool(rng.for_stage(worker_id, "examination").random() < exam_p)
         draws.append({
             "worker_id": worker_id, "stage": "examination", "draw_probability": exam_p,
             "outcome": exam_outcome, "customer_rule_fired": _RULE_FIRED_BY_STAGE["examination"],
@@ -562,7 +708,7 @@ def run_cascade(shown_list: pd.DataFrame, hidden_state_bundle: dict, rng: np.ran
 
         if exam_outcome:
             view_p = view_probability(wb["category_match_score"], wb["verification_flag"], wb["price_fit"], rank_position)
-            view_outcome = bool(rng.random() < view_p)
+            view_outcome = bool(rng.for_stage(worker_id, "view").random() < view_p)
             draws.append({
                 "worker_id": worker_id, "stage": "view", "draw_probability": view_p,
                 "outcome": view_outcome, "customer_rule_fired": _RULE_FIRED_BY_STAGE["view"],
@@ -576,7 +722,7 @@ def run_cascade(shown_list: pd.DataFrame, hidden_state_bundle: dict, rng: np.ran
                     wb["S"], customer["price_sensitivity"], customer["trust_sensitivity"],
                     wb["price_fit"], wb["category_match_score"], wb["verification_flag"],
                 )
-                contact_outcome = bool(rng.random() < contact_p)
+                contact_outcome = bool(rng.for_stage(worker_id, "contact").random() < contact_p)
                 draws.append({
                     "worker_id": worker_id, "stage": "contact", "draw_probability": contact_p,
                     "outcome": contact_outcome, "customer_rule_fired": _RULE_FIRED_BY_STAGE["contact"],
@@ -608,7 +754,7 @@ def run_cascade(shown_list: pd.DataFrame, hidden_state_bundle: dict, rng: np.ran
             wb["S"], customer["price_sensitivity"], customer["trust_sensitivity"],
             wb["price_fit"], wb["verification_flag"], customer["customer_type"],
         )
-        book_outcome = bool(rng.random() < book_p)
+        book_outcome = bool(rng.for_stage(worker_id, "booking_decision").random() < book_p)
         draws.append({
             "worker_id": worker_id, "stage": "booking_decision", "draw_probability": book_p,
             "outcome": book_outcome, "customer_rule_fired": _RULE_FIRED_BY_STAGE["booking_decision"],
@@ -624,12 +770,12 @@ def run_cascade(shown_list: pd.DataFrame, hidden_state_bundle: dict, rng: np.ran
         row = by_worker_id[booked_worker_id]
         wb = worker_bundles[booked_worker_id]
         complete_p = completion_probability(wb["true_reliability"], wb["S"])
-        complete_outcome = bool(rng.random() < complete_p)
+        complete_outcome = bool(rng.for_stage(booked_worker_id, "completion").random() < complete_p)
         if complete_outcome:
             row["funnel_depth"] = 4
             row["booking_outcome"] = "completed"
             row["completed_at"] = row["booked_at"] + _stage_offset("completion", row["rank_position"])
-            row["rating"] = generate_rating(wb["true_competence"], rng)
+            row["rating"] = generate_rating(wb["true_competence"], rng.for_stage(booked_worker_id, "rating"))
         else:
             row["booking_outcome"] = "not_completed"
 
@@ -725,7 +871,7 @@ def generate_behavior(
     if len(exposure) == 0:
         return pd.DataFrame(columns=INTERACTION_COLUMNS), pd.DataFrame(columns=BEHAVIOR_DRAW_COLUMNS)
 
-    rng = _stage_rng(world_seed, BEHAVIOR_SPAWN_KEY)
+    rng = SequentialDrawSource(_stage_rng(world_seed, BEHAVIOR_SPAWN_KEY))
 
     hidden_workers_idx = hidden_workers.set_index("worker_id")
     observable_workers_idx = observable_workers.set_index("worker_id")

@@ -5,6 +5,7 @@ orchestration into the canonical interactions/behavior_draws tables.
 """
 
 import ast
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -16,8 +17,12 @@ from simulator.behavior_model import (
     BEHAVIOR_DRAW_STAGES,
     BEHAVIOR_SPAWN_KEY,
     INTERACTION_COLUMNS,
+    KeyedReplayDrawSource,
     PROB_CEIL,
     PROB_FLOOR,
+    STAGE_SEED_INDEX,
+    SequentialDrawSource,
+    _extract_id_int,
     booking_probability,
     completion_probability,
     contact_probability,
@@ -32,6 +37,7 @@ from simulator.behavior_model import (
 from simulator.hidden_state import generate_hidden_tasks, generate_hidden_workers
 from simulator.persistence import (
     behavior_draws_path,
+    canonicalize_dataframe,
     dataframes_logically_equal,
     interactions_path,
     read_behavior_draws,
@@ -64,6 +70,14 @@ class _ScriptedRNG:
 
     def normal(self, mean, std):
         return self._rating_value
+
+    def for_stage(self, worker_id, stage):
+        """RNG plumbing (approved design): run_cascade now calls
+        rng.for_stage(worker_id, stage) before every draw. _ScriptedRNG
+        models the SequentialDrawSource contract -- ignore worker_id/stage
+        and hand back the same scripted stream -- so every existing
+        structural test above keeps its exact scripted draw order/meaning."""
+        return self
 
 
 SUCCEED = 0.0
@@ -338,7 +352,11 @@ def test_draw_probabilities_in_bounds_and_outcomes_valid_over_a_real_stochastic_
     workers = {f"w{i}": make_worker_bundle(S=np.random.default_rng(i).random()) for i in range(20)}
     shown = make_shown(*[(f"w{i}", i + 1) for i in range(20)])
     bundle = make_bundle(workers, comparison_thoroughness=0.6, urgency=2)
-    rng = np.random.default_rng(99)
+    # RNG plumbing (approved design): run_cascade's `rng` argument is now the
+    # for_stage-exposing draw-source abstraction, not a raw Generator --
+    # SequentialDrawSource is the behavior-preserving adapter for exactly
+    # this kind of direct real-Generator usage.
+    rng = SequentialDrawSource(np.random.default_rng(99))
     outcome = run_cascade(shown, bundle, rng)
 
     assert len(outcome["behavior_draws"]) > 0
@@ -721,3 +739,364 @@ def test_generate_behavior_handles_empty_exposure():
     assert len(draws) == 0
     assert list(interactions.columns) == list(INTERACTION_COLUMNS)
     assert list(draws.columns) == list(BEHAVIOR_DRAW_COLUMNS)
+
+
+# ---------------------------------------------------------------------------
+# M. RNG plumbing -- _extract_id_int (RNG Plumbing Design Review, approved)
+# ---------------------------------------------------------------------------
+
+def test_extract_id_int_worker_and_task_examples():
+    assert _extract_id_int("worker_000001") == 1
+    assert _extract_id_int("task_000042") == 42
+    assert _extract_id_int("worker_000123") == 123
+
+
+@pytest.mark.parametrize("bad_id", [
+    "worker", "worker_", "worker_abc", "worker_00x1", "", "worker-000001", 12345, None,
+])
+def test_extract_id_int_rejects_malformed_ids_loudly(bad_id):
+    with pytest.raises(ValueError):
+        _extract_id_int(bad_id)
+
+
+def test_extract_id_int_is_stable_across_repeated_calls():
+    assert _extract_id_int("worker_000007") == _extract_id_int("worker_000007")
+
+
+def test_extract_id_int_matches_the_real_id_generators():
+    """Cross-checked against the actual generators, not just hand-written
+    examples -- hidden_state.generate_worker_ids/generate_task_ids."""
+    from simulator.hidden_state import generate_task_ids, generate_worker_ids
+    workers = generate_worker_ids(5)
+    tasks = generate_task_ids(5)
+    assert [_extract_id_int(w) for w in workers] == [1, 2, 3, 4, 5]
+    assert [_extract_id_int(t) for t in tasks] == [1, 2, 3, 4, 5]
+
+
+def _source_without_docstring(func) -> str:
+    """Same technique test_behavior_model_never_references_ground_truth_path_
+    outside_prose (above) uses for the module docstring, applied to a single
+    function: strip its own docstring before a substring search, so prose
+    that legitimately MENTIONS a forbidden term (e.g. explaining why
+    hash() is not used) doesn't trip a check meant to catch actual usage."""
+    import inspect
+
+    source = inspect.getsource(func)
+    tree = ast.parse(source)
+    docstring = ast.get_docstring(tree.body[0], clean=False)
+    return source.replace(docstring, "", 1) if docstring else source
+
+
+def test_extract_id_int_never_uses_python_hash():
+    assert "hash(" not in _source_without_docstring(_extract_id_int)
+
+
+# ---------------------------------------------------------------------------
+# N. RNG plumbing -- STAGE_SEED_INDEX
+# ---------------------------------------------------------------------------
+
+def test_stage_seed_index_covers_exactly_the_six_stochastic_stages():
+    assert set(STAGE_SEED_INDEX.keys()) == {
+        "examination", "view", "contact", "booking_decision", "completion", "rating",
+    }
+
+
+def test_stage_seed_index_values_are_unique_named_ints():
+    values = list(STAGE_SEED_INDEX.values())
+    assert len(values) == len(set(values))
+    assert all(isinstance(v, int) and not isinstance(v, bool) for v in values)
+
+
+def test_stage_seed_index_is_a_superset_of_the_persisted_draw_stages():
+    """The 4 BEHAVIOR_DRAW_STAGES that produce a persisted behavior_draws
+    row must all be covered, plus completion/rating which draw randomness
+    but are never logged as a draw row."""
+    assert set(BEHAVIOR_DRAW_STAGES) <= set(STAGE_SEED_INDEX.keys())
+    assert set(STAGE_SEED_INDEX.keys()) - set(BEHAVIOR_DRAW_STAGES) == {"completion", "rating"}
+
+
+# ---------------------------------------------------------------------------
+# O. RNG plumbing -- SequentialDrawSource (generation-time adapter)
+# ---------------------------------------------------------------------------
+
+def test_sequential_draw_source_always_returns_the_wrapped_generator():
+    rng = np.random.default_rng(42)
+    source = SequentialDrawSource(rng)
+    assert source.for_stage("worker_000001", "examination") is rng
+    assert source.for_stage("worker_000002", "rating") is rng
+    assert source.for_stage("anyone", "any_stage") is rng
+
+
+def test_sequential_draw_source_ignores_worker_stage_arguments_entirely():
+    """The core guarantee: for_stage's arguments must have zero effect on
+    which draw comes next -- a pure pass-through, proving SequentialDrawSource
+    cannot change generation-time draw ordering/values."""
+    rng_via_source = np.random.default_rng(7)
+    source = SequentialDrawSource(rng_via_source)
+    draws_via_source = [
+        source.for_stage("w1", "examination").random(),
+        source.for_stage("w2", "view").random(),
+        source.for_stage("w3", "booking_decision").random(),
+        source.for_stage("w1", "completion").random(),
+    ]
+
+    rng_direct = np.random.default_rng(7)
+    draws_direct = [rng_direct.random() for _ in range(4)]
+
+    assert draws_via_source == draws_direct
+
+
+# ---------------------------------------------------------------------------
+# P. RNG plumbing -- KeyedReplayDrawSource (replay-time adapter)
+# ---------------------------------------------------------------------------
+
+def test_keyed_replay_draw_source_is_deterministic():
+    a = KeyedReplayDrawSource(world_seed=123, task_id="task_000001")
+    b = KeyedReplayDrawSource(world_seed=123, task_id="task_000001")
+    assert (
+        a.for_stage("worker_000001", "examination").random()
+        == b.for_stage("worker_000001", "examination").random()
+    )
+
+
+def test_keyed_replay_draw_source_is_stable_regardless_of_call_order():
+    """The central paired-randomness property: a worker's draw at a given
+    stage does not depend on what other for_stage() calls happened first --
+    directly refutes the sequential-consumption entanglement problem the RNG
+    Plumbing Design Review identified."""
+    source_first = KeyedReplayDrawSource(world_seed=555, task_id="task_000010")
+    draw_called_first = source_first.for_stage("worker_000001", "contact").random()
+
+    source_second = KeyedReplayDrawSource(world_seed=555, task_id="task_000010")
+    _ = source_second.for_stage("worker_000099", "examination").random()  # unrelated call first
+    _ = source_second.for_stage("worker_000002", "booking_decision").random()  # another unrelated call
+    draw_called_later = source_second.for_stage("worker_000001", "contact").random()
+
+    assert draw_called_first == draw_called_later
+
+
+def test_keyed_replay_draw_source_distinguishes_stages():
+    source = KeyedReplayDrawSource(world_seed=9, task_id="task_000005")
+    values = {stage: source.for_stage("worker_000001", stage).random() for stage in STAGE_SEED_INDEX}
+    assert len(set(values.values())) == len(values)
+
+
+def test_keyed_replay_draw_source_distinguishes_workers():
+    source = KeyedReplayDrawSource(world_seed=9, task_id="task_000005")
+    values = {
+        w: source.for_stage(w, "examination").random()
+        for w in ("worker_000001", "worker_000002", "worker_000003")
+    }
+    assert len(set(values.values())) == 3
+
+
+def test_keyed_replay_draw_source_distinguishes_tasks():
+    a = KeyedReplayDrawSource(world_seed=9, task_id="task_000001")
+    b = KeyedReplayDrawSource(world_seed=9, task_id="task_000002")
+    assert (
+        a.for_stage("worker_000001", "examination").random()
+        != b.for_stage("worker_000001", "examination").random()
+    )
+
+
+def test_keyed_replay_draw_source_constructor_has_no_model_identity_parameter():
+    """Model-independence holds BY CONSTRUCTION, not convention -- the
+    constructor has no slot a model name/id/order could ever enter."""
+    import inspect
+    params = set(inspect.signature(KeyedReplayDrawSource.__init__).parameters)
+    assert params == {"self", "world_seed", "task_id"}
+
+
+def test_keyed_replay_draw_source_namespace_distinct_from_generation_namespaces_1_through_8():
+    world_seed = 4242
+    replay_value = (
+        KeyedReplayDrawSource(world_seed, "task_000001")
+        .for_stage("worker_000001", "examination")
+        .random()
+    )
+    for spawn_key in range(1, 9):
+        seed_seq = np.random.SeedSequence(entropy=world_seed, spawn_key=(spawn_key,))
+        generation_value = np.random.default_rng(seed_seq).random()
+        assert replay_value != generation_value
+
+
+def test_keyed_replay_draw_source_never_uses_python_hash():
+    import inspect
+    source = inspect.getsource(KeyedReplayDrawSource)
+    assert "hash(" not in source
+
+
+# ---------------------------------------------------------------------------
+# Q. RNG plumbing -- run_cascade integration
+# ---------------------------------------------------------------------------
+
+def test_run_cascade_never_calls_rng_directly_only_through_for_stage():
+    """Regression guard for the refactor itself: run_cascade must never call
+    rng.random()/rng.normal( directly -- every one of its six stochastic
+    draws must be routed through rng.for_stage(worker_id, stage) first.
+    Docstring prose is stripped first so its own explanatory mention of
+    for_stage doesn't inflate the count of actual call sites."""
+    source = _source_without_docstring(run_cascade)
+    assert "rng.random()" not in source
+    assert "rng.normal(" not in source
+    assert source.count(".for_stage(") == 6
+
+
+def test_run_cascade_works_with_a_real_keyed_replay_draw_source():
+    """Sanity: run_cascade must function correctly (not just structurally,
+    with the scripted fixture) against a real KeyedReplayDrawSource, not
+    only SequentialDrawSource/_ScriptedRNG."""
+    shown = make_shown(("worker_000001", 1), ("worker_000002", 2))
+    bundle = make_bundle({
+        "worker_000001": make_worker_bundle(),
+        "worker_000002": make_worker_bundle(),
+    })
+    rng = KeyedReplayDrawSource(world_seed=100, task_id="task_000001")
+    outcome = run_cascade(shown, bundle, rng)
+
+    assert len(outcome["interactions"]) == 2
+    assert len(outcome["behavior_draws"]) > 0
+    for row in outcome["interactions"]:
+        assert row["funnel_depth"] in (0, 1, 2, 3, 4)
+
+
+# ---------------------------------------------------------------------------
+# R. Golden generation compatibility
+# ---------------------------------------------------------------------------
+#
+# Captured from the PRE-refactor implementation at commit 768c356, using
+# _make_small_world_frames()'s fixed synthetic world (world_seed=555,
+# n_workers=8, n_tasks=6) and generate_behavior's ordinary call shape.
+# Canonicalized via persistence.canonicalize_dataframe (Section 25's
+# logical-equivalence definition -- sorted rows/columns, list-columns
+# normalized to tuples) and then hashed (sha256 over a stable
+# to_json(orient="records") serialization) rather than committing a golden
+# parquet/CSV fixture, per the task's preference for a compact reference
+# representation. Timestamps/floats are deterministic given the fixed seed
+# and fixed synthetic world -- no filesystem artifact and no wall-clock
+# dependency is involved anywhere in this comparison, so there is no
+# stability obstacle here to work around.
+#
+# This is intentionally NOT the same thing as
+# test_generate_behavior_reproducible_for_same_seed_and_inputs above (which
+# only proves the CURRENT code is self-consistent) -- this test pins the
+# refactored code's output against the ACTUAL PRE-refactor implementation's
+# numeric content, which is the only way to prove SequentialDrawSource is
+# byte-for-byte behavior-preserving rather than merely structurally similar.
+
+_GOLDEN_INTERACTIONS_HASH = "f6874e6b1bf90458760147a553e3e65acbf66298633be0e9d67ed1059dbc1f95"
+_GOLDEN_DRAWS_HASH = "4d54eb73dc6ab122f75771f97f6ee93a96de11c8bb8f353e88cb584caac9a298"
+
+
+def _canonical_hash(df: pd.DataFrame, primary_key) -> str:
+    canonical = canonicalize_dataframe(df, primary_key)
+    payload = canonical.to_json(orient="records", date_format="iso", double_precision=15)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def test_generate_behavior_output_matches_pre_refactor_golden_hash():
+    """If this fails, SequentialDrawSource has changed generate_behavior's
+    numeric output and the RNG-plumbing refactor is NOT behavior-preserving
+    -- this is the test that proves it, rather than assumes it."""
+    frames = _make_small_world_frames()
+    interactions, draws = generate_behavior(
+        frames["world_seed"], frames["observable_tasks"], frames["observable_workers"],
+        frames["hidden_workers"], frames["hidden_customers"], frames["suitability"],
+        frames["exposure"], frames["taxonomy"],
+    )
+    assert _canonical_hash(interactions, ["task_id", "worker_id"]) == _GOLDEN_INTERACTIONS_HASH
+    assert _canonical_hash(draws, ["task_id", "worker_id", "stage"]) == _GOLDEN_DRAWS_HASH
+
+
+# ---------------------------------------------------------------------------
+# S. Critical paired-randomness test: the actual research property
+# ---------------------------------------------------------------------------
+
+def test_paired_replay_draws_are_identical_across_ranking_permutations():
+    """The property the whole RNG-plumbing redesign exists for: replaying
+    the SAME task under two different worker orderings (ranking_A =
+    [W1, W2, W3], ranking_B = [W3, W1, W2]) must give each shared worker the
+    SAME underlying stochastic realization at each stage, regardless of what
+    rank it holds in either ordering or what order for_stage() is invoked in
+    (queried here in each ranking's own traversal order, exactly as
+    run_cascade would query it)."""
+    world_seed = 777
+    task_id = "task_000003"
+    workers = ["worker_000001", "worker_000002", "worker_000003"]
+    stages = list(STAGE_SEED_INDEX.keys())
+
+    source_a = KeyedReplayDrawSource(world_seed, task_id)
+    ranking_a_order = ["worker_000001", "worker_000002", "worker_000003"]
+    draws_a = {(w, s): source_a.for_stage(w, s).random() for w in ranking_a_order for s in stages}
+
+    source_b = KeyedReplayDrawSource(world_seed, task_id)
+    ranking_b_order = ["worker_000003", "worker_000001", "worker_000002"]
+    draws_b = {(w, s): source_b.for_stage(w, s).random() for w in ranking_b_order for s in stages}
+
+    for w in workers:
+        for s in stages:
+            assert draws_a[(w, s)] == draws_b[(w, s)], f"worker={w} stage={s} draw diverged across ranking permutation"
+
+
+def test_paired_replay_examination_draw_is_identical_across_ranks_while_probability_differs():
+    """W1 at rank 1 and W1 at rank 2 must use the SAME underlying stochastic
+    realization for examination -- but the PROBABILITY it is compared
+    against legitimately differs, since rank is an input to the probability,
+    never to the draw/key (RNG decision brief, explicit requirement)."""
+    world_seed = 321
+    task_id = "task_000009"
+
+    draw_as_rank_1_candidate = KeyedReplayDrawSource(world_seed, task_id).for_stage("worker_000001", "examination").random()
+    draw_as_rank_2_candidate = KeyedReplayDrawSource(world_seed, task_id).for_stage("worker_000001", "examination").random()
+    assert draw_as_rank_1_candidate == draw_as_rank_2_candidate
+
+    p_rank_1 = examination_probability(1, comparison_thoroughness=0.5, urgency=1)
+    p_rank_2 = examination_probability(2, comparison_thoroughness=0.5, urgency=1)
+    assert p_rank_1 != p_rank_2
+
+
+def test_paired_replay_outcomes_may_legitimately_differ_across_rankings():
+    """The flip side: run_cascade OUTCOMES are allowed -- expected -- to
+    differ between two rankings of the same workers, since rank changes
+    examination/view probabilities and booking-pass order. Paired draws
+    (previous two tests) are about controlling for incidental RNG-stream
+    drift, not about forcing identical outcomes; forcing identical outcomes
+    would defeat the entire purpose of comparing rankings."""
+    world_seed = 888
+    task_id = "task_000007"
+    bundle = make_bundle({
+        "worker_000001": make_worker_bundle(S=0.9),
+        "worker_000002": make_worker_bundle(S=0.5),
+        "worker_000003": make_worker_bundle(S=0.5),
+    })
+
+    ranking_a = make_shown(("worker_000001", 1), ("worker_000002", 2), ("worker_000003", 3))
+    ranking_b = make_shown(("worker_000003", 1), ("worker_000001", 2), ("worker_000002", 3))
+
+    outcome_a = run_cascade(ranking_a, bundle, KeyedReplayDrawSource(world_seed, task_id))
+    outcome_b = run_cascade(ranking_b, bundle, KeyedReplayDrawSource(world_seed, task_id))
+
+    assert isinstance(outcome_a["interactions"], list)
+    assert isinstance(outcome_b["interactions"], list)
+    assert len(outcome_a["interactions"]) == len(outcome_b["interactions"]) == 3
+
+
+# ---------------------------------------------------------------------------
+# T. Namespace independence (supplements tests/test_rng_independence.py,
+# which does not yet know about KeyedReplayDrawSource specifically)
+# ---------------------------------------------------------------------------
+
+def test_keyed_replay_namespace_is_rooted_at_1000_not_any_generation_spawn_key():
+    """Direct check against the literal namespace root, mirroring
+    tests/test_rng_independence.py's REPLAY_NAMESPACE = 1000 convention."""
+    world_seed = 1
+    task_id = "task_000001"
+    source = KeyedReplayDrawSource(world_seed=world_seed, task_id=task_id)
+
+    seed_seq = np.random.SeedSequence(
+        entropy=world_seed,
+        spawn_key=(1000, _extract_id_int(task_id), _extract_id_int("worker_000001"), STAGE_SEED_INDEX["examination"]),
+    )
+    expected = np.random.default_rng(seed_seq).random()
+    actual = source.for_stage("worker_000001", "examination").random()
+    assert actual == expected
