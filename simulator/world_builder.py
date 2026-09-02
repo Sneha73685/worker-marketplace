@@ -14,14 +14,14 @@ shared sequential stream.
 M1-A added compute_world_id, the world-identity helper (Section 25). M1-B
 added sample_join_times, the timing helper worker_gen.py/customer_gen.py use
 for observable joined_at. M1-C reused WORLD_START directly in task_gen.py's
-_sample_posted_at rather than adding a new helper here. M1-D completes M1's
-canonical scope (Section 30's M1 row: "Hidden+observable generation,
-world_meta, split.parquet") with compute_split_assignment, build_world_meta,
-and build_world -- the orchestration function that finally ties every M1-A/
-B/C generation function together in Section 8's order and persists
-everything, including the two artifacts only a full build can produce.
-Candidate filtering onward (Section 8's remaining stages) is not implemented
-here or called from here -- that is M2+.
+_sample_posted_at rather than adding a new helper here. M1-D completed M1's
+canonical scope (Section 30's M1 row) with compute_split_assignment,
+build_world_meta, and build_world. This pass extends build_world through
+candidate pool / suitability (Sections 9, 10) -- the next two stages in
+Section 8's order -- by calling simulator.candidate_filter (via
+simulator.suitability) and persisting suitability.parquet. Baseline exposure
+onward (behavior cascade, completion/rating, interaction persistence) is
+still not implemented here or called from here -- that is M2+.
 """
 
 import hashlib
@@ -205,12 +205,13 @@ def build_world(
     cache_root="data/cache/worlds",
 ) -> dict:
     """
-    Runs Section 8's generation order through time-ordered task generation
-    (hidden worker -> observable worker -> hidden customer -> observable
-    customer -> task generation), computes the canonical split assignment,
-    and persists every M1 table plus world_meta.json. Candidate filtering
-    onward (Section 8's remaining stages: suitability, exposure, behavior
-    cascade, persistence of interactions) is M2+ and is not called here.
+    Runs Section 8's generation order through candidate pool / suitability:
+    hidden worker -> observable worker -> hidden customer -> observable
+    customer -> hidden task -> observable task -> split assignment -> world
+    metadata -> candidate pool / suitability (Sections 9, 10) -- and
+    persists every resulting table. Baseline exposure onward (Section 8's
+    remaining stages: behavior cascade, completion/rating, interaction
+    persistence) is M2+ and is not called here.
 
     world_config, taxonomy, zones are assumed already loaded/validated via
     simulator.config_loader -- this function does not re-validate them.
@@ -229,8 +230,10 @@ def build_world(
         write_observable_tasks,
         write_observable_workers,
         write_split_assignment,
+        write_suitability,
         write_world_meta,
     )
+    from simulator.suitability import compute_suitability
     from simulator.task_gen import generate_observable_tasks
     from simulator.worker_gen import generate_observable_workers
 
@@ -250,6 +253,18 @@ def build_world(
     split_assignment = compute_split_assignment(observable_tasks)
     meta = build_world_meta(world_seed, world_id)
 
+    suitability = compute_suitability(
+        world_seed,
+        world_id,
+        hidden_workers,
+        observable_workers,
+        hidden_tasks,
+        observable_tasks,
+        taxonomy,
+        zones,
+        world_config["detour_factor"],
+    )
+
     write_hidden_worker_state(hidden_workers, world_id, ground_truth_root=ground_truth_root)
     write_observable_workers(observable_workers, world_id, observable_root=observable_root)
     write_hidden_customer_state(hidden_customers, world_id, ground_truth_root=ground_truth_root)
@@ -258,6 +273,7 @@ def build_world(
     write_observable_tasks(observable_tasks, world_id, observable_root=observable_root)
     write_split_assignment(split_assignment, world_id, observable_root=observable_root)
     write_world_meta(meta, world_id, cache_root=cache_root)
+    write_suitability(suitability, world_id, ground_truth_root=ground_truth_root)
 
     return {
         "world_id": world_id,
@@ -269,4 +285,5 @@ def build_world(
         "observable_tasks": observable_tasks,
         "split_assignment": split_assignment,
         "world_meta": meta,
+        "suitability": suitability,
     }

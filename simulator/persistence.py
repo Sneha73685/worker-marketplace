@@ -275,3 +275,31 @@ def read_world_meta(world_id: str, cache_root="data/cache/worlds") -> dict:
     path = world_meta_path(world_id, cache_root)
     with path.open("r") as f:
         return json.load(f)
+
+
+# ---------------------------------------------------------------------------
+# Suitability (ground truth). One row per (task_id, worker_id) in W(q) --
+# candidate_pool.parquet does not exist separately (canonical-architecture.md
+# Section 9): this row set IS W(q) at generation time.
+# ---------------------------------------------------------------------------
+
+SUITABILITY_FILENAME = "suitability.parquet"
+
+
+def suitability_path(world_id: str, ground_truth_root="data/ground_truth") -> Path:
+    return Path(ground_truth_root) / world_id / SUITABILITY_FILENAME
+
+
+def write_suitability(
+    df: pd.DataFrame, world_id: str, ground_truth_root="data/ground_truth"
+) -> Path:
+    """Write to data/ground_truth/<world_id>/suitability.parquet."""
+    path = suitability_path(world_id, ground_truth_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False)
+    return path
+
+
+def read_suitability(world_id: str, ground_truth_root="data/ground_truth") -> pd.DataFrame:
+    """Read data/ground_truth/<world_id>/suitability.parquet."""
+    return pd.read_parquet(suitability_path(world_id, ground_truth_root))

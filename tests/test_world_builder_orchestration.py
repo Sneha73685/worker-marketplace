@@ -20,6 +20,7 @@ from simulator.persistence import (
     observable_tasks_path,
     observable_workers_path,
     split_assignment_path,
+    suitability_path,
     world_meta_path,
 )
 from simulator.world_builder import build_world, compute_world_id
@@ -57,7 +58,10 @@ def make_small_zones() -> dict:
 
 
 def make_world_config(**overrides) -> dict:
-    cfg = {"world_seed": 800, "n_workers": 40, "n_customers": 25, "n_tasks": 150, "window_days": 90}
+    cfg = {
+        "world_seed": 800, "n_workers": 40, "n_customers": 25, "n_tasks": 150,
+        "window_days": 90, "detour_factor": 1.3,
+    }
     cfg.update(overrides)
     return cfg
 
@@ -84,7 +88,7 @@ def test_build_world_returns_all_expected_tables(tmp_path):
     expected_keys = {
         "world_id", "hidden_workers", "observable_workers", "hidden_customers",
         "observable_customers", "hidden_tasks", "observable_tasks",
-        "split_assignment", "world_meta",
+        "split_assignment", "world_meta", "suitability",
     }
     assert set(result.keys()) == expected_keys
     assert len(result["observable_workers"]) == world_config["n_workers"]
@@ -110,6 +114,7 @@ def test_build_world_persists_every_m1_artifact_to_the_correct_location(tmp_path
         observable_tasks_path(world_id, roots["observable_root"]),
         split_assignment_path(world_id, roots["observable_root"]),
         world_meta_path(world_id, roots["cache_root"]),
+        suitability_path(world_id, roots["ground_truth_root"]),
     ]
     for path in expected_paths:
         assert path.exists(), f"missing artifact: {path}"
@@ -154,7 +159,7 @@ def test_hidden_and_observable_artifacts_are_physically_separate(tmp_path):
     assert str(roots["observable_root"]) not in str(roots["ground_truth_root"])
     ground_truth_files = list(roots["ground_truth_root"].rglob("*.parquet"))
     observable_files = list(roots["observable_root"].rglob("*.parquet"))
-    assert len(ground_truth_files) == 3  # workers, customers, tasks hidden state
+    assert len(ground_truth_files) == 4  # workers, customers, tasks hidden state, suitability
     assert len(observable_files) == 4  # workers, customers, tasks, split
 
 
@@ -202,6 +207,7 @@ def test_build_world_reproducible_for_same_seed_and_config(tmp_path):
         ("hidden_customers", "customer_id"), ("observable_customers", "customer_id"),
         ("hidden_tasks", "task_id"), ("observable_tasks", "task_id"),
         ("split_assignment", "task_id"),
+        ("suitability", ["task_id", "worker_id"]),
     ]:
         assert dataframes_logically_equal(result_a[key], result_b[key], primary_key=primary_key), key
 
@@ -255,13 +261,18 @@ def test_world_builder_is_covered_by_the_existing_leakage_test():
 def test_real_taxonomy_and_zones_end_to_end(project_root, tmp_path):
     taxonomy = load_and_validate_taxonomy(project_root / "config" / "taxonomy.yaml")
     zones = load_and_validate_zones(project_root / "config" / "zones.yaml")
-    world_config = {"world_seed": 950, "n_workers": 100, "n_customers": 60, "n_tasks": 500, "window_days": 90}
+    world_config = {
+        "world_seed": 950, "n_workers": 100, "n_customers": 60, "n_tasks": 500,
+        "window_days": 90, "detour_factor": 1.3,
+    }
 
     result = build_world(950, world_config, taxonomy, zones, **_roots(tmp_path))
 
     assert len(result["observable_workers"]) == 100
     assert len(result["observable_tasks"]) == 500
     assert len(result["split_assignment"]) == 500
+    assert len(result["suitability"]) > 0
+    assert set(result["suitability"]["task_id"]).issubset(set(result["observable_tasks"]["task_id"]))
 
     joined_by_customer = result["observable_customers"].set_index("customer_id")["joined_at"]
     joined_at_for_task = result["observable_tasks"]["customer_id"].map(joined_by_customer)
