@@ -8,6 +8,27 @@ task's own `posted_at`), filtering `interactions` strictly to rows before it
 (Section 19: "use only interactions rows with posted_at < t ... never any
 row from q itself, never anything at or after t").
 
+MODULE SCOPE, EXPANDED (Milestone A design decision, not a canonical
+mandate -- see the B0/B1 Design Resolution Pass): this module also hosts
+the six B0/B1 STATIC and TASK-WORKER-MATCHING features (`distance_ratio`,
+`category_match`, `lexical_overlap`, `years_experience`, `price_fit`,
+`verification_flag`). None of these six take an `as_of` argument and none
+of them read `interactions` at all -- they are point-in-time-safe BY
+CONSTRUCTION (every source field involved is static per task/worker, so
+there is no temporal leakage surface to actively filter), not by any
+`as_of`-filtering mechanism like `smoothed_reputation`'s. Placing them here
+rather than in a new module is a deliberate choice to avoid adding a file
+the frozen repository tree (Section 3) does not name, for six small
+functions with no natural home elsewhere among the four existing
+`features/` files -- not a claim that they are conceptually "point-in-time"
+in the temporal sense `smoothed_reputation` is. `price_fit` is the one
+exception with any fitted-state dependency at all, and that dependency is
+a SPLIT-FITTED statistic (Section 19's other named category, distinct from
+point-in-time statistics), fitted once in `features/feature_sets.py` and
+passed into `price_fit` here as an explicit, already-frozen argument -- this
+module never inspects `split.parquet` or any split label itself, for any
+feature, ever.
+
 PURE, EXPLICIT-INPUT DESIGN: this module performs NO file I/O of any kind --
 no `pd.read_parquet`, no path/store access. `simulator.persistence` is
 forbidden to `features/` (enforced by tests/test_no_leakage_imports.py,
@@ -85,7 +106,12 @@ features/ must never depend on a value that only exists to calibrate the
 hidden generative process).
 """
 
+import re
+
+import numpy as np
 import pandas as pd
+
+_LEXICAL_TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
 
 # PROVISIONAL CALIBRATION CHOICE (see module docstring): pseudo-count
 # strength of the shrinkage-toward-global-prior estimator.
@@ -179,3 +205,326 @@ def smoothed_reputation(
         )
 
     return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="smoothed_reputation")
+
+
+# ---------------------------------------------------------------------------
+# Static / task-worker-matching features (canonical-architecture.md Section
+# 15, rows 1, 2, 3, 4, 5, 6 -- B0's and the rest of B1's feature set). See
+# the module docstring's "MODULE SCOPE, EXPANDED" paragraph for why these
+# live here rather than in a new module, and why none of them take an
+# `as_of` argument. Each duplicates a small, self-contained helper
+# (`_haversine_km`, `_zone_centroids`, `_bridge_grants`) rather than
+# importing simulator internals -- `features/` is forbidden from importing
+# `simulator.candidate_filter` (or any other simulator module) regardless
+# of how small the shared logic is; this mirrors the exact "small
+# self-contained duplicate per module" convention already used three times
+# over inside simulator/ (candidate_filter.py, exposure_policy.py,
+# behavior_model.py each carry their own copy of these same helpers).
+# ---------------------------------------------------------------------------
+
+def _haversine_km(lat1, lon1, lat2, lon2) -> float:
+    """
+    Great-circle distance in km -- the exact same formula
+    simulator/candidate_filter.py's own `haversine_km` uses (Section 9: "the
+    same distance definition reused as the distance_ratio feature's
+    numerator, so there is exactly one notion of distance in the system").
+    Independently duplicated here, never imported, per the import boundary.
+    """
+    r_earth_km = 6371.0
+    lat1_r, lon1_r, lat2_r, lon2_r = np.radians(lat1), np.radians(lon1), np.radians(lat2), np.radians(lon2)
+    dlat = lat2_r - lat1_r
+    dlon = lon2_r - lon1_r
+    a = np.sin(dlat / 2.0) ** 2 + np.cos(lat1_r) * np.cos(lat2_r) * np.sin(dlon / 2.0) ** 2
+    return 2.0 * r_earth_km * np.arcsin(np.sqrt(a))
+
+
+def _zone_centroids(zones: dict) -> dict:
+    """zone_id -> (lat, long), from an already-loaded zones.yaml-shaped dict
+    (never read from disk here -- Section 4: features/ may read config/, but
+    every function in this module receives it as a plain already-loaded
+    argument, exactly like `smoothed_reputation` receives its DataFrames)."""
+    return {z["zone_id"]: (z["lat"], z["long"]) for z in (zones.get("zones") or [])}
+
+
+def _bridge_grants(taxonomy: dict) -> dict:
+    """skill_id -> set(grants_categories), bridge skills only, from an
+    already-loaded taxonomy.yaml-shaped dict."""
+    return {b["skill_id"]: set(b.get("grants_categories") or []) for b in (taxonomy.get("bridge_skills") or [])}
+
+
+def distance_ratio(
+    workers: pd.DataFrame,
+    task: pd.Series,
+    worker_ids,
+    zones: dict,
+    detour_factor: float,
+) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 1:
+    haversine_km(worker_zone_centroid, task_zone_centroid) * detour_factor /
+    worker.service_radius_km -- the exact same numerator as
+    simulator/candidate_filter.py's W(q) eligibility test and
+    suitability.py's feasibility_term (Section 9's "exactly one notion of
+    distance in the system"), independently duplicated here per the import
+    boundary rather than imported.
+
+    Parameters
+    ----------
+    workers : DataFrame with at least worker_id, zone_id, service_radius_km.
+    task : Series (a single task row) with at least zone_id -- only one
+        task's zone is ever needed here, unlike smoothed_reputation, which
+        needs the full tasks table to join against many historical
+        interactions' owning tasks.
+    worker_ids : ordered iterable of candidate worker_id strings for this
+        task -- output is aligned to this exact order, never reordered.
+    zones : already-loaded zones.yaml-shaped dict ({"zones": [...]})
+        -- never read from disk here.
+    detour_factor : float, a world-config parameter (no default -- Section
+        7: world config, not a feature-layer calibration choice).
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "distance_ratio". `service_radius_km` is schema-guaranteed positive
+    (Section 5) -- no zero-division special case is needed or added.
+    """
+    worker_ids = list(worker_ids)
+    centroids = _zone_centroids(zones)
+    task_lat, task_lon = centroids[task["zone_id"]]
+    workers_idx = workers.set_index("worker_id")
+
+    values = []
+    for worker_id in worker_ids:
+        w = workers_idx.loc[worker_id]
+        worker_lat, worker_lon = centroids[w["zone_id"]]
+        distance_km = _haversine_km(worker_lat, worker_lon, task_lat, task_lon)
+        values.append(distance_km * detour_factor / float(w["service_radius_km"]))
+
+    return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="distance_ratio")
+
+
+def category_match(
+    workers: pd.DataFrame,
+    task: pd.Series,
+    worker_ids,
+    taxonomy: dict,
+) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 2: {1.0 exact match, 0.5
+    bridge-skill grant, 0.0 mismatch, NaN when the task's declared_category
+    is missing}.
+
+    DELIBERATELY NOT a reuse of the existing simulator-internal
+    `_category_match_score` duplicates (candidate_filter.py's eligibility
+    check is boolean; exposure_policy.py's/behavior_model.py's own graded
+    duplicates return 1.0, not NaN, for a null task category -- a "no-op
+    tie" for THEIR purposes). The B0/B1 Design Resolution Pass identified
+    this exact divergence: the MODEL FEATURE's missing-task-category value
+    is genuine NaN (Section 15's own table entry), which this function
+    preserves -- it is never folded to 0 or any other constant here. Section
+    14: "so B1's and M3's shared features ... can never silently drift into
+    two different implementations" -- category_match must be identical
+    regardless of which model eventually consumes it; a model-local
+    NaN-to-constant fold (if any model needs one) is that model's own
+    concern, never this function's.
+
+    Parameters
+    ----------
+    workers : DataFrame with at least worker_id, declared_category,
+        declared_subskill_tags.
+    task : Series (a single task row) with at least declared_category.
+    worker_ids : ordered iterable of candidate worker_id strings.
+    taxonomy : already-loaded taxonomy.yaml-shaped dict.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "category_match".
+    """
+    worker_ids = list(worker_ids)
+    task_category = task["declared_category"]
+    task_category_missing = task_category is None or (isinstance(task_category, float) and pd.isna(task_category))
+    bridge_grants = _bridge_grants(taxonomy)
+    workers_idx = workers.set_index("worker_id")
+
+    values = []
+    for worker_id in worker_ids:
+        if task_category_missing:
+            values.append(np.nan)
+            continue
+        w = workers_idx.loc[worker_id]
+        if w["declared_category"] == task_category:
+            values.append(1.0)
+        elif any(task_category in bridge_grants.get(tag, ()) for tag in w["declared_subskill_tags"]):
+            values.append(0.5)
+        else:
+            values.append(0.0)
+
+    return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="category_match")
+
+
+def lexical_overlap(
+    workers: pd.DataFrame,
+    task: pd.Series,
+    worker_ids,
+) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 3 -- genuinely UNSPECIFIED by
+    the frozen document beyond "fraction overlap" (the B0/B1 Design
+    Resolution Pass's Decision 1). This is therefore a DESIGN DECISION, not
+    canonical fact: worker-tag coverage --
+
+        lexical_overlap = |worker_tag_set ∩ task_token_set| / |worker_tag_set|
+
+    -- deliberately NOT Jaccard, NOT intersection-over-task-token-count, and
+    deliberately free of stopword removal, stemming, lemmatization, or any
+    corpus-level fitting (that machinery belongs to the later, separate
+    `semantic_similarity` feature in features/semantic.py, milestone M5 --
+    never here). `declared_subskill_tags` is already list[string] (Section
+    5) and used as-is, with no case normalization applied to it (only
+    `free_text` is lowercased, per the design decision's own exact
+    specification); `free_text` is tokenized via
+    `re.findall(r"[a-z0-9]+", free_text.lower())`. A pure per-(worker, task)
+    set computation -- structurally incapable of depending on any other
+    row, needing no `as_of` argument and no fitted state.
+
+    Parameters
+    ----------
+    workers : DataFrame with at least worker_id, declared_subskill_tags.
+    task : Series (a single task row) with at least free_text.
+    worker_ids : ordered iterable of candidate worker_id strings.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "lexical_overlap". 0.0 when the worker has no declared tags, or when
+    `free_text` yields zero tokens -- both fall out of the formula without
+    a special-case branch (an empty intersection is always empty).
+    """
+    worker_ids = list(worker_ids)
+    free_text = task["free_text"]
+    if free_text is None or (isinstance(free_text, float) and pd.isna(free_text)):
+        task_tokens = set()
+    else:
+        task_tokens = set(_LEXICAL_TOKEN_PATTERN.findall(free_text.lower()))
+    workers_idx = workers.set_index("worker_id")
+
+    values = []
+    for worker_id in worker_ids:
+        tags = set(workers_idx.loc[worker_id, "declared_subskill_tags"])
+        if len(tags) == 0:
+            values.append(0.0)
+        else:
+            values.append(len(tags & task_tokens) / len(tags))
+
+    return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="lexical_overlap")
+
+
+def years_experience(workers: pd.DataFrame, worker_ids) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 4: log1p(years_experience).
+    Static, worker-only -- no task dependency, no `as_of`. "0 valid" per
+    Section 15's Missingness column: log1p(0) == 0.0, no special-casing.
+
+    Parameters
+    ----------
+    workers : DataFrame with at least worker_id, years_experience.
+    worker_ids : ordered iterable of candidate worker_id strings.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "years_experience".
+    """
+    worker_ids = list(worker_ids)
+    workers_idx = workers.set_index("worker_id")
+    values = [float(np.log1p(workers_idx.loc[worker_id, "years_experience"])) for worker_id in worker_ids]
+    return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="years_experience")
+
+
+def verification_flag(workers: pd.DataFrame, worker_ids) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 6: raw passthrough of
+    workers.verification_flag. Static, worker-only -- no task dependency,
+    no `as_of`. Schema-guaranteed non-null (Section 5) -- no missing-value
+    handling is added.
+
+    Parameters
+    ----------
+    workers : DataFrame with at least worker_id, verification_flag.
+    worker_ids : ordered iterable of candidate worker_id strings.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "verification_flag".
+    """
+    worker_ids = list(worker_ids)
+    workers_idx = workers.set_index("worker_id")
+    values = [bool(workers_idx.loc[worker_id, "verification_flag"]) for worker_id in worker_ids]
+    return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="verification_flag")
+
+
+def price_fit(
+    workers: pd.DataFrame,
+    task: pd.Series,
+    worker_ids,
+    fitted_price_state: dict,
+) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 5: budget_used /
+    declared_price, clipped to [0, 1] (both the clipping bounds and the
+    "larger is better" direction are DESIGN DECISIONS per the B0/B1 Design
+    Resolution Pass's Decision 2 -- not literally spelled out by Section 15
+    for the feature itself, though strongly implied by precedent). Never
+    NaN (Section 15's own Missingness column): when `task.budget` is null,
+    `budget_used` comes from `fitted_price_state` instead of the task's own
+    (missing) budget.
+
+    THIS FUNCTION NEVER INSPECTS THE TRAIN/TEST SPLIT ITSELF -- it only
+    ever receives an already-fitted, already-frozen `fitted_price_state`
+    (produced once by `features.feature_sets.fit_price_fallback_state` from
+    training-split data only, Section 19's split-fitted-statistic
+    discipline) as a plain argument. This function does not read
+    `split.parquet`, does not read raw `tasks`/`workers` beyond the single
+    scored task and the candidate workers, and performs no fitting of any
+    kind itself.
+
+    Parameters
+    ----------
+    workers : DataFrame with at least worker_id, declared_price (schema-
+        guaranteed > 0, Section 5 -- no missing/zero/invalid handling is
+        added since it cannot occur).
+    task : Series (a single task row) with at least budget, declared_category.
+    worker_ids : ordered iterable of candidate worker_id strings.
+    fitted_price_state : dict shaped {"category_medians": {category:
+        median_budget}, "global_median": float} -- see
+        features.feature_sets.fit_price_fallback_state for exactly how this
+        is produced. Treated here as an opaque, already-correct, frozen
+        input -- never mutated, never refit.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "price_fit".
+    """
+    worker_ids = list(worker_ids)
+    budget = task["budget"]
+    if budget is None or (isinstance(budget, float) and pd.isna(budget)):
+        category = task["declared_category"]
+        category_missing = category is None or (isinstance(category, float) and pd.isna(category))
+        if category_missing:
+            budget_used = fitted_price_state["global_median"]
+        else:
+            budget_used = fitted_price_state["category_medians"].get(category, fitted_price_state["global_median"])
+    else:
+        budget_used = float(budget)
+
+    workers_idx = workers.set_index("worker_id")
+    values = []
+    for worker_id in worker_ids:
+        declared_price = float(workers_idx.loc[worker_id, "declared_price"])
+        ratio = budget_used / declared_price
+        values.append(min(max(ratio, 0.0), 1.0))
+
+    return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="price_fit")

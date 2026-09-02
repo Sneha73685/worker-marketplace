@@ -179,8 +179,11 @@ def test_implemented_feature_set_keys_are_all_canonical_names():
     assert set(IMPLEMENTED_FEATURE_SET) <= CANONICAL_FEATURE_NAMES
 
 
-def test_implemented_feature_set_declares_exactly_smoothed_reputation_this_milestone():
-    assert set(IMPLEMENTED_FEATURE_SET) == {"smoothed_reputation"}
+def test_implemented_feature_set_declares_exactly_the_seven_b0_b1_features_this_milestone():
+    assert set(IMPLEMENTED_FEATURE_SET) == {
+        "distance_ratio", "category_match", "lexical_overlap", "years_experience",
+        "price_fit", "verification_flag", "smoothed_reputation",
+    }
 
 
 def test_get_feature_function_returns_the_real_smoothed_reputation_callable():
@@ -192,8 +195,7 @@ def test_get_feature_function_returns_the_real_smoothed_reputation_callable():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("unimplemented_name", [
-    "distance_ratio", "category_match", "lexical_overlap", "years_experience",
-    "price_fit", "verification_flag", "urgency", "semantic_similarity",
+    "urgency", "semantic_similarity",
     "category_specific_completion_count", "category_specific_smoothed_rating",
     "completion_rate", "contact_booking_conversion", "budget_missing",
 ])
@@ -316,16 +318,33 @@ def test_feature_sets_declares_only_a_real_canonical_stage_name():
     assert "B1" in FEATURE_SETS  # Section 14's own prose names B1 explicitly for smoothed_reputation
 
 
-def test_feature_sets_declares_only_smoothed_reputation_this_milestone():
+def test_feature_sets_declares_exactly_the_seven_b0_b1_features_this_milestone():
     all_declared_features = {name for names in FEATURE_SETS.values() for name in names}
-    assert all_declared_features == {"smoothed_reputation"}
+    assert all_declared_features == {
+        "distance_ratio", "category_match", "lexical_overlap", "years_experience",
+        "price_fit", "verification_flag", "smoothed_reputation",
+    }
 
 
-def test_feature_sets_does_not_declare_b0_which_does_not_use_smoothed_reputation():
-    """Section 15: B0's only feature is distance_ratio, not
-    smoothed_reputation -- B0 must not appear in FEATURE_SETS until its
-    own feature is implemented."""
-    assert "B0" not in FEATURE_SETS
+def test_feature_sets_declares_b0_with_exactly_distance_ratio():
+    """Section 15: B0's only feature is distance_ratio -- B0 now appears in
+    FEATURE_SETS (Milestone A implements distance_ratio), with exactly that
+    one feature, never smoothed_reputation or any other B1-only feature."""
+    assert FEATURE_SETS["B0"] == ("distance_ratio",)
+
+
+def test_feature_sets_declares_b1_with_exactly_its_seven_canonical_features_in_order():
+    """Section 15: B1 = 7 (rows 1-7) -- exact membership AND the canonical
+    row order, not just set-equality."""
+    assert FEATURE_SETS["B1"] == (
+        "distance_ratio",
+        "category_match",
+        "lexical_overlap",
+        "years_experience",
+        "price_fit",
+        "verification_flag",
+        "smoothed_reputation",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -356,10 +375,10 @@ def test_validate_feature_sets_rejects_an_unrecognized_feature_name():
 
 def test_validate_feature_sets_rejects_a_canonical_but_unimplemented_feature_name():
     """A stage declaration must never claim an unimplemented feature is
-    currently usable -- distance_ratio is real canonical vocabulary
-    (Section 15) but has no implementation this milestone."""
+    currently usable -- urgency is real canonical vocabulary (Section 15)
+    but has no implementation this milestone (M3/M4-only)."""
     with pytest.raises(ValueError):
-        validate_feature_sets({"B0": ("distance_ratio",)})
+        validate_feature_sets({"M3": ("urgency",)})
 
 
 def test_validate_feature_sets_does_not_silently_discard_invalid_names_it_raises():
