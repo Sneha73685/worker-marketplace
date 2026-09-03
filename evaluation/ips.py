@@ -5,19 +5,27 @@ evaluation/ips.py
 SCOPE (Inverse Propensity Scoring milestone) -- read this before anything else
 ===============================================================================
 
-Implements ORDINARY (population-normalized) Inverse Propensity Scoring for
-ONE specific, carefully-derived estimand -- not the general "IPS formula"
-applied indiscriminately to every exposed candidate. See "WHY THIS ESTIMAND"
-below for the reasoning that ruled out the more naive alternatives.
+Implements ORDINARY (population-normalized) Inverse Propensity Scoring
+(`compute_ips`/`IPSEstimate`) AND Self-Normalized Inverse Propensity Scoring
+(`compute_snips`/`SNIPSEstimate`) for ONE specific, carefully-derived
+estimand -- not the general "IPS formula" applied indiscriminately to every
+exposed candidate. See "WHY THIS ESTIMAND" below for the reasoning that
+ruled out the more naive alternatives, and section 11 ("SNIPS") for exactly
+how SNIPS differs from IPS -- normalization ONLY; the evaluation unit,
+target policy, reward semantics, logging-action/support rule, propensity
+semantics, and positivity rule below are IDENTICAL for both estimators,
+enforced by both calling the exact same `compute_task_ips` per task.
 
-NOT implemented here, deliberately, deferred to future milestones: SNIPS
-(self-normalized IPS), doubly robust estimation, the direct method, any
-model-based reward estimation, counterfactual simulation, policy-value
-confidence intervals, significance/hypothesis testing, or bootstrap
-inference. `total_weight`/`maximum_weight`/`effective_sample_size` are
-exposed purely as DIAGNOSTICS (e.g. so a later SNIPS milestone need not
-recompute them); this module never divides `numerator` by `total_weight` to
-produce `estimate` -- that would be SNIPS, not IPS.
+NOT implemented here, deliberately, deferred to future milestones: doubly
+robust estimation, the direct method, any model-based reward estimation,
+counterfactual simulation, policy-value confidence intervals,
+significance/hypothesis testing, or bootstrap inference. Also NOT
+implemented: any candidate-level or slate-level SNIPS/IPS -- both
+estimators remain task-level (section 1) for the identical reasons.
+`maximum_weight`/`effective_sample_size` are exposed purely as
+DIAGNOSTICS on both `IPSEstimate` and `SNIPSEstimate`; `IPSEstimate` never
+divides `numerator` by `total_weight` to produce its `estimate` (that is
+exactly what `compute_snips` does instead -- see section 11).
 
 ===============================================================================
 1. EVALUATION UNIT: ONE TASK, AT MOST ONE OBSERVATION EACH
@@ -226,9 +234,13 @@ where the sum runs over every task with an identifiable target action
 `N = denominator = evaluated_count - reward_undefined_count` (point 4).
 This is population-normalized IPS: the denominator is the (reward-
 definable) population size, fixed independent of the realized weights --
-NEVER `Sum_i I_i / pi_i` (the sum of weights), which would be SNIPS. This
-module never computes that ratio as `estimate`; `total_weight` is exposed
-only as a diagnostic (point on scope, above).
+NEVER `Sum_i I_i / pi_i` (the sum of weights), which is SNIPS's denominator,
+not IPS's (section 11). `IPSEstimate.estimate` is always `numerator /
+denominator` as defined here; `IPSEstimate.total_weight` is exposed only as
+a diagnostic and is never divided into `numerator` to produce
+`IPSEstimate.estimate` (that division is exactly `SNIPSEstimate.estimate`
+instead -- a genuinely different number, computed by the genuinely
+different `compute_snips`, from the identical per-task contributions).
 
 ===============================================================================
 8. POSITIVITY
@@ -273,6 +285,99 @@ zero-denominator convention already established in
 evaluation/funnel_metrics.py and evaluation/exposure_metrics.py. This
 module never returns a plausible-looking number (e.g. 0.0) when the
 estimator is actually unidentified from the data given.
+
+===============================================================================
+11. SNIPS: SELF-NORMALIZED IPS -- THE ONLY DIFFERENCE FROM IPS IS THE
+    DENOMINATOR
+===============================================================================
+
+`compute_snips`/`SNIPSEstimate` reuse EVERY estimand decision above
+UNCHANGED -- evaluation unit (section 1), target policy (section 2),
+logging-action/support rule (section 3), reward semantics (section 4),
+propensity semantics (section 5), the slate limitation (section 6), and
+positivity (section 8). Concretely: `compute_snips` calls the exact same
+`compute_task_ips` per task, with the exact same `target_policy`/
+`reward_kind` parameters, and only the AGGREGATION across tasks differs.
+This is enforced by construction, not merely documented: both `compute_ips`
+and `compute_snips` build their per-task `TaskIPSEstimate` tuple by calling
+`compute_task_ips` and then pool it through the shared, private
+`_pool_task_estimates` helper -- there is exactly one implementation of
+"which tasks are evaluated/supported/reward-defined" and "what a
+contributing task's weight/weighted_reward is" in this entire module.
+
+    IPS:      Sum_q  I_q * r_q / pi_q               SNIPS:    Sum_q  I_q * r_q / pi_q
+              -------------------------                       -------------------------
+                        N                                       Sum_q  I_q / pi_q
+
+(`q` indexes tasks; each task contributes AT MOST one target action, exactly
+as in every section above.) The NUMERATOR (`Sum_q I_q r_q / pi_q`) is
+IDENTICAL between the two estimators -- `IPSEstimate.numerator ==
+SNIPSEstimate.numerator` for the same `(evaluation_input, reward_kind,
+target_policy)` always holds exactly, not approximately. The DENOMINATOR is
+NOT: `IPSEstimate.estimate = numerator / IPSEstimate.denominator` (the
+reward-definable POPULATION SIZE, `evaluated_count - reward_undefined_
+count` -- a plain count, independent of the realized propensity values).
+`SNIPSEstimate.estimate = numerator / SNIPSEstimate.total_weight`, where
+`total_weight = Sum_q I_q / pi_q` is the SUM OF INVERSE-PROPENSITY WEIGHTS
+over exactly the supported, reward-defined tasks that contribute to the
+numerator -- NEVER the task count, candidate count, exposure count, or
+`IPSEstimate.denominator`. `SNIPSEstimate` deliberately has NO field named
+`denominator`, precisely so "the IPS denominator" and "the SNIPS
+denominator" can never be confused by name -- its own denominator is named
+`total_weight` (the mathematical formula above is what "denominator" means;
+the field name is unambiguous about which quantity it is).
+
+SCIENTIFIC INTERPRETATION (do not overclaim past this):
+  - IPS is population-normalized: unbiased for the target policy's value
+    under standard IPS assumptions (correct/positive logging propensities
+    for the target action, which section 8's validation enforces) -- but
+    can have HIGH VARIANCE when weights are large (section on "POSITIVITY"
+    diagnostics; `maximum_weight`/`effective_sample_size` size this up).
+  - SNIPS is self-normalized: dividing by the realized `total_weight`
+    instead of a fixed population size GENERALLY REDUCES VARIANCE IN
+    PRACTICE (the classic motivation for self-normalized importance
+    sampling), but this module makes NO stronger claim than that. SNIPS is
+    NOT claimed to be unbiased -- self-normalization introduces a genuine
+    FINITE-SAMPLE BIAS (the ratio of two random sums is not, in general, an
+    unbiased estimator of the ratio of their expectations), which
+    shrinks only asymptotically as the supported, reward-defined sample
+    grows. SNIPS does NOT solve positivity violations: it still requires
+    genuine target-action support (`total_weight == 0` -- no supported,
+    reward-defined task -- yields `estimate = NaN`, exactly like IPS, never
+    a smoothed or substituted number) and still uses the IDENTICAL
+    positivity-validated propensities as IPS (section 8) -- self-
+    normalizing the denominator does not relax what counts as a valid
+    propensity, and does not rescue an estimate from a genuinely
+    unsupported target policy. Neither estimator is claimed to identify a
+    causal effect beyond the standard off-policy-evaluation assumptions
+    already spelled out above (correct target-action determination,
+    correct logged propensities, no unmeasured confounding beyond what the
+    logging policy's own randomization already accounts for).
+
+REWARD-UNDEFINED / SUPPORT SEMANTICS ARE IDENTICAL TO IPS: a task that is
+supported but reward-undefined for `reward_kind` is excluded from BOTH
+`total_weight` and `numerator` (never folded in as an implicit zero-reward
+or a zero-weight term) -- the exact same exclusion rule as section 4,
+applied by the exact same shared pooling code. An unsupported task
+contributes literally nothing to `total_weight` either (there is no `I_q *
+1/pi_q` term to add when `I_q = 0` -- unlike `IPSEstimate.denominator`,
+which DOES count an unsupported task, `SNIPSEstimate.total_weight` never
+does, since `total_weight` sums weights only over CONTRIBUTING tasks).
+
+UNDEFINED ESTIMATE: `SNIPSEstimate.estimate` is `float("nan")` whenever
+`total_weight == 0` -- covering all three of: (a) zero evaluated tasks
+(empty `EvaluationInput`), (b) evaluated tasks with zero SUPPORTED target
+actions (`Sum_q I_q / pi_q` has no terms at all), and (c) supported tasks
+whose rewards are all undefined (excluded from `total_weight`, per above,
+leaving no terms). No artificial smoothing, clipping, or tiny-denominator
+substitution is ever applied -- identical to IPS's own convention
+(section 10).
+
+SLATE LIMITATION: identical to section 6 -- `compute_snips` reads the
+exact same per-task `candidate.propensity` (an exact-rank marginal,
+`pi(w,r|q)`), never a joint slate probability. SNIPS does not, and cannot
+from the current schema, average over top-N SLATES; it self-normalizes
+over the same population of single (worker, target_rank) actions IPS uses.
 """
 
 import math
@@ -546,6 +651,66 @@ class IPSEstimate:
     task_estimates: tuple
 
 
+@dataclass(frozen=True)
+class _PooledTaskContributions:
+    """
+    Private, shared aggregation over a tuple of `TaskIPSEstimate` --
+    everything `compute_ips` and `compute_snips` both need, computed
+    exactly once so there is a single implementation of "which tasks are
+    evaluated/supported/reward-defined" and "what a contributing task's
+    weight/weighted_reward is" (module docstring section 11). `compute_ips`
+    and `compute_snips` differ ONLY in which of these fields they divide by
+    to produce `estimate` -- `evaluated_count - reward_undefined_count`
+    (IPS) vs. `total_weight` (SNIPS).
+    """
+
+    evaluated_count: int
+    supported_count: int
+    unsupported_count: int
+    reward_undefined_count: int
+    numerator: float
+    total_weight: float
+    maximum_weight: float
+    effective_sample_size: float
+
+
+def _pool_task_estimates(task_estimates: tuple) -> _PooledTaskContributions:
+    evaluated = [t for t in task_estimates if t.target_action is not None]
+    evaluated_count = len(evaluated)
+    supported = [t for t in evaluated if t.supported]
+    supported_count = len(supported)
+    unsupported_count = evaluated_count - supported_count
+    reward_undefined_count = sum(1 for t in supported if t.reward is None)
+
+    contributing = [t for t in supported if t.reward is not None]
+    numerator = sum(t.weighted_reward for t in contributing)
+    weights = [t.weight for t in contributing]
+    total_weight = sum(weights) if weights else 0.0
+    maximum_weight = max(weights) if weights else math.nan
+    sum_w_sq = sum(w * w for w in weights)
+    effective_sample_size = _safe_rate(total_weight ** 2, sum_w_sq) if weights else math.nan
+
+    return _PooledTaskContributions(
+        evaluated_count=evaluated_count,
+        supported_count=supported_count,
+        unsupported_count=unsupported_count,
+        reward_undefined_count=reward_undefined_count,
+        numerator=numerator,
+        total_weight=total_weight,
+        maximum_weight=maximum_weight,
+        effective_sample_size=effective_sample_size,
+    )
+
+
+def _task_estimates(
+    evaluation_input: EvaluationInput, reward_kind: RewardKind, target_policy: TargetPolicy,
+) -> tuple:
+    return tuple(
+        compute_task_ips(task_record, reward_kind=reward_kind, target_policy=target_policy)
+        for task_record in evaluation_input.task_records
+    )
+
+
 def compute_ips(
     evaluation_input: EvaluationInput,
     reward_kind: RewardKind = RewardKind.BOOKING,
@@ -560,41 +725,105 @@ def compute_ips(
     `IPSEstimate(estimate=nan, numerator=0.0, denominator=0,
     evaluated_count=0, ..., task_estimates=())` -- see section 10.
     """
-    task_estimates = tuple(
-        compute_task_ips(task_record, reward_kind=reward_kind, target_policy=target_policy)
-        for task_record in evaluation_input.task_records
-    )
-
-    evaluated = [t for t in task_estimates if t.target_action is not None]
-    evaluated_count = len(evaluated)
-    supported = [t for t in evaluated if t.supported]
-    supported_count = len(supported)
-    unsupported_count = evaluated_count - supported_count
-    reward_undefined = [t for t in supported if t.reward is None]
-    reward_undefined_count = len(reward_undefined)
-    denominator = evaluated_count - reward_undefined_count
-
-    contributing = [t for t in supported if t.reward is not None]
-    numerator = sum(t.weighted_reward for t in contributing)
-    weights = [t.weight for t in contributing]
-    total_weight = sum(weights) if weights else 0.0
-    maximum_weight = max(weights) if weights else math.nan
-    sum_w_sq = sum(w * w for w in weights)
-    effective_sample_size = _safe_rate(total_weight ** 2, sum_w_sq) if weights else math.nan
+    task_estimates = _task_estimates(evaluation_input, reward_kind, target_policy)
+    pooled = _pool_task_estimates(task_estimates)
+    denominator = pooled.evaluated_count - pooled.reward_undefined_count
 
     return IPSEstimate(
         reward_kind=reward_kind,
-        estimate=_safe_rate(numerator, denominator),
-        numerator=numerator,
+        estimate=_safe_rate(pooled.numerator, denominator),
+        numerator=pooled.numerator,
         denominator=denominator,
-        evaluated_count=evaluated_count,
-        supported_count=supported_count,
-        unsupported_count=unsupported_count,
-        reward_undefined_count=reward_undefined_count,
-        positive_propensity_count=supported_count,
+        evaluated_count=pooled.evaluated_count,
+        supported_count=pooled.supported_count,
+        unsupported_count=pooled.unsupported_count,
+        reward_undefined_count=pooled.reward_undefined_count,
+        positive_propensity_count=pooled.supported_count,
         zero_or_missing_propensity_count=0,
-        total_weight=total_weight,
-        maximum_weight=maximum_weight,
-        effective_sample_size=effective_sample_size,
+        total_weight=pooled.total_weight,
+        maximum_weight=pooled.maximum_weight,
+        effective_sample_size=pooled.effective_sample_size,
+        task_estimates=task_estimates,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Aggregate SNIPS (module docstring section 11)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SNIPSEstimate:
+    """
+    The complete self-normalized-IPS result for one `EvaluationInput` and
+    one `(reward_kind, target_policy)` pair -- module docstring section 11.
+    `estimate = numerator / total_weight`, NaN when `total_weight == 0`.
+
+    Deliberately has NO field named `denominator`: `total_weight` (`Sum_q
+    I_q / pi_q` over supported, reward-defined tasks) IS the SNIPS
+    denominator, and naming it explicitly (rather than a generic
+    `denominator`) makes it impossible to confuse with `IPSEstimate.
+    denominator` (a plain count), even though both dataclasses are
+    produced from the identical `task_estimates`. `numerator` is exactly
+    `IPSEstimate.numerator` for the same inputs (module docstring section
+    11) -- normalization is the only difference between the two result
+    types, matching the only difference between the two estimators.
+    """
+
+    reward_kind: RewardKind
+    estimate: float
+    numerator: float
+    total_weight: float
+
+    evaluated_count: int
+    supported_count: int
+    unsupported_count: int
+    reward_undefined_count: int
+
+    positive_propensity_count: int
+    zero_or_missing_propensity_count: int
+
+    maximum_weight: float
+    effective_sample_size: float
+
+    task_estimates: tuple
+
+
+def compute_snips(
+    evaluation_input: EvaluationInput,
+    reward_kind: RewardKind = RewardKind.BOOKING,
+    target_policy: TargetPolicy = model_top1_at_rank1,
+) -> SNIPSEstimate:
+    """
+    Compute the complete self-normalized-IPS result for `evaluation_input`
+    -- module docstring section 11. Uses the IDENTICAL per-task
+    `TaskIPSEstimate`s `compute_ips` would produce for the same
+    `(reward_kind, target_policy)` (both call `compute_task_ips`, and both
+    pool through `_pool_task_estimates`); the only difference is dividing
+    `numerator` by `total_weight` (`Sum_q I_q / pi_q`) rather than by the
+    population count `IPSEstimate.denominator`.
+
+    An empty `EvaluationInput`, an `evaluation_input` with zero supported
+    target actions, or one where every supported task's reward is
+    undefined all yield `total_weight == 0` and hence
+    `SNIPSEstimate(estimate=nan, ...)` -- see section 11's "UNDEFINED
+    ESTIMATE".
+    """
+    task_estimates = _task_estimates(evaluation_input, reward_kind, target_policy)
+    pooled = _pool_task_estimates(task_estimates)
+
+    return SNIPSEstimate(
+        reward_kind=reward_kind,
+        estimate=_safe_rate(pooled.numerator, pooled.total_weight),
+        numerator=pooled.numerator,
+        total_weight=pooled.total_weight,
+        evaluated_count=pooled.evaluated_count,
+        supported_count=pooled.supported_count,
+        unsupported_count=pooled.unsupported_count,
+        reward_undefined_count=pooled.reward_undefined_count,
+        positive_propensity_count=pooled.supported_count,
+        zero_or_missing_propensity_count=0,
+        maximum_weight=pooled.maximum_weight,
+        effective_sample_size=pooled.effective_sample_size,
         task_estimates=task_estimates,
     )

@@ -1,8 +1,9 @@
 """
 Tests for evaluation/ips.py's ORDINARY (population-normalized) INVERSE
-PROPENSITY SCORING estimator: RewardKind, extract_reward, TargetAction,
-TargetPolicy, model_rank_at_target_rank, model_top1_at_rank1,
-TaskIPSEstimate, IPSEstimate, compute_task_ips, compute_ips.
+PROPENSITY SCORING estimator AND SELF-NORMALIZED IPS (SNIPS): RewardKind,
+extract_reward, TargetAction, TargetPolicy, model_rank_at_target_rank,
+model_top1_at_rank1, TaskIPSEstimate, IPSEstimate, SNIPSEstimate,
+compute_task_ips, compute_ips, compute_snips.
 
 Core thesis under test (see evaluation/ips.py's own module docstring for
 the full reasoning): the evaluation unit is ONE TASK, contributing AT MOST
@@ -13,7 +14,13 @@ invalidate the target policy; it just means that task's indicator is 0.
 Candidate-level propensity is not slate propensity: a candidate's own
 TaskIPSEstimate never depends on which OTHER candidates share its task.
 `estimate = numerator / denominator` (ordinary IPS) is never accidentally
-`numerator / total_weight` (SNIPS).
+`numerator / total_weight` (SNIPS) -- and conversely, SNIPS's own
+`estimate = numerator / total_weight` is never accidentally
+`numerator / evaluated_count` (that would be IPS). IPS and SNIPS share the
+IDENTICAL target-policy/reward/support/propensity machinery
+(`compute_task_ips`); the SNIPS-specific tests below (grouped under their
+own banner near the end of this file) exist to prove ONLY the
+normalization differs.
 
 Per the existing test-suite convention (tests/test_evaluation_input.py,
 tests/test_funnel_metrics.py, tests/test_exposure_metrics.py), fixtures
@@ -47,9 +54,11 @@ from evaluation.harness import (
 from evaluation.ips import (
     IPSEstimate,
     RewardKind,
+    SNIPSEstimate,
     TargetAction,
     TaskIPSEstimate,
     compute_ips,
+    compute_snips,
     compute_task_ips,
     extract_reward,
     model_rank_at_target_rank,
@@ -159,7 +168,7 @@ def test_ips_never_recomputes_propensity_or_exposure_policy():
     from evaluation import ips
 
     for func in (
-        ips.compute_task_ips, ips.compute_ips, ips.extract_reward,
+        ips.compute_task_ips, ips.compute_ips, ips.compute_snips, ips.extract_reward,
         ips.model_rank_at_target_rank, ips._validate_propensity,
     ):
         source = inspect.getsource(func)
@@ -738,3 +747,526 @@ def test_no_slate_level_api_exists():
     source = IPS_SOURCE.read_text().lower()
     for forbidden_term in ("slate_propensity", "slate_probability", "compute_slate_ips", "joint_propensity"):
         assert forbidden_term not in source
+
+
+# ===========================================================================
+# ===========================================================================
+# SNIPS (Self-Normalized IPS) -- grouped separately below.
+#
+# Core rule under test throughout this section: SNIPS reuses IDENTICAL
+# target-policy/reward/support/propensity machinery (compute_task_ips) --
+# the ONLY difference from IPS is dividing by total_weight (Sum I_q/pi_q
+# over supported, reward-defined tasks) instead of the population count.
+# ===========================================================================
+# ===========================================================================
+
+
+# ===========================================================================
+# CRITICAL: IPS vs SNIPS produce different values on a deterministic example
+# ===========================================================================
+
+def test_ips_and_snips_differ_on_a_hand_computed_example():
+    """task A: reward=1, propensity=1 -> weight 1, weighted_reward 1.
+    task B: reward=0, propensity=0.5 -> weight 2, weighted_reward 0.
+    IPS numerator = 1 + 0 = 1; IPS denominator = 2 -> IPS = 0.5.
+    SNIPS numerator = 1 (identical); total_weight = 1 + 2 = 3 -> SNIPS = 1/3."""
+    task_a = _task_record("task_a", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[1.0],
+                           interactions=[_interaction("A", funnel_depth=3)])
+    task_b = _task_record("task_b", {"B": 1.0}, exposed_worker_ids=["B"], propensities=[0.5],
+                           interactions=[_interaction("B", funnel_depth=1)])
+    evaluation_input = EvaluationInput(task_records=(task_a, task_b))
+
+    ips_result = compute_ips(evaluation_input)
+    snips_result = compute_snips(evaluation_input)
+
+    assert ips_result.numerator == pytest.approx(1.0)
+    assert ips_result.denominator == 2
+    assert ips_result.estimate == pytest.approx(0.5)
+
+    assert snips_result.numerator == pytest.approx(1.0)
+    assert snips_result.total_weight == pytest.approx(3.0)
+    assert snips_result.estimate == pytest.approx(1.0 / 3.0)
+
+    assert ips_result.estimate != pytest.approx(snips_result.estimate)
+    # the numerators are the exact same quantity, by construction
+    assert ips_result.numerator == pytest.approx(snips_result.numerator)
+
+
+# ===========================================================================
+# CRITICAL: SNIPS does not use the IPS population denominator
+# ===========================================================================
+
+def test_snips_does_not_use_ips_population_denominator():
+    """Three supported tasks with unequal propensities -> total_weight !=
+    evaluated_count, and numerator != IPS_denominator * SNIPS_estimate in
+    general. SNIPS must use total inverse-propensity weight, not the task
+    count."""
+    tasks = [
+        _task_record(f"task_snips_denom_{i}", {"W": 1.0}, exposed_worker_ids=["W"], propensities=[p],
+                      interactions=[_interaction("W", funnel_depth=3)])
+        for i, p in enumerate([0.2, 0.4, 0.8])
+    ]
+    evaluation_input = EvaluationInput(task_records=tuple(tasks))
+
+    ips_result = compute_ips(evaluation_input)
+    snips_result = compute_snips(evaluation_input)
+
+    numerator = 1.0 / 0.2 + 1.0 / 0.4 + 1.0 / 0.8
+    total_weight = 1 / 0.2 + 1 / 0.4 + 1 / 0.8
+    assert ips_result.denominator == 3
+    assert numerator != pytest.approx(ips_result.denominator * snips_result.estimate)
+
+    assert snips_result.total_weight == pytest.approx(total_weight)
+    assert snips_result.estimate == pytest.approx(numerator / total_weight)
+    # explicitly not numerator / evaluated_count (that would be IPS)
+    assert snips_result.estimate != pytest.approx(numerator / snips_result.evaluated_count)
+    assert snips_result.estimate == pytest.approx(ips_result.numerator / snips_result.total_weight)
+
+
+# ===========================================================================
+# CRITICAL: IPS regression -- IPS still uses the population denominator,
+# never total_weight, after adding SNIPS
+# ===========================================================================
+
+def test_ips_still_uses_population_denominator_not_total_weight_after_snips_added():
+    task_a = _task_record("task_reg_a", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                           interactions=[_interaction("A", funnel_depth=3)])
+    task_b = _task_record("task_reg_b", {"B": 1.0}, exposed_worker_ids=["B"], propensities=[0.1],
+                           interactions=[_interaction("B", funnel_depth=3)])
+    evaluation_input = EvaluationInput(task_records=(task_a, task_b))
+
+    ips_result = compute_ips(evaluation_input)
+    numerator = 1.0 / 0.5 + 1.0 / 0.1
+    assert ips_result.numerator == pytest.approx(numerator)
+    assert ips_result.denominator == 2
+    assert ips_result.estimate == pytest.approx(numerator / 2)
+    assert ips_result.estimate != pytest.approx(numerator / ips_result.total_weight)
+
+
+# ===========================================================================
+# 1-2: Empty input / no supported target actions -> both are NaN for SNIPS
+# (unlike IPS, where "no supported" still gives a defined 0.0)
+# ===========================================================================
+
+def test_snips_empty_evaluation_input():
+    result = compute_snips(EvaluationInput(task_records=()))
+    assert result.evaluated_count == 0
+    assert result.total_weight == 0.0
+    assert math.isnan(result.estimate)
+
+
+def test_snips_no_supported_target_actions_is_nan_unlike_ips_zero():
+    """IPS's 'no supported target actions' case yields a DEFINED 0.0
+    (denominator is the population count, still nonzero). SNIPS's
+    denominator (total_weight) has no terms at all in that case -> NaN."""
+    record = _task_record("task_ns", {"A": 2.0, "B": 1.0}, exposed_worker_ids=["B"], top_n=2)
+    evaluation_input = EvaluationInput(task_records=(record,))
+
+    ips_result = compute_ips(evaluation_input)
+    snips_result = compute_snips(evaluation_input)
+
+    assert ips_result.estimate == 0.0
+    assert snips_result.total_weight == 0.0
+    assert math.isnan(snips_result.estimate)
+
+
+# ===========================================================================
+# 3-4: One supported target action, reward 1 / reward 0
+# ===========================================================================
+
+def test_snips_one_supported_reward_one_self_normalizes_to_the_reward_itself():
+    """With exactly one contributing observation, SNIPS reduces to the raw
+    reward: (r/pi) / (1/pi) == r, regardless of pi -- a useful sanity
+    property distinct from IPS, which would instead divide by the
+    population count."""
+    record = _task_record("task_s1", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.13],
+                           interactions=[_interaction("A", funnel_depth=3)])
+    result = compute_snips(EvaluationInput(task_records=(record,)))
+    assert result.estimate == pytest.approx(1.0)
+
+
+def test_snips_one_supported_reward_zero():
+    record = _task_record("task_s0", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.13],
+                           interactions=[_interaction("A", funnel_depth=1)])
+    result = compute_snips(EvaluationInput(task_records=(record,)))
+    assert result.numerator == 0.0
+    assert result.total_weight == pytest.approx(1.0 / 0.13)
+    assert result.estimate == 0.0
+
+
+# ===========================================================================
+# 5-6: Multiple supported tasks / unsupported mixed with supported
+# ===========================================================================
+
+def test_snips_multiple_supported_tasks_is_a_weighted_average_of_rewards():
+    """SNIPS with only-binary rewards is exactly the propensity-weighted
+    average of the observed rewards among contributing tasks."""
+    record_1 = _task_record("task_m1", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                             interactions=[_interaction("A", funnel_depth=3)])  # reward 1, weight 2
+    record_2 = _task_record("task_m2", {"B": 1.0}, exposed_worker_ids=["B"], propensities=[0.25],
+                             interactions=[_interaction("B", funnel_depth=0)])  # reward 0, weight 4
+    result = compute_snips(EvaluationInput(task_records=(record_1, record_2)))
+    expected = (1.0 * 2.0 + 0.0 * 4.0) / (2.0 + 4.0)
+    assert result.estimate == pytest.approx(expected)
+
+
+def test_snips_unsupported_tasks_contribute_nothing_to_total_weight_or_numerator():
+    supported = _task_record("task_us_sup", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                              interactions=[_interaction("A", funnel_depth=3)])
+    unsupported = _task_record("task_us_unsup", {"C": 2.0, "D": 1.0}, exposed_worker_ids=["D"], top_n=2)
+    result = compute_snips(EvaluationInput(task_records=(supported, unsupported)))
+    assert result.evaluated_count == 2
+    assert result.unsupported_count == 1
+    assert result.total_weight == pytest.approx(2.0)  # only the supported task's weight
+    assert result.estimate == pytest.approx(1.0)  # same as the single-supported-task case
+
+
+# ===========================================================================
+# 7-8: Undefined-reward tasks / all rewards undefined
+# ===========================================================================
+
+def test_snips_reward_undefined_task_excluded_from_total_weight_and_numerator():
+    supported_defined = _task_record("task_ud_def", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                                      interactions=[_interaction("A", funnel_depth=3)])
+    supported_undefined = _task_record("task_ud_undef", {"B": 1.0}, exposed_worker_ids=["B"], propensities=[0.9],
+                                        interactions=[])  # exposed at target rank, no interaction row
+    result = compute_snips(EvaluationInput(task_records=(supported_defined, supported_undefined)))
+    assert result.reward_undefined_count == 1
+    assert result.total_weight == pytest.approx(2.0)  # 1/0.5 only -- NOT 1/0.5 + 1/0.9
+    assert result.estimate == pytest.approx(1.0)
+
+
+def test_snips_all_rewards_undefined_is_nan():
+    record = _task_record("task_all_undef", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5], interactions=[])
+    result = compute_snips(EvaluationInput(task_records=(record,)))
+    assert result.supported_count == 1
+    assert result.reward_undefined_count == 1
+    assert result.total_weight == 0.0
+    assert math.isnan(result.estimate)
+
+
+# ===========================================================================
+# 9-13: Propensity validation (reused from compute_task_ips, exercised via
+# compute_snips)
+# ===========================================================================
+
+def test_snips_missing_propensity_validation_fails():
+    record = _record("task_x", (_row("A", propensity=None, interaction=_interaction("A", funnel_depth=3)),))
+    with pytest.raises(ValueError, match="no propensity recorded"):
+        compute_snips(EvaluationInput(task_records=(record,)))
+
+
+def test_snips_zero_propensity_validation_fails():
+    record = _record("task_x", (_row("A", propensity=0.0, interaction=_interaction("A", funnel_depth=3)),))
+    with pytest.raises(ValueError, match="outside the valid range"):
+        compute_snips(EvaluationInput(task_records=(record,)))
+
+
+def test_snips_negative_propensity_validation_fails():
+    record = _record("task_x", (_row("A", propensity=-0.2, interaction=_interaction("A", funnel_depth=3)),))
+    with pytest.raises(ValueError, match="outside the valid range"):
+        compute_snips(EvaluationInput(task_records=(record,)))
+
+
+def test_snips_propensity_greater_than_one_validation_fails():
+    record = _record("task_x", (_row("A", propensity=2.0, interaction=_interaction("A", funnel_depth=3)),))
+    with pytest.raises(ValueError, match="outside the valid range"):
+        compute_snips(EvaluationInput(task_records=(record,)))
+
+
+def test_snips_nan_propensity_validation_fails():
+    record = _record("task_x", (_row("A", propensity=float("nan"), interaction=_interaction("A", funnel_depth=3)),))
+    with pytest.raises(ValueError, match="non-finite propensity"):
+        compute_snips(EvaluationInput(task_records=(record,)))
+
+
+# ===========================================================================
+# 14: Very small propensity -- SNIPS stays bounded, unlike IPS
+# ===========================================================================
+
+def test_snips_very_small_propensity_stays_bounded_unlike_ips():
+    record = _task_record("task_tiny", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[1e-6],
+                           interactions=[_interaction("A", funnel_depth=3)])
+    evaluation_input = EvaluationInput(task_records=(record,))
+    ips_result = compute_ips(evaluation_input)
+    snips_result = compute_snips(evaluation_input)
+
+    assert ips_result.estimate == pytest.approx(1e6)  # blows up: numerator / 1 task
+    assert snips_result.estimate == pytest.approx(1.0)  # self-normalizes back to the raw reward
+
+
+# ===========================================================================
+# 15-16: Unequal candidate counts / multiple candidates in one task
+# ===========================================================================
+
+def test_snips_multiple_tasks_unequal_candidate_counts():
+    record_a = _task_record("task_uc_a", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                             interactions=[_interaction("A", funnel_depth=3)])
+    record_b = _task_record("task_uc_b", {"X": 3.0, "Y": 2.0, "Z": 1.0}, exposed_worker_ids=["X", "Y", "Z"],
+                             top_n=3, propensities=[0.5, 0.3, 0.2],
+                             interactions=[_interaction("X", funnel_depth=4, booking_outcome="completed")])
+    result = compute_snips(EvaluationInput(task_records=(record_a, record_b)))
+    assert result.evaluated_count == 2
+    assert result.total_weight == pytest.approx(2.0 + 2.0)
+
+
+def test_snips_multiple_candidates_within_one_task_only_target_matters():
+    record = _record("task_x", (
+        _row("A", model_rank=1, exposed=True, exposure_rank=1, propensity=0.4,
+             interaction=_interaction("A", funnel_depth=3)),
+        _row("B", model_rank=2, exposed=True, exposure_rank=2, propensity=0.9,
+             interaction=_interaction("B", funnel_depth=4, booking_outcome="completed", rating=5)),
+        _row("C", model_rank=3, exposed=False, exposure_rank=None, propensity=None),
+    ))
+    result = compute_snips(EvaluationInput(task_records=(record,)))
+    assert result.total_weight == pytest.approx(1.0 / 0.4)  # B's weight never enters
+    assert result.estimate == pytest.approx(1.0)
+
+
+# ===========================================================================
+# 17-19: Target action vs actual exposure / model top-1 / general policy
+# ===========================================================================
+
+def test_snips_target_action_differs_from_actual_exposure():
+    record = _task_record("task_diff", {"A": 2.0, "B": 1.0}, exposed_worker_ids=["B", "A"], top_n=2)
+    task_result = compute_task_ips(record)  # shared machinery -- identical to what compute_snips uses
+    assert task_result.target_action.worker_id == "A"
+    assert task_result.supported is False
+
+    result = compute_snips(EvaluationInput(task_records=(record,)))
+    assert result.unsupported_count == 1
+    assert result.total_weight == 0.0
+    assert math.isnan(result.estimate)
+
+
+def test_snips_default_target_policy_is_model_top1_at_rank1():
+    record = _task_record("task_top1", {"A": 2.0, "B": 1.0}, exposed_worker_ids=["A"], top_n=2, propensities=[0.5],
+                           interactions=[_interaction("A", funnel_depth=3)])
+    result = compute_snips(EvaluationInput(task_records=(record,)))
+    assert result.task_estimates[0].target_action == TargetAction(worker_id="A", target_rank=1)
+    assert result.estimate == pytest.approx(1.0)
+
+
+def test_snips_general_model_rank_at_target_rank_policy():
+    """target policy: 'would the model's #2 pick have been shown at
+    logging rank 1?'"""
+    policy = model_rank_at_target_rank(2, 1)
+    record = _task_record("task_gen", {"A": 3.0, "B": 2.0, "C": 1.0}, exposed_worker_ids=["B"], top_n=3,
+                           propensities=[0.5], interactions=[_interaction("B", funnel_depth=3)])
+    result = compute_snips(EvaluationInput(task_records=(record,)), target_policy=policy)
+    assert result.task_estimates[0].target_action == TargetAction(worker_id="B", target_rank=1)
+    assert result.estimate == pytest.approx(1.0)
+
+
+# ===========================================================================
+# 20-22: Rating / booking / completion reward with SNIPS
+# ===========================================================================
+
+def test_snips_rating_reward():
+    completed_rated = _task_record("task_r1", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                                    interactions=[_interaction("A", funnel_depth=4, booking_outcome="completed", rating=4)])
+    completed_not_rated = _task_record("task_r2", {"B": 1.0}, exposed_worker_ids=["B"], propensities=[0.5],
+                                        interactions=[_interaction("B", funnel_depth=4, booking_outcome="completed", rating=np.nan)])
+    result = compute_snips(EvaluationInput(task_records=(completed_rated, completed_not_rated)), reward_kind=RewardKind.RATING)
+    assert result.reward_undefined_count == 1
+    assert result.total_weight == pytest.approx(2.0)  # only the rated task's weight
+    assert result.estimate == pytest.approx(4.0)
+
+
+def test_snips_booking_reward():
+    record = _task_record("task_book", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                           interactions=[_interaction("A", funnel_depth=3, booking_outcome="not_completed")])
+    result = compute_snips(EvaluationInput(task_records=(record,)), reward_kind=RewardKind.BOOKING)
+    assert result.estimate == pytest.approx(1.0)
+
+
+def test_snips_completion_reward():
+    booked_not_completed = _task_record("task_comp1", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                                         interactions=[_interaction("A", funnel_depth=3, booking_outcome="not_completed")])
+    result = compute_snips(EvaluationInput(task_records=(booked_not_completed,)), reward_kind=RewardKind.COMPLETION)
+    assert result.estimate == pytest.approx(0.0)
+
+
+# ===========================================================================
+# 23-24: Target policy independence from observed outcome / exposure
+# (shared machinery -- proven once for both estimators via
+# test_target_policy_does_not_depend_on_observed_outcome/actual_exposure
+# above; re-affirmed here at the compute_snips level)
+# ===========================================================================
+
+def test_snips_target_policy_independent_of_outcome_and_exposure():
+    record_a = _record("task_ia", (
+        _row("A", model_rank=1, exposed=True, exposure_rank=1, propensity=0.5,
+             interaction=_interaction("A", funnel_depth=4, booking_outcome="completed", rating=5)),
+        _row("B", model_rank=2, exposed=False, exposure_rank=None, propensity=None),
+    ))
+    record_b = _record("task_ib", (
+        _row("A", model_rank=1, exposed=False, exposure_rank=None, propensity=None),
+        _row("B", model_rank=2, exposed=True, exposure_rank=1, propensity=0.5),
+    ))
+    assert model_top1_at_rank1(record_a) == model_top1_at_rank1(record_b) == TargetAction("A", 1)
+
+
+# ===========================================================================
+# 25: Candidate-level propensity is not slate propensity, for SNIPS too
+# ===========================================================================
+
+def test_snips_propensity_is_per_candidate_not_per_slate():
+    target_row = lambda: _row(  # noqa: E731
+        "TARGET", model_rank=1, exposed=True, exposure_rank=1, propensity=0.3,
+        interaction=_interaction("TARGET", funnel_depth=3),
+    )
+    small_slate = _record("task_snips_small", (target_row(), _row("X", model_rank=2, exposed=False, exposure_rank=None, propensity=None)))
+    large_slate = _record("task_snips_large", (
+        target_row(),
+        _row("P", model_rank=2, exposed=True, exposure_rank=2, propensity=0.4, interaction=_interaction("P", funnel_depth=4, booking_outcome="completed")),
+        _row("Q", model_rank=3, exposed=True, exposure_rank=3, propensity=0.2, interaction=_interaction("Q", funnel_depth=0)),
+    ))
+    small_result = compute_snips(EvaluationInput(task_records=(small_slate,)))
+    large_result = compute_snips(EvaluationInput(task_records=(large_slate,)))
+    assert small_result.estimate == large_result.estimate == pytest.approx(1.0)
+    assert small_result.total_weight == large_result.total_weight == pytest.approx(1.0 / 0.3)
+
+
+# ===========================================================================
+# 26: Zero denominator (total_weight) returns NaN -- already covered by
+# several tests above; one more explicit, minimal case.
+# ===========================================================================
+
+def test_snips_zero_total_weight_returns_nan_never_zero():
+    result = compute_snips(EvaluationInput(task_records=()))
+    assert result.total_weight == 0.0
+    assert math.isnan(result.estimate)
+    assert result.estimate != 0.0  # NaN != 0.0 is True in Python; assert explicitly, not vacuously
+
+
+# ===========================================================================
+# 27: SNIPS normalization differs from IPS (dedicated field-level check)
+# ===========================================================================
+
+def test_snips_estimate_field_and_ips_estimate_field_come_from_different_formulas():
+    record_a = _task_record("task_diffnorm_a", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                             interactions=[_interaction("A", funnel_depth=3)])
+    record_b = _task_record("task_diffnorm_b", {"B": 1.0}, exposed_worker_ids=["B"], propensities=[0.9],
+                             interactions=[_interaction("B", funnel_depth=3)])
+    evaluation_input = EvaluationInput(task_records=(record_a, record_b))
+    ips_result = compute_ips(evaluation_input)
+    snips_result = compute_snips(evaluation_input)
+
+    assert not hasattr(snips_result, "denominator")  # SNIPS never exposes an ambiguous "denominator" field
+    assert ips_result.numerator == pytest.approx(snips_result.numerator)
+    assert ips_result.estimate == pytest.approx(ips_result.numerator / ips_result.denominator)
+    assert snips_result.estimate == pytest.approx(snips_result.numerator / snips_result.total_weight)
+    assert ips_result.estimate != pytest.approx(snips_result.estimate)
+
+
+# ===========================================================================
+# 28: Existing IPS remains unchanged (broad regression sanity)
+# ===========================================================================
+
+def test_snips_addition_does_not_change_ips_hand_computed_arithmetic():
+    """Re-run the exact IPS hand-computed example from earlier in this file
+    to confirm the internal refactor (shared _pool_task_estimates) changed
+    nothing about IPS's own output."""
+    record_a = _task_record(
+        "task_regress_a", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+        interactions=[_interaction("A", funnel_depth=4, booking_outcome="completed")],
+    )
+    record_b = _task_record(
+        "task_regress_b", {"B": 1.0}, exposed_worker_ids=["B"], propensities=[0.25],
+        interactions=[_interaction("B", funnel_depth=2)],
+    )
+    record_c = _task_record("task_regress_c", {"C": 2.0, "D": 1.0}, exposed_worker_ids=["D"], top_n=2)
+    result = compute_ips(EvaluationInput(task_records=(record_a, record_b, record_c)))
+    assert result.numerator == pytest.approx(2.0)
+    assert result.denominator == 3
+    assert result.estimate == pytest.approx(2.0 / 3.0)
+
+
+# ===========================================================================
+# WEIGHT TESTS 1-9
+# ===========================================================================
+
+@pytest.mark.parametrize("propensity,expected_weight", [(1.0, 1.0), (0.5, 2.0), (0.25, 4.0)])
+def test_weight_is_inverse_propensity(propensity, expected_weight):
+    record = _task_record("task_w", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[propensity],
+                           interactions=[_interaction("A", funnel_depth=3)])
+    task_result = compute_task_ips(record)
+    assert task_result.weight == pytest.approx(expected_weight)
+
+
+def test_mixed_weights_sum_correctly_in_snips_total_weight():
+    records = [
+        _task_record(f"task_mixed_{i}", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[p],
+                      interactions=[_interaction("A", funnel_depth=3)])
+        for i, p in enumerate([1.0, 0.5, 0.25])
+    ]
+    result = compute_snips(EvaluationInput(task_records=tuple(records)))
+    assert result.total_weight == pytest.approx(1.0 + 2.0 + 4.0)
+
+
+def test_large_inverse_propensity_weight_in_snips():
+    record = _task_record("task_large_w", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[1e-5],
+                           interactions=[_interaction("A", funnel_depth=3)])
+    result = compute_snips(EvaluationInput(task_records=(record,)))
+    assert result.maximum_weight == pytest.approx(1e5)
+
+
+def test_reward_zero_with_large_weight_remains_weighted_reward_zero():
+    record = _task_record("task_zero_large_w", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[1e-5],
+                           interactions=[_interaction("A", funnel_depth=0)])
+    task_result = compute_task_ips(record)
+    assert task_result.weight == pytest.approx(1e5)
+    assert task_result.weighted_reward == pytest.approx(0.0)
+    result = compute_snips(EvaluationInput(task_records=(record,)))
+    assert result.numerator == pytest.approx(0.0)
+    assert result.estimate == pytest.approx(0.0)
+
+
+def test_total_weight_is_exactly_the_sum_of_inverse_propensities():
+    propensities = [0.5, 0.2, 0.1]
+    records = [
+        _task_record(f"task_tw_{i}", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[p],
+                      interactions=[_interaction("A", funnel_depth=3)])
+        for i, p in enumerate(propensities)
+    ]
+    result = compute_snips(EvaluationInput(task_records=tuple(records)))
+    assert result.total_weight == pytest.approx(sum(1.0 / p for p in propensities))
+
+
+def test_maximum_weight_is_the_largest_inverse_propensity():
+    propensities = [0.5, 0.2, 0.9]
+    records = [
+        _task_record(f"task_mw_{i}", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[p],
+                      interactions=[_interaction("A", funnel_depth=3)])
+        for i, p in enumerate(propensities)
+    ]
+    result = compute_snips(EvaluationInput(task_records=tuple(records)))
+    assert result.maximum_weight == pytest.approx(max(1.0 / p for p in propensities))
+
+
+def test_snips_ess_matches_ips_ess_known_case_weights_1_2_3():
+    """weights = 1/propensity = [1, 2, 3] -> ESS = 36/14, identical
+    diagnostic convention to IPS's own effective_sample_size."""
+    records = [
+        _task_record(f"task_snips_ess_{i}", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[p],
+                      interactions=[_interaction("A", funnel_depth=3)])
+        for i, p in enumerate([1.0, 0.5, 1.0 / 3.0])
+    ]
+    evaluation_input = EvaluationInput(task_records=tuple(records))
+    ips_result = compute_ips(evaluation_input)
+    snips_result = compute_snips(evaluation_input)
+    assert snips_result.effective_sample_size == pytest.approx(36.0 / 14.0)
+    assert snips_result.effective_sample_size == pytest.approx(ips_result.effective_sample_size)
+
+
+# ===========================================================================
+# Positive-propensity / zero-or-missing diagnostics parity with IPS
+# ===========================================================================
+
+def test_snips_positive_and_zero_or_missing_propensity_diagnostics():
+    record = _task_record("task_diag", {"A": 1.0}, exposed_worker_ids=["A"], propensities=[0.5],
+                           interactions=[_interaction("A", funnel_depth=3)])
+    result = compute_snips(EvaluationInput(task_records=(record,)))
+    assert result.positive_propensity_count == result.supported_count == 1
+    assert result.zero_or_missing_propensity_count == 0
