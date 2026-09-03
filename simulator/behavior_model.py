@@ -790,7 +790,7 @@ def run_cascade(shown_list: pd.DataFrame, hidden_state_bundle: dict, rng) -> dic
 # pure core plus one world-level looping entry point in the same module).
 # ---------------------------------------------------------------------------
 
-def _build_task_hidden_state_bundle(
+def build_task_hidden_state_bundle(
     observable_task_row: pd.Series,
     customer_row: pd.Series,
     shown_worker_ids,
@@ -807,6 +807,22 @@ def _build_task_hidden_state_bundle(
     precomputed suitability S (looked up, never recomputed -- Section 17),
     and the small observable per-worker signals view/contact/booking
     probability are permitted to use.
+
+    PUBLIC (Ground-Truth Reconstruction + Evaluation Input Seam milestone):
+    this is the single canonical implementation of hidden_state_bundle
+    construction -- `generate_behavior` below (world-generation time) and
+    `simulator.replay` (re-exporting this exact function for evaluation-/
+    experiments-side replay, alongside `KeyedReplayDrawSource`) both call
+    it, unchanged. No second copy of this assembly logic exists anywhere in
+    the repository. Deterministic and free of randomness: every value here
+    is either read directly from an already-generated ground-truth/
+    observable table or recomputed from purely OBSERVABLE fields
+    (`category_match_score`, `price_fit` -- the same small heuristics
+    `simulator.exposure_policy`/`simulator.candidate_filter` independently
+    duplicate for their own purposes, never a hidden-truth substitute);
+    `S` (suitability) is looked up from an already-computed table, never
+    used as a stand-in for `true_competence`/`true_reliability`, which are
+    read from hidden worker state directly and independently of it.
     """
     bridge_grants = _bridge_grants(taxonomy)
     task_id = observable_task_row["task_id"]
@@ -896,7 +912,7 @@ def generate_behavior(
         customer_row = hidden_customers_idx.loc[task_row["customer_id"]]
         shown_worker_ids = shown["worker_id"].tolist()
 
-        bundle = _build_task_hidden_state_bundle(
+        bundle = build_task_hidden_state_bundle(
             task_row, customer_row, shown_worker_ids,
             hidden_workers_idx, observable_workers_idx, suitability_by_pair, taxonomy,
         )

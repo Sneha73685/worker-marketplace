@@ -424,14 +424,48 @@ def test_ranking_length_is_not_capped_by_any_top_n():
     assert len(result["interactions"]) == 20
 
 
-def test_replay_module_never_references_generation_or_persistence_stages():
+def test_replay_module_never_references_generation_stages():
+    """Was "...or_persistence_stages" -- `simulator.persistence` was
+    removed from the forbidden set by the Funnel Evaluation Harness
+    milestone, which added a deliberate, narrow re-export of three read
+    functions (read_hidden_worker_state/read_hidden_customer_state/
+    read_suitability) through this module, extending the same mechanism
+    already used for KeyedReplayDrawSource/build_task_hidden_state_bundle
+    so evaluation/funnel_metrics.py can reach them without importing
+    simulator.persistence directly (which the import-boundary test still
+    forbids for all of evaluation/). This import does NOT mean
+    replay_funnel performs file I/O -- it still doesn't, proven
+    behaviorally, not just by import absence, in
+    test_replay_funnel_never_touches_the_filesystem below. The real
+    invariant this test protects -- replay never reaches into GENERATION
+    logic (candidate filtering, suitability computation, world building,
+    hidden-state/worker/customer/task generation) -- is unaffected and
+    still fully checked here."""
     imported = _imported_modules(REPLAY_SOURCE)
     forbidden_modules = {
         "simulator.candidate_filter", "simulator.suitability", "simulator.worker_gen",
         "simulator.customer_gen", "simulator.task_gen", "simulator.exposure_policy",
-        "simulator.world_builder", "simulator.hidden_state", "simulator.persistence",
+        "simulator.world_builder", "simulator.hidden_state",
     }
     assert not (imported & forbidden_modules)
+
+
+def test_replay_module_persistence_import_is_exactly_the_three_sanctioned_read_functions():
+    """The one narrowing this test's sibling above allows: confirm the
+    persistence import is exactly the three read functions this milestone
+    added for re-export, never write functions, never a wildcard import,
+    never the module-level `persistence` name itself (which would allow
+    arbitrary attribute access)."""
+    tree = ast.parse(REPLAY_SOURCE.read_text())
+    persistence_imports = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "simulator.persistence":
+            persistence_imports.update(alias.name for alias in node.names)
+        if isinstance(node, ast.Import):
+            assert not any(alias.name == "simulator.persistence" for alias in node.names), (
+                "replay.py must not `import simulator.persistence` as a whole module"
+            )
+    assert persistence_imports == {"read_hidden_worker_state", "read_hidden_customer_state", "read_suitability"}
 
 
 # ---------------------------------------------------------------------------

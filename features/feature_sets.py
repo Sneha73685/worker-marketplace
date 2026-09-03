@@ -24,7 +24,7 @@ of them need features this milestone does not implement (`urgency`,
 `contact_booking_conversion`, `budget_missing` all remain canonical-but-
 unimplemented, exactly as before this milestone).
 
-THREE DISTINCT, DELIBERATELY UNCOLLAPSED RESPONSIBILITIES (do not merge
+FOUR DISTINCT, DELIBERATELY UNCOLLAPSED RESPONSIBILITIES (do not merge
 them): `FEATURE_SETS` says WHICH canonical feature NAMES (strings, never
 function objects) a stage uses; `features.boundary.CANONICAL_FEATURE_NAMES`
 is the full 14-name vocabulary those names are validated against;
@@ -32,7 +32,24 @@ is the full 14-name vocabulary those names are validated against;
 callable, and is the single source of truth for "is this feature
 computable right now" -- distinct from both `CANONICAL_FEATURE_NAMES`
 (legitimate name, not necessarily implemented) and `FEATURE_SETS` (a
-stage's declared, already-implemented subset).
+stage's declared, already-implemented subset); `build_candidate_feature_frame`
+(below) is the per-task ASSEMBLY seam -- it supplies each implemented
+primitive the already-loaded observable context it needs (via
+`FeatureBuildContext`) and concatenates the resulting same-order Series into
+one explicit `(task_id, worker_id, <features>)` frame. It never decides
+which features exist (`FEATURE_SETS` already did) and never computes a
+value itself (each primitive in `features/point_in_time.py` still does
+that, unchanged) -- it only wires the two together for one task, once.
+
+CANDIDATE MEMBERSHIP IS NOT DECIDED HERE (Evaluation/Experiment Harness
+Audit, "Candidate Feature Construction"): `build_candidate_feature_frame`
+receives `worker_ids` as already-resolved plain data on `FeatureBuildContext`
+-- it never calls `simulator.candidate_filter.compute_candidate_pool` and
+never imports anything under `simulator/` (mechanically enforced by
+tests/test_no_leakage_imports.py's `FORBIDDEN_FOR_FEATURES`, which includes
+`simulator.candidate_filter`). Computing W(q) for a task is the eventual
+experiment-orchestration layer's job; this module only ever consumes its
+result.
 
 `validate_feature_sets` enforces, for every declared name: (1) it is a
 string, (2) it exists in `features.boundary.CANONICAL_FEATURE_NAMES`, and
@@ -63,9 +80,12 @@ into `point_in_time.price_fit` as a plain, explicit, already-computed
 argument -- `price_fit` itself never inspects the split.
 """
 
+from dataclasses import dataclass
+from typing import Sequence
+
 import pandas as pd
 
-from features.boundary import CANONICAL_FEATURE_NAMES
+from features.boundary import CANONICAL_FEATURE_NAMES, validate_feature_frame
 from features.point_in_time import (
     category_match,
     distance_ratio,
@@ -223,3 +243,259 @@ def fit_price_fallback_state(tasks: pd.DataFrame, split_assignment: pd.DataFrame
     }
 
     return {"category_medians": category_medians, "global_median": global_median}
+
+
+# ---------------------------------------------------------------------------
+# Candidate feature frame construction (Evaluation/Experiment Harness Audit,
+# "Candidate Feature Construction" -- the seam identified as missing).
+#
+# `FeatureBuildContext` carries exactly the already-loaded observable inputs
+# and fitted feature state the seven point_in_time.py primitives collectively
+# need -- nothing hidden, nothing read from disk, nothing computed by the
+# context object itself. It intentionally does NOT carry a stage/feature-set
+# name: which features to build is `build_candidate_feature_frame`'s own
+# argument, not something baked into the context.
+#
+# Each primitive keeps its own, different signature unchanged (see
+# features/point_in_time.py -- not modified by this milestone). Rather than
+# forcing every primitive to accept one giant shared signature, or reaching
+# into the context via reflection/kwargs-matching, each one gets a small,
+# explicit adapter below (`_invoke_*`) that picks exactly the fields it
+# needs off the context and calls the real primitive positionally, exactly
+# as features/feature_sets.py's own existing tests already call it. Adding a
+# feature here means adding one adapter function and one registry entry --
+# never touching an existing primitive's signature.
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class FeatureBuildContext:
+    """
+    Already-loaded observable inputs and fitted feature state needed to
+    build ONE task's candidate feature frame. Every field is either a plain
+    already-loaded DataFrame/dict/scalar or previously-fitted, frozen state
+    (`fitted_price_state`, produced once by `fit_price_fallback_state`) --
+    nothing here is read from disk, nothing here is hidden state or
+    suitability, and nothing here is computed by this object itself.
+
+    Fields
+    ------
+    task : pd.Series
+        The single task row being scored. Must contain at least task_id,
+        declared_category, free_text, budget, zone_id, posted_at.
+    worker_ids : Sequence[str]
+        The candidate pool's worker_id values, in the exact order the
+        resulting feature frame must preserve -- already resolved upstream
+        (e.g. `simulator.candidate_filter.compute_candidate_pool(...)
+        ["worker_id"].tolist()`, by the eventual experiment-orchestration
+        layer). This module never computes W(q) itself.
+    workers : pd.DataFrame
+        The observable worker table (at least the candidates in
+        `worker_ids`, though a superset is fine -- every primitive that
+        reads it indexes by worker_id).
+    tasks : pd.DataFrame
+        The full observable tasks table -- needed only by
+        `smoothed_reputation`, to look up each historical interaction's
+        OWNING task's posted_at (never just the one scored `task`).
+    interactions : pd.DataFrame
+        The observable interactions table -- needed only by
+        `smoothed_reputation`.
+    taxonomy : dict
+        Already-loaded taxonomy.yaml-shaped dict -- needed by
+        `category_match`.
+    zones : dict
+        Already-loaded zones.yaml-shaped dict ({"zones": [...]}) -- needed
+        by `distance_ratio`, which derives centroids from it internally
+        (`point_in_time._zone_centroids`). Deliberately not pre-reduced to
+        centroids here: `distance_ratio`'s real signature takes this exact
+        shape, and this milestone does not alter that signature.
+    detour_factor : float
+        World-config parameter -- needed by `distance_ratio`.
+    fitted_price_state : dict
+        The frozen {"category_medians": {...}, "global_median": float}
+        state already produced by `fit_price_fallback_state` -- needed by
+        `price_fit`. This context never fits it and never inspects
+        split_assignment; fitting remains that function's job alone.
+    """
+
+    task: pd.Series
+    worker_ids: Sequence[str]
+    workers: pd.DataFrame
+    tasks: pd.DataFrame
+    interactions: pd.DataFrame
+    taxonomy: dict
+    zones: dict
+    detour_factor: float
+    fitted_price_state: dict
+
+
+def _invoke_distance_ratio(ctx: FeatureBuildContext) -> pd.Series:
+    return distance_ratio(ctx.workers, ctx.task, ctx.worker_ids, ctx.zones, ctx.detour_factor)
+
+
+def _invoke_category_match(ctx: FeatureBuildContext) -> pd.Series:
+    return category_match(ctx.workers, ctx.task, ctx.worker_ids, ctx.taxonomy)
+
+
+def _invoke_lexical_overlap(ctx: FeatureBuildContext) -> pd.Series:
+    return lexical_overlap(ctx.workers, ctx.task, ctx.worker_ids)
+
+
+def _invoke_years_experience(ctx: FeatureBuildContext) -> pd.Series:
+    return years_experience(ctx.workers, ctx.worker_ids)
+
+
+def _invoke_price_fit(ctx: FeatureBuildContext) -> pd.Series:
+    return price_fit(ctx.workers, ctx.task, ctx.worker_ids, ctx.fitted_price_state)
+
+
+def _invoke_verification_flag(ctx: FeatureBuildContext) -> pd.Series:
+    return verification_flag(ctx.workers, ctx.worker_ids)
+
+
+def _invoke_smoothed_reputation(ctx: FeatureBuildContext) -> pd.Series:
+    return smoothed_reputation(ctx.interactions, ctx.tasks, ctx.worker_ids, as_of=ctx.task["posted_at"])
+
+
+# name -> (FeatureBuildContext) -> pd.Series. Kept separate from
+# IMPLEMENTED_FEATURE_SET (name -> raw primitive) rather than replacing it:
+# IMPLEMENTED_FEATURE_SET remains the source of truth for "is this feature
+# implemented at all" (get_feature_function, validate_feature_sets both
+# already depend on that exact shape); this dict is only the dispatch layer
+# that knows how to call each implemented primitive from a context. The
+# assertion immediately below keeps the two from silently drifting apart.
+_FEATURE_INVOKERS = {
+    "distance_ratio": _invoke_distance_ratio,
+    "category_match": _invoke_category_match,
+    "lexical_overlap": _invoke_lexical_overlap,
+    "years_experience": _invoke_years_experience,
+    "price_fit": _invoke_price_fit,
+    "verification_flag": _invoke_verification_flag,
+    "smoothed_reputation": _invoke_smoothed_reputation,
+}
+
+assert set(IMPLEMENTED_FEATURE_SET) == set(_FEATURE_INVOKERS), (
+    "features/feature_sets.py: IMPLEMENTED_FEATURE_SET and _FEATURE_INVOKERS "
+    "have drifted out of sync -- every implemented feature needs exactly one "
+    "context-dispatch adapter, and vice versa"
+)
+
+
+def _validate_aligned_series(series: pd.Series, worker_ids: list, *, feature_name: str) -> None:
+    """
+    Enforce the load-bearing ordering invariant a feature primitive's
+    returned Series must satisfy relative to the candidate `worker_ids` it
+    was called with: same length, same worker_id set, no internal
+    duplicates, AND the same order -- checked explicitly and loudly here
+    rather than trusted to pandas concat/join, which would silently
+    realign by index value instead of failing on a primitive that returned
+    the right workers in the wrong order.
+    """
+    if len(series) != len(worker_ids):
+        raise ValueError(
+            f"build_candidate_feature_frame: feature {feature_name!r} returned {len(series)} "
+            f"value(s), expected {len(worker_ids)} (one per candidate worker_id)"
+        )
+
+    actual_ids = list(series.index)
+
+    if len(actual_ids) != len(set(actual_ids)):
+        duplicates = sorted({w for w in actual_ids if actual_ids.count(w) > 1})
+        raise ValueError(
+            f"build_candidate_feature_frame: feature {feature_name!r} returned duplicate "
+            f"worker_id(s) in its index: {duplicates}"
+        )
+
+    if set(actual_ids) != set(worker_ids):
+        missing = [w for w in worker_ids if w not in actual_ids]
+        unexpected = [w for w in actual_ids if w not in worker_ids]
+        raise ValueError(
+            f"build_candidate_feature_frame: feature {feature_name!r} returned a worker_id "
+            f"index that does not match the candidate pool -- missing: {missing}, "
+            f"unexpected: {unexpected}"
+        )
+
+    if actual_ids != worker_ids:
+        raise ValueError(
+            f"build_candidate_feature_frame: feature {feature_name!r} returned the correct "
+            f"worker_id set but in the wrong order -- expected {worker_ids}, got {actual_ids}"
+        )
+
+
+def build_candidate_feature_frame(feature_set: str, context: FeatureBuildContext) -> pd.DataFrame:
+    """
+    Build the candidate feature frame for ONE task, for ONE declared model
+    stage (`feature_set`, a key of FEATURE_SETS -- e.g. "B0", "B1").
+
+    Steps (Evaluation/Experiment Harness Audit, "Candidate Feature
+    Construction"): validate `feature_set` is declared and every feature it
+    names is implemented; fix `worker_ids` once from `context`; call each
+    named feature's primitive via `_FEATURE_INVOKERS`, in FEATURE_SETS
+    order; validate each returned Series is exactly aligned to `worker_ids`
+    (see `_validate_aligned_series` -- length, set, no duplicates, AND
+    order, never left to implicit pandas realignment); assemble one
+    DataFrame with explicit `task_id`/`worker_id` columns (never relying on
+    the pandas index as row identity) plus the feature columns, in
+    `task_id, worker_id, <FEATURE_SETS[feature_set] order>` column order;
+    validate the result against `features.boundary.validate_feature_frame`
+    (unmodified -- its default `metadata_columns` already permits exactly
+    `worker_id`/`task_id`) before returning it.
+
+    Never calls `simulator.candidate_filter.compute_candidate_pool` or
+    anything else under `simulator/` -- `context.worker_ids` is already-
+    resolved candidate membership, supplied by the caller.
+
+    Parameters
+    ----------
+    feature_set : str
+        A key of FEATURE_SETS (currently "B0" or "B1"). Any other value
+        raises ValueError -- M2/M3/M4 are deliberately undeclared until
+        their feature contracts exist (see module docstring).
+    context : FeatureBuildContext
+        Already-loaded observable inputs and fitted feature state for this
+        one task. See FeatureBuildContext's own docstring for field shapes.
+
+    Returns
+    -------
+    pd.DataFrame with columns exactly `["task_id", "worker_id",
+    *FEATURE_SETS[feature_set]]`, one row per `context.worker_ids` entry,
+    in that exact order: `output.iloc[i]["worker_id"] == list(context.worker_ids)[i]`.
+    """
+    if feature_set not in FEATURE_SETS:
+        raise ValueError(
+            f"build_candidate_feature_frame: unknown feature set {feature_set!r}; "
+            f"must be one of {sorted(FEATURE_SETS)}"
+        )
+    feature_names = FEATURE_SETS[feature_set]
+
+    unimplemented = [name for name in feature_names if name not in IMPLEMENTED_FEATURE_SET]
+    if unimplemented:
+        # Should be unreachable for any feature_set already validated by
+        # validate_feature_sets(FEATURE_SETS) at import time -- checked
+        # explicitly anyway, loudly, rather than trusting that invariant
+        # silently forever.
+        raise ValueError(
+            f"build_candidate_feature_frame: feature set {feature_set!r} declares "
+            f"unimplemented feature(s) {unimplemented}"
+        )
+
+    worker_ids = list(context.worker_ids)
+    if len(worker_ids) != len(set(worker_ids)):
+        duplicates = sorted({w for w in worker_ids if worker_ids.count(w) > 1})
+        raise ValueError(
+            f"build_candidate_feature_frame: context.worker_ids contains duplicate "
+            f"value(s): {duplicates}"
+        )
+
+    task_id = context.task["task_id"]
+
+    feature_columns = {}
+    for name in feature_names:
+        series = _FEATURE_INVOKERS[name](context)
+        _validate_aligned_series(series, worker_ids, feature_name=name)
+        feature_columns[name] = series.to_numpy()
+
+    frame = pd.DataFrame({"task_id": task_id, "worker_id": worker_ids, **feature_columns})
+    frame = frame[["task_id", "worker_id", *feature_names]]
+
+    validate_feature_frame(frame)
+    return frame
