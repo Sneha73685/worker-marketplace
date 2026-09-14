@@ -4,3 +4,4 @@ pyarrow
 pyyaml
 pytest
 scikit-learn
+scipy

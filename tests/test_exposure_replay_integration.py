@@ -410,10 +410,10 @@ def test_replay_output_contains_only_actually_exposed_workers():
     assert observed_workers <= set(worker_ids)
 
 
-def test_simulator_exposure_and_hidden_state_modules_are_unmodified_this_milestone():
-    """simulator/exposure_policy.py and simulator/hidden_state.py are
-    off-limits this (Exposure + Replay Integration) milestone -- confirmed
-    via the actual repository's git status rather than assumed.
+def test_simulator_hidden_state_module_is_unmodified_this_milestone():
+    """simulator/hidden_state.py is off-limits this (Exposure + Replay
+    Integration) milestone -- confirmed via the actual repository's git
+    status rather than assumed.
 
     simulator/replay.py and simulator/behavior_model.py are deliberately
     NOT checked here: the later Ground-Truth Reconstruction milestone has
@@ -424,13 +424,29 @@ def test_simulator_exposure_and_hidden_state_modules_are_unmodified_this_milesto
     replay test still passing unchanged. See
     tests/test_ground_truth_reconstruction.py for that milestone's own,
     much more specific "no duplicate implementation" and "semantics
-    unchanged" checks."""
+    unchanged" checks.
+
+    simulator/exposure_policy.py is ALSO deliberately NOT checked here, for
+    the identical reason, one milestone later: M14-B (Softmax Logging
+    Policy) has its own explicit, narrow mandate to extend it -- purely
+    ADDITIVELY (a second, independent logging-policy family,
+    `softmax_top1_heuristic_fill`; `apply_exposure_policy`/`generate_
+    exposure`/`compute_rank_propensity`/`EXPOSURE_SPAWN_KEY`/`DEFAULT_
+    POLICY_ID` are all byte-for-byte unchanged, proven by every one of
+    THIS file's own pre-existing tests still passing unchanged, plus every
+    pre-existing test in tests/test_exposure_policy.py). That file's own
+    `test_baseline_v1_identity_constants_unchanged` and `test_baseline_
+    generate_exposure_unaffected_by_softmax_module_additions` are the
+    up-to-date, milestone-appropriate "baseline_v1 semantics unchanged"
+    guard for exposure_policy.py now, mirroring exactly how test_ground_
+    truth_reconstruction.py already took over that role for replay.py/
+    behavior_model.py."""
     import subprocess
     diff = subprocess.run(
-        ["git", "diff", "--stat", "--", "simulator/exposure_policy.py", "simulator/hidden_state.py"],
+        ["git", "diff", "--stat", "--", "simulator/hidden_state.py"],
         cwd=REPO_ROOT, capture_output=True, text=True, check=True,
     ).stdout
-    assert diff.strip() == "", f"simulator/ files unexpectedly modified:\n{diff}"
+    assert diff.strip() == "", f"simulator/hidden_state.py unexpectedly modified:\n{diff}"
 
 
 # ===========================================================================

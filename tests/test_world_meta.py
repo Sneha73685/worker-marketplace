@@ -10,9 +10,9 @@ import pytest
 
 from simulator.persistence import read_world_meta, write_world_meta
 from simulator.world_builder import (
-    _current_git_commit,
     build_world_meta,
     compute_world_id,
+    current_git_commit,
 )
 
 
@@ -81,7 +81,7 @@ def test_current_git_commit_returns_a_plausible_hash_or_none():
     git repo, git unavailable), since provenance metadata should never
     block generation.
     """
-    commit = _current_git_commit()
+    commit = current_git_commit()
     assert commit is None or (isinstance(commit, str) and len(commit) == 40)
 
 
@@ -89,7 +89,7 @@ def test_build_world_meta_default_commit_matches_current_git_commit():
     world_config, taxonomy, zones = make_taxonomy_zones_config()
     world_id = compute_world_id(1, world_config, taxonomy, zones)
     meta = build_world_meta(1, world_id)
-    assert meta["generation_code_commit"] == _current_git_commit()
+    assert meta["generation_code_commit"] == current_git_commit()
 
 
 # ---------------------------------------------------------------------------

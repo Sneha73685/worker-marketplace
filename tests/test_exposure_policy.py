@@ -525,3 +525,345 @@ def test_apply_exposure_policy_has_no_hidden_state_parameter():
         for p in params:
             for forbidden in ("hidden", "true_", "suitability"):
                 assert forbidden not in p.lower(), f"{fn.__name__} has forbidden param {p!r}"
+
+
+# ---------------------------------------------------------------------------
+# M14-B: softmax_top1_heuristic_fill -- ADDITIVE tests only. Every test in
+# this section either exercises the NEW functions below or re-confirms
+# baseline_v1's own behavior/identity is untouched by their presence.
+# ---------------------------------------------------------------------------
+
+from simulator.exposure_policy import (  # noqa: E402
+    SOFTMAX_TOP1_POLICY_ID,
+    SOFTMAX_TOP1_SPAWN_KEY,
+    _softmax_marginal_propensity,
+    apply_softmax_top1_heuristic_fill_policy,
+    generate_softmax_top1_exposure,
+    softmax_top1_probabilities,
+)
+
+
+def _many_workers(n: int) -> pd.DataFrame:
+    return workers_df(*[
+        make_worker(worker_id=f"worker_{i:06d}", declared_price=100.0 + i)
+        for i in range(1, n + 1)
+    ])
+
+
+# --- 1-6: softmax_top1_probabilities properties ---
+
+def test_softmax_probabilities_sum_to_one():
+    for m in (1, 2, 5, 10, 30):
+        p = softmax_top1_probabilities(m, 0.3)
+        assert p.sum() == pytest.approx(1.0)
+
+
+def test_softmax_probabilities_strictly_positive_for_positive_temperature():
+    # T chosen small enough to concentrate mass heavily on rank 1 without
+    # triggering float64 underflow at this pool size (an extremely small T,
+    # e.g. 0.001 at pool_size=10, underflows exp(-k/T) to representable
+    # zero for k>1 -- a floating-point limitation, not a formula defect;
+    # see test_small_temperature_concentrates_on_rank_one for that regime).
+    p = softmax_top1_probabilities(10, 0.05)
+    assert (p > 0).all()
+
+
+def test_softmax_probabilities_monotonically_decreasing_in_rank():
+    p = softmax_top1_probabilities(8, 0.7)
+    assert all(p[i] > p[i + 1] for i in range(len(p) - 1))
+
+
+def test_small_temperature_concentrates_on_rank_one():
+    p = softmax_top1_probabilities(6, 0.01)
+    assert p[0] > 0.99
+    assert p[0] == max(p)
+
+
+def test_larger_temperature_gives_flatter_distribution():
+    p_low = softmax_top1_probabilities(6, 0.1)
+    p_high = softmax_top1_probabilities(6, 50.0)
+    # flatness proxy: spread between max and min probability shrinks
+    assert (p_low.max() - p_low.min()) > (p_high.max() - p_high.min())
+
+
+def test_pool_size_one_gives_probability_one():
+    p = softmax_top1_probabilities(1, 5.0)
+    assert list(p) == [1.0]
+
+
+def test_softmax_probabilities_rejects_non_positive_temperature():
+    with pytest.raises(ValueError):
+        softmax_top1_probabilities(5, 0.0)
+    with pytest.raises(ValueError):
+        softmax_top1_probabilities(5, -1.0)
+
+
+def test_softmax_probabilities_rejects_non_positive_pool_size():
+    with pytest.raises(ValueError):
+        softmax_top1_probabilities(0, 1.0)
+
+
+# --- 7-8: apply_softmax_top1_heuristic_fill_policy structure ---
+
+def test_selected_candidate_is_always_rank_one():
+    task = make_task()
+    workers = _many_workers(6)
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        records = apply_softmax_top1_heuristic_fill_policy(
+            task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR, 0.5, top_n=6, rng=rng,
+        )
+        assert records.iloc[0]["rank_position"] == 1
+
+
+def test_remaining_candidates_preserve_deterministic_heuristic_order():
+    task = make_task()
+    workers = _many_workers(7)
+    heuristic = deterministic_heuristic_ranking(task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR)
+    heuristic_order = heuristic["worker_id"].tolist()
+
+    rng = np.random.default_rng(1)
+    records = apply_softmax_top1_heuristic_fill_policy(
+        task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR, 0.8, top_n=7, rng=rng,
+    )
+    selected = records.iloc[0]["worker_id"]
+    remainder_observed = records.iloc[1:]["worker_id"].tolist()
+    remainder_expected = [w for w in heuristic_order if w != selected]
+    assert remainder_observed == remainder_expected
+
+
+def test_apply_softmax_policy_returns_exposure_columns_shape():
+    task = make_task()
+    workers = _many_workers(4)
+    rng = np.random.default_rng(2)
+    records = apply_softmax_top1_heuristic_fill_policy(
+        task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR, 0.5, top_n=4, rng=rng,
+    )
+    assert list(records.columns) == list(EXPOSURE_COLUMNS)
+    assert (records["policy_id"] == SOFTMAX_TOP1_POLICY_ID).all()
+
+
+def test_apply_softmax_policy_respects_top_n_truncation():
+    task = make_task()
+    workers = _many_workers(8)
+    rng = np.random.default_rng(3)
+    records = apply_softmax_top1_heuristic_fill_policy(
+        task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR, 0.5, top_n=3, rng=rng,
+    )
+    assert len(records) == 3
+    assert list(records["rank_position"]) == [1, 2, 3]
+
+
+# --- 9: determinism ---
+
+def test_generate_softmax_top1_exposure_deterministic():
+    tasks = pd.DataFrame([make_task(task_id="task_000001"), make_task(task_id="task_000002")])
+    workers = _many_workers(6)
+    a = generate_softmax_top1_exposure(42, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.5, top_n=6)
+    b = generate_softmax_top1_exposure(42, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.5, top_n=6)
+    pd.testing.assert_frame_equal(a, b)
+
+
+# --- 10: baseline_v1 unchanged ---
+
+def test_baseline_v1_identity_constants_unchanged():
+    assert EXPOSURE_SPAWN_KEY == (7,)
+    assert DEFAULT_POLICY_ID == "baseline_v1"
+
+
+def test_softmax_namespace_does_not_collide_with_baseline_or_any_known_namespace():
+    known_namespaces = {(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)}
+    assert SOFTMAX_TOP1_SPAWN_KEY == (9,)
+    assert SOFTMAX_TOP1_SPAWN_KEY not in known_namespaces
+
+
+def test_baseline_generate_exposure_unaffected_by_softmax_module_additions():
+    tasks = pd.DataFrame([make_task(task_id="task_000001")])
+    workers = _many_workers(5)
+    result = generate_exposure(7, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, epsilon=0.15, top_n=5)
+    assert list(result.columns) == list(EXPOSURE_COLUMNS)
+    assert (result["policy_id"] == DEFAULT_POLICY_ID).all()
+
+
+# --- 11-13: exact propensity, never approximate ---
+
+def test_top1_propensity_equals_softmax_probability_exactly():
+    task = make_task()
+    workers = _many_workers(5)
+    heuristic = deterministic_heuristic_ranking(task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR)
+    heuristic_rank_by_worker = dict(zip(heuristic["worker_id"], heuristic["heuristic_rank"]))
+    probs = softmax_top1_probabilities(5, 0.6)
+
+    rng = np.random.default_rng(9)
+    records = apply_softmax_top1_heuristic_fill_policy(
+        task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR, 0.6, top_n=5, rng=rng,
+    )
+    top1_row = records.iloc[0]
+    expected = probs[heuristic_rank_by_worker[top1_row["worker_id"]] - 1]
+    assert top1_row["propensity"] == pytest.approx(expected)
+
+
+def test_non_top1_propensity_matches_hand_derived_marginal():
+    # Hand-construct a 4-candidate pool where worker at heuristic rank 3 is
+    # NOT selected, and verify its exact propensity by direct summation.
+    task = make_task()
+    workers = _many_workers(4)
+    probs = softmax_top1_probabilities(4, 0.4)
+
+    heuristic = deterministic_heuristic_ranking(task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR)
+    worker_at_rank_3 = heuristic.iloc[2]["worker_id"]
+
+    # if a candidate with heuristic rank < 3 is selected, rank-3 worker stays at rank 3
+    expected_if_earlier_selected = probs[0] + probs[1]  # p(1) + p(2)
+    computed = _softmax_marginal_propensity(heuristic_rank=3, observed_rank=3, top1_probabilities=probs)
+    assert computed == pytest.approx(expected_if_earlier_selected)
+
+    # if a candidate with heuristic rank > 3 is selected, rank-3 worker moves to rank 4
+    expected_if_later_selected = probs[3]  # p(4)
+    computed_shifted = _softmax_marginal_propensity(heuristic_rank=3, observed_rank=4, top1_probabilities=probs)
+    assert computed_shifted == pytest.approx(expected_if_later_selected)
+
+
+def test_marginal_propensity_edge_case_heuristic_rank_one():
+    probs = softmax_top1_probabilities(5, 0.5)
+    # rank-1 candidate not selected can only ever be observed at rank 2
+    assert _softmax_marginal_propensity(1, 2, probs) == pytest.approx(1.0 - probs[0])
+    with pytest.raises(ValueError):
+        _softmax_marginal_propensity(1, 1000, probs)
+
+
+def test_marginal_propensity_edge_case_heuristic_rank_last():
+    m = 5
+    probs = softmax_top1_probabilities(m, 0.5)
+    # last-ranked candidate not selected can only ever stay at its own rank
+    assert _softmax_marginal_propensity(m, m, probs) == pytest.approx(1.0 - probs[m - 1])
+    with pytest.raises(ValueError):
+        _softmax_marginal_propensity(m, m + 1, probs)
+
+
+def test_all_exposed_propensities_sum_reachable_mass_to_one_across_realizations():
+    """No approximate/Monte-Carlo propensity: for every candidate, the
+    propensities of its reachable observed ranks (computed once, in closed
+    form) sum to exactly 1 -- proven analytically, not sampled."""
+    m = 6
+    probs = softmax_top1_probabilities(m, 0.35)
+    for h in range(1, m + 1):
+        total = probs[h - 1]
+        if h > 1:
+            total += _softmax_marginal_propensity(h, h, probs)
+        if h < m:
+            total += _softmax_marginal_propensity(h, h + 1, probs)
+        assert total == pytest.approx(1.0)
+
+
+def test_full_slate_propensities_are_internally_consistent_for_a_real_task():
+    task = make_task()
+    workers = _many_workers(6)
+    rng = np.random.default_rng(11)
+    records = apply_softmax_top1_heuristic_fill_policy(
+        task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR, 0.5, top_n=6, rng=rng,
+    )
+    heuristic = deterministic_heuristic_ranking(task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR)
+    heuristic_rank_by_worker = dict(zip(heuristic["worker_id"], heuristic["heuristic_rank"]))
+    probs = softmax_top1_probabilities(6, 0.5)
+
+    for _, row in records.iterrows():
+        h = heuristic_rank_by_worker[row["worker_id"]]
+        expected = _softmax_marginal_propensity(h, int(row["rank_position"]), probs)
+        assert row["propensity"] == pytest.approx(expected)
+
+
+# ---------------------------------------------------------------------------
+# M15: realization-aware exposure siblings -- ADDITIVE tests only.
+# ---------------------------------------------------------------------------
+
+from simulator.exposure_policy import (  # noqa: E402
+    BASELINE_EXPOSURE_REPLICATION_SPAWN_KEY,
+    SOFTMAX_EXPOSURE_REPLICATION_SPAWN_KEY,
+    generate_exposure_realization,
+    generate_softmax_top1_exposure_realization,
+)
+
+
+def test_realization_namespaces_disjoint_from_every_existing_namespace():
+    known = {(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,)}
+    assert BASELINE_EXPOSURE_REPLICATION_SPAWN_KEY == (10,)
+    assert SOFTMAX_EXPOSURE_REPLICATION_SPAWN_KEY == (11,)
+    assert BASELINE_EXPOSURE_REPLICATION_SPAWN_KEY not in known
+    assert SOFTMAX_EXPOSURE_REPLICATION_SPAWN_KEY not in known
+    assert BASELINE_EXPOSURE_REPLICATION_SPAWN_KEY != SOFTMAX_EXPOSURE_REPLICATION_SPAWN_KEY
+
+
+def test_generate_exposure_realization_rejects_realization_id_below_2():
+    tasks = pd.DataFrame([make_task()])
+    workers = _many_workers(5)
+    with pytest.raises(ValueError):
+        generate_exposure_realization(7, 1, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.15, top_n=5)
+    with pytest.raises(ValueError):
+        generate_exposure_realization(7, 0, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.15, top_n=5)
+
+
+def test_generate_softmax_exposure_realization_rejects_realization_id_below_2():
+    tasks = pd.DataFrame([make_task()])
+    workers = _many_workers(5)
+    with pytest.raises(ValueError):
+        generate_softmax_top1_exposure_realization(7, 1, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.5, top_n=5)
+
+
+def test_generate_exposure_realization_deterministic():
+    tasks = pd.DataFrame([make_task(task_id="task_000001"), make_task(task_id="task_000002")])
+    workers = _many_workers(6)
+    a = generate_exposure_realization(7, 3, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.15, top_n=6)
+    b = generate_exposure_realization(7, 3, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.15, top_n=6)
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_generate_softmax_exposure_realization_deterministic():
+    tasks = pd.DataFrame([make_task(task_id="task_000001"), make_task(task_id="task_000002")])
+    workers = _many_workers(6)
+    a = generate_softmax_top1_exposure_realization(7, 3, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.5, top_n=6)
+    b = generate_softmax_top1_exposure_realization(7, 3, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.5, top_n=6)
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_different_realization_ids_generally_give_independent_draws():
+    tasks = pd.DataFrame([make_task(task_id=f"task_{i:06d}") for i in range(1, 6)])
+    workers = _many_workers(8)
+    a = generate_exposure_realization(7, 2, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.15, top_n=8)
+    b = generate_exposure_realization(7, 3, tasks, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.15, top_n=8)
+    differing = (a["worker_id"].to_numpy() != b["worker_id"].to_numpy()).any() or (
+        a["rank_position"].to_numpy() != b["rank_position"].to_numpy()
+    ).any()
+    assert differing
+
+
+def test_realization_exposure_matches_existing_exposure_columns_and_reuses_apply_functions():
+    """No probability logic is duplicated -- verified by matching every
+    row's propensity against the SAME apply_exposure_policy/apply_softmax_
+    top1_heuristic_fill_policy-computed value for an equivalent single-task
+    call using an independently constructed generator from the identical
+    namespace."""
+    from simulator.exposure_policy import _stage_rng, apply_exposure_policy
+
+    task = make_task()
+    workers = _many_workers(5)
+    tasks_df = pd.DataFrame([task])
+
+    realization = generate_exposure_realization(7, 4, tasks_df, workers, TAXONOMY, ZONES, DETOUR_FACTOR, 0.15, top_n=5)
+
+    direct_rng = _stage_rng(7, BASELINE_EXPOSURE_REPLICATION_SPAWN_KEY + (4,))
+    direct = apply_exposure_policy(task, workers, TAXONOMY, CENTROIDS, DETOUR_FACTOR, 0.15, top_n=5, policy_id="baseline_v1", rng=direct_rng)
+
+    pd.testing.assert_frame_equal(realization.reset_index(drop=True), direct.reset_index(drop=True))
+
+
+def test_baseline_and_softmax_exposure_replication_use_distinct_rng_streams():
+    """Constructing both generators' underlying streams from their own
+    namespaces and comparing raw draws directly -- not inferring stream
+    distinctness from downstream rank-1 picks, which could coincidentally
+    agree even with different streams."""
+    from simulator.exposure_policy import _stage_rng
+
+    baseline_rng = _stage_rng(7, BASELINE_EXPOSURE_REPLICATION_SPAWN_KEY + (2,))
+    softmax_rng = _stage_rng(7, SOFTMAX_EXPOSURE_REPLICATION_SPAWN_KEY + (2,))
+    assert baseline_rng.random() != softmax_rng.random()

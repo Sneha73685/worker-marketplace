@@ -531,6 +531,82 @@ class TaskIPSEstimate:
     included_in_denominator: bool
 
 
+def ips_task_contribution(task_estimate: TaskIPSEstimate) -> float | None:
+    """
+    The per-task numerator term contributing to IPS's own population-
+    normalized mean (`IPSEstimate.estimate = numerator / denominator`,
+    module docstring section 7) -- i.e. `I_t * r_t / pi_t`, aligned EXACTLY
+    with `IPSEstimate.denominator`'s own membership rule
+    (`evaluated_count - reward_undefined_count`):
+
+      - `None` when the task has no identifiable target action
+        (`target_action is None`) -- excluded from `IPSEstimate.
+        denominator` entirely, so excluded here too.
+      - `None` when the task is supported but its reward is undefined
+        (`supported and reward is None`) -- ALSO excluded from
+        `IPSEstimate.denominator` (module docstring section 4), so
+        excluded here too. This is the one case `None` does NOT mean
+        "no target action."
+      - `0.0` for an unsupported task -- INCLUDED in `IPSEstimate.
+        denominator` (it counts toward N) but contributes zero to the
+        numerator (section 3).
+      - `task_estimate.weighted_reward` for a supported, reward-defined
+        task.
+
+    `mean(c for t in task_estimates if (c := ips_task_contribution(t)) is
+    not None)` reproduces `IPSEstimate.estimate` exactly for the identical
+    `task_estimates` tuple -- this is the single source of truth
+    `evaluation/significance.py`'s paired IPS comparison reuses, rather
+    than re-deriving IPS's membership rule a second time.
+    """
+    if task_estimate.target_action is None:
+        return None
+    if task_estimate.supported and task_estimate.reward is None:
+        return None
+    if not task_estimate.supported:
+        return 0.0
+    return task_estimate.weighted_reward
+
+
+def snips_task_terms(task_estimate: TaskIPSEstimate) -> tuple[float, float] | None:
+    """
+    The per-task `(numerator_term, weight_term)` pair contributing to
+    SNIPS's ratio-of-sums estimate (`SNIPSEstimate.estimate = numerator /
+    total_weight`, module docstring section 11) -- DELIBERATELY a
+    different membership rule from `ips_task_contribution` above, because
+    SNIPS's denominator is a SUM OF WEIGHTS, not a task COUNT:
+
+      - `None` when the task has no identifiable target action
+        (`target_action is None`) -- excluded from SNIPS's population
+        entirely.
+      - `(0.0, 0.0)` for a task that contributes NOTHING to either sum --
+        covers BOTH the unsupported case AND the reward-undefined case
+        (unlike `ips_task_contribution`, which treats those two cases
+        differently). Adding `(0.0, 0.0)` to a running sum is
+        mathematically identical to omitting the task, so this is not an
+        approximation -- it is the exact same computation
+        `_pool_task_estimates` already performs via its own `contributing`
+        list, expressed per-task instead of pre-aggregated.
+      - `(task_estimate.weighted_reward, task_estimate.weight)` for a
+        supported, reward-defined task.
+
+    Summing the first element of every non-`None` result over
+    `task_estimates` reproduces `SNIPSEstimate.numerator`
+    (== `IPSEstimate.numerator`) exactly; summing the second element
+    reproduces `SNIPSEstimate.total_weight` exactly -- `_pool_task_
+    estimates` below is written IN TERMS OF this function precisely so
+    there is exactly one implementation of SNIPS's per-task membership
+    rule, reused unchanged by `evaluation/significance.py`'s paired SNIPS
+    bootstrap (which needs the raw per-task pairs, not just their sums, to
+    correctly resample and recompute the ratio per replicate).
+    """
+    if task_estimate.target_action is None:
+        return None
+    if task_estimate.supported and task_estimate.reward is not None:
+        return (task_estimate.weighted_reward, task_estimate.weight)
+    return (0.0, 0.0)
+
+
 def _find_candidate(task_record: TaskEvaluationRecord, worker_id: str) -> CandidateEvaluationRow:
     matches = [c for c in task_record.candidates if c.worker_id == worker_id]
     if len(matches) != 1:
@@ -682,10 +758,15 @@ def _pool_task_estimates(task_estimates: tuple) -> _PooledTaskContributions:
     unsupported_count = evaluated_count - supported_count
     reward_undefined_count = sum(1 for t in supported if t.reward is None)
 
-    contributing = [t for t in supported if t.reward is not None]
-    numerator = sum(t.weighted_reward for t in contributing)
-    weights = [t.weight for t in contributing]
-    total_weight = sum(weights) if weights else 0.0
+    # numerator/total_weight computed via snips_task_terms -- the single
+    # shared per-task membership rule (0.0, 0.0) for a non-contributing
+    # task, the real pair for a contributing one -- rather than a second,
+    # locally re-derived "contributing" filter (module docstring section
+    # 11 / evaluation/significance.py's own reuse of this exact function).
+    pairs = [snips_task_terms(t) for t in evaluated]
+    numerator = sum(pair[0] for pair in pairs)
+    weights = [pair[1] for pair in pairs if pair[1] > 0.0]
+    total_weight = sum(pair[1] for pair in pairs)
     maximum_weight = max(weights) if weights else math.nan
     sum_w_sq = sum(w * w for w in weights)
     effective_sample_size = _safe_rate(total_weight ** 2, sum_w_sq) if weights else math.nan

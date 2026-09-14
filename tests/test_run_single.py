@@ -32,6 +32,7 @@ import pytest
 from experiments.run_single import (
     ExperimentRunResult,
     ObservableWorld,
+    _build_train_fit_input,
     acquire_world,
     attach_scores,
     build_ranker,
@@ -47,12 +48,12 @@ from features.boundary import FORBIDDEN_FIELD_NAMES, validate_feature_frame
 from features.feature_sets import FEATURE_SETS
 from models.b0_nearest import B0Nearest
 from models.b1_weighted import B1Weighted
-from simulator import candidate_filter
+from simulator import candidate_filter, persistence
 from simulator.config_loader import (
     load_and_validate_model_config,
     resolve_experiment_config,
 )
-from simulator.world_builder import build_world, compute_world_id
+from simulator.world_builder import build_world, compute_world_id, current_git_commit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUN_SINGLE_SOURCE = REPO_ROOT / "experiments" / "run_single.py"
@@ -449,6 +450,12 @@ def test_feature_set_for_model_type_maps_b0_b1():
     assert feature_set_for_model_type("b1") == "B1"
 
 
+def test_feature_set_for_model_type_maps_naive_booking_to_b1():
+    """M9's ranker reuses B1's own 7-feature set verbatim -- no new
+    feature set is declared for it."""
+    assert feature_set_for_model_type("naive_booking") == "B1"
+
+
 def test_feature_set_for_model_type_rejects_unsupported():
     for unsupported in ("m2_a", "m2_b", "m3", "m4", "not_a_model"):
         with pytest.raises(ValueError):
@@ -470,6 +477,13 @@ def test_build_ranker_constructs_b1_with_supplied_weights_not_a_duplicate():
 def test_build_ranker_rejects_m3():
     with pytest.raises(ValueError):
         build_ranker({"model_type": "m3", "model_seed": 0})
+
+
+def test_build_ranker_constructs_naive_booking():
+    from models.naive_booking_ranker import NaiveBookingRanker
+
+    ranker = build_ranker({"model_type": "naive_booking", "model_seed": 0})
+    assert isinstance(ranker, NaiveBookingRanker)
 
 
 def test_build_ranker_uses_the_real_committed_b1_weights_yaml(project_root):
@@ -552,6 +566,104 @@ def test_acquire_world_reuses_the_cache_on_a_second_call(tmp_path, monkeypatch):
         first.tasks.sort_values("task_id").reset_index(drop=True),
         second.tasks.sort_values("task_id").reset_index(drop=True),
     )
+
+
+# ---------------------------------------------------------------------------
+# Cache-validity gap fix (M8 Step 1): world_meta.json existing is NOT
+# sufficient for a cache hit -- its generation_code_commit must also match
+# the current repository commit (canonical-architecture.md Section 25).
+# ---------------------------------------------------------------------------
+
+def _overwrite_generation_code_commit(world_id: str, cache_root, value) -> None:
+    meta = persistence.read_world_meta(world_id, cache_root=cache_root)
+    meta["generation_code_commit"] = value
+    persistence.write_world_meta(meta, world_id, cache_root=cache_root)
+
+
+def test_cache_with_matching_commit_is_still_reused(tmp_path):
+    """No regression: a cache whose recorded commit matches the current one
+    (the ordinary case -- this repo's own commit does not change mid-test)
+    is still accepted, exactly as before this fix."""
+    taxonomy, zones, world_config = make_small_taxonomy(), make_small_zones(), make_world_config()
+    roots = _roots(tmp_path)
+
+    first = acquire_world(world_config["world_seed"], world_config, taxonomy, zones, **roots)
+
+    import experiments.run_single as run_single_module
+
+    def _explode(*args, **kwargs):
+        raise AssertionError("build_world must not be called on a valid cache hit")
+
+    monkeypatch_target = run_single_module.build_world
+    run_single_module.build_world = _explode
+    try:
+        second = acquire_world(world_config["world_seed"], world_config, taxonomy, zones, **roots)
+    finally:
+        run_single_module.build_world = monkeypatch_target
+
+    assert second.world_id == first.world_id
+
+
+def test_cache_with_mismatched_commit_is_not_reused(tmp_path):
+    """A cached world whose world_meta.json records a DIFFERENT
+    generation_code_commit than the current one must be treated as stale --
+    acquire_world must regenerate it, never silently trust a
+    world_meta.json existence check alone (the gap this fix closes)."""
+    taxonomy, zones, world_config = make_small_taxonomy(), make_small_zones(), make_world_config()
+    roots = _roots(tmp_path)
+
+    first = acquire_world(world_config["world_seed"], world_config, taxonomy, zones, **roots)
+    _overwrite_generation_code_commit(first.world_id, roots["cache_root"], "0" * 40)
+
+    import experiments.run_single as run_single_module
+
+    calls = []
+    original_build_world = run_single_module.build_world
+
+    def _spy(*args, **kwargs):
+        calls.append(True)
+        return original_build_world(*args, **kwargs)
+
+    run_single_module.build_world = _spy
+    try:
+        second = acquire_world(world_config["world_seed"], world_config, taxonomy, zones, **roots)
+    finally:
+        run_single_module.build_world = original_build_world
+
+    assert len(calls) == 1, "a commit mismatch must force regeneration through build_world"
+    assert second.world_id == first.world_id
+    # Regeneration also refreshes world_meta.json's commit back to the real one.
+    refreshed_meta = persistence.read_world_meta(first.world_id, cache_root=roots["cache_root"])
+    assert refreshed_meta["generation_code_commit"] == current_git_commit()
+
+
+def test_cache_with_missing_commit_key_is_not_trusted(tmp_path):
+    """An old-format world_meta.json lacking generation_code_commit
+    entirely must never be silently trusted as valid."""
+    taxonomy, zones, world_config = make_small_taxonomy(), make_small_zones(), make_world_config()
+    roots = _roots(tmp_path)
+
+    first = acquire_world(world_config["world_seed"], world_config, taxonomy, zones, **roots)
+    meta = persistence.read_world_meta(first.world_id, cache_root=roots["cache_root"])
+    del meta["generation_code_commit"]
+    persistence.write_world_meta(meta, first.world_id, cache_root=roots["cache_root"])
+
+    import experiments.run_single as run_single_module
+
+    calls = []
+    original_build_world = run_single_module.build_world
+
+    def _spy(*args, **kwargs):
+        calls.append(True)
+        return original_build_world(*args, **kwargs)
+
+    run_single_module.build_world = _spy
+    try:
+        acquire_world(world_config["world_seed"], world_config, taxonomy, zones, **roots)
+    finally:
+        run_single_module.build_world = original_build_world
+
+    assert len(calls) == 1, "a malformed (missing-key) world_meta.json must force regeneration"
 
 
 def test_full_pipeline_b0_and_b1_end_to_end(tmp_path):
@@ -691,7 +803,7 @@ def test_world_and_model_seed_are_never_conflated():
     source = RUN_SINGLE_SOURCE.read_text()
     # model_seed is read from model_config and used only as ranker.fit's arg
     assert 'model_seed = model_config["model_seed"]' in source
-    assert "ranker.fit(feature_frames[\"train\"], train_groups, model_seed)" in source
+    assert "ranker.fit(train_fit_input, train_groups, model_seed)" in source
     # acquire_world is only ever called with world_seed, never model_seed
     assert "acquire_world(\n        world_seed, world_config, taxonomy, zones," in source
 
@@ -796,7 +908,7 @@ def test_run_single_does_not_import_frontend_related_anything():
 _FEATURE_AND_SCORING_FUNCTIONS = (
     acquire_world, tasks_for_split, build_task_feature_frame, build_split_feature_frame,
     build_task_id_groups, validate_groups_alignment, build_ranker, feature_set_for_model_type,
-    attach_scores, run_single,
+    attach_scores, run_single, _build_train_fit_input,
 )
 
 

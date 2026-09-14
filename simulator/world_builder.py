@@ -142,7 +142,7 @@ def compute_split_assignment(tasks: pd.DataFrame, world_start: pd.Timestamp = WO
 # World metadata (canonical-architecture.md Sections 5, 25)
 # ---------------------------------------------------------------------------
 
-def _current_git_commit(repo_root: Path = None):
+def current_git_commit(repo_root: Path = None):
     """
     Best-effort current git commit hash (Section 25: generation_code_commit
     must cover the entire simulator/ package -- i.e. the whole repository
@@ -185,7 +185,7 @@ def build_world_meta(
         "world_seed": world_seed,
         "config_hash": world_id,
         "generation_code_commit": (
-            generation_code_commit if generation_code_commit is not None else _current_git_commit()
+            generation_code_commit if generation_code_commit is not None else current_git_commit()
         ),
         "generation_timestamp": (generation_timestamp or datetime.now(timezone.utc)).isoformat(),
         "dependency_versions": {

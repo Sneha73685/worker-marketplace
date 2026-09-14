@@ -42,6 +42,14 @@ def make_valid_b0_model_config(**overrides) -> dict:
     return cfg
 
 
+def make_valid_naive_booking_model_config(**overrides) -> dict:
+    """M9: needs nothing beyond model_type/model_seed -- no hand-set
+    weights, no lightgbm_params, no propensity_clip_max."""
+    cfg = {"model_type": "naive_booking", "model_seed": 5}
+    cfg.update(overrides)
+    return cfg
+
+
 def make_valid_b1_model_config(**overrides) -> dict:
     cfg = {
         "model_type": "b1",
@@ -168,6 +176,18 @@ def test_valid_b1_model_config_passes():
 
 def test_valid_m4_model_config_passes():
     cl.validate_model_config(make_valid_m4_model_config())
+
+
+def test_valid_naive_booking_model_config_passes():
+    cl.validate_model_config(make_valid_naive_booking_model_config())
+
+
+def test_naive_booking_model_config_requires_no_extra_fields():
+    """Unlike b1 (weights) or m3/m4 (lightgbm_params), naive_booking has
+    no model-specific validation branch at all -- model_type/model_seed
+    alone must already be sufficient."""
+    cfg = {"model_type": "naive_booking", "model_seed": 0}
+    cl.validate_model_config(cfg)  # must not raise
 
 
 def test_unknown_model_type_fails():

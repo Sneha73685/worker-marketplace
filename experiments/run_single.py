@@ -83,11 +83,12 @@ from features.feature_sets import (
 )
 from models.b0_nearest import B0Nearest
 from models.b1_weighted import B1Weighted
+from models.naive_booking_ranker import NaiveBookingRanker
 from simulator import candidate_filter
 from simulator import exposure_policy
 from simulator import persistence
 from simulator.replay import build_task_hidden_state_bundle, replay_funnel
-from simulator.world_builder import build_world, compute_world_id
+from simulator.world_builder import build_world, compute_world_id, current_git_commit
 
 # ---------------------------------------------------------------------------
 # World acquisition
@@ -110,6 +111,43 @@ class ObservableWorld:
     split_assignment: pd.DataFrame
 
 
+def _cache_is_valid(world_id: str, cache_root) -> bool:
+    """
+    True iff a cached world exists AND its recorded provenance still
+    matches the current repository state -- canonical-architecture.md
+    Section 25: "Cache validity additionally requires generation_code_commit
+    (in world_meta.json) to match the current commit." `world_meta.json`
+    merely EXISTING is not sufficient on its own (that was the prior,
+    incomplete check); this closes that gap without inventing a new cache
+    system -- still the same one file, same one marker, just actually read
+    back and compared rather than only checked for existence.
+
+    A missing `world_meta.json` is an ordinary cache miss (`False`). A
+    present but malformed one (unreadable JSON, or missing the
+    `generation_code_commit` key entirely -- an old-format meta file) is
+    NEVER silently trusted: treated as invalid, exactly like a genuine
+    commit mismatch, so the world is regenerated rather than reused. A
+    `generation_code_commit` of `None` (git was unavailable at generation
+    time, per `simulator.world_builder.current_git_commit`'s own graceful
+    degradation) is compared against the current value as-is -- if git is
+    still unavailable now too, both sides are `None` and the cache is
+    accepted (there is no better signal available, and refusing every
+    cache in a git-less environment would defeat caching entirely there);
+    if git is available now but wasn't at generation time (or vice versa),
+    that mismatch alone invalidates the cache.
+    """
+    meta_path = persistence.world_meta_path(world_id, cache_root=cache_root)
+    if not meta_path.exists():
+        return False
+    try:
+        meta = persistence.read_world_meta(world_id, cache_root=cache_root)
+    except (OSError, ValueError):
+        return False
+    if "generation_code_commit" not in meta:
+        return False
+    return meta["generation_code_commit"] == current_git_commit()
+
+
 def acquire_world(
     world_seed: int,
     world_config: dict,
@@ -123,29 +161,32 @@ def acquire_world(
     """
     Identify the world `(world_seed, world_config, taxonomy, zones)` names
     (via `simulator.world_builder.compute_world_id` -- the single canonical
-    world-identity formula, Section 25), reuse it if already persisted, and
-    build it exactly once otherwise -- never a second, independently
-    maintained generation path.
+    world-identity formula, Section 25), reuse it if already persisted AND
+    still valid, and build it exactly once otherwise -- never a second,
+    independently maintained generation path.
 
-    Cache check: `data/cache/worlds/<world_id>/world_meta.json` existing is
-    the architecturally-designated cache-validity marker (persistence.py's
-    `write_world_meta` docstring: "Section 25's framing of world_meta.json
-    as cache-validity provenance"), not something invented here.
+    Cache check: `_cache_is_valid` -- `data/cache/worlds/<world_id>/
+    world_meta.json` existing AND its `generation_code_commit` matching the
+    current repository commit (Section 25's actual requirement; matches
+    `persistence.py`'s `write_world_meta` docstring framing of
+    `world_meta.json` as cache-validity provenance, now actually enforced
+    rather than only recorded).
 
     - Cache hit: read the five observable tables from `observable_root`
       via `simulator.persistence`'s existing read_* functions. Hidden
       state is never read in this path.
-    - Cache miss: call `simulator.world_builder.build_world` (which
-      generates AND persists every canonical table as its own documented
-      side effect -- no separate write step is needed here), then keep
-      only its observable-table entries; its hidden_workers/
-      hidden_customers/hidden_tasks/suitability/behavior_draws/exposure
-      entries are discarded, never returned.
+    - Cache miss (including a STALE cache -- commit mismatch or malformed
+      meta): call `simulator.world_builder.build_world` (which generates
+      AND persists every canonical table as its own documented side effect,
+      overwriting whatever was there -- no separate invalidation/deletion
+      step is needed), then keep only its observable-table entries; its
+      hidden_workers/hidden_customers/hidden_tasks/suitability/
+      behavior_draws/exposure entries are discarded, never returned.
 
     Never computes a world itself, never re-implements generation.
     """
     world_id = compute_world_id(world_seed, world_config, taxonomy, zones)
-    is_cached = persistence.world_meta_path(world_id, cache_root=cache_root).exists()
+    is_cached = _cache_is_valid(world_id, cache_root)
 
     if is_cached:
         workers = persistence.read_observable_workers(world_id, observable_root=observable_root)
@@ -328,22 +369,36 @@ def validate_groups_alignment(groups: pd.Series, feature_frame: pd.DataFrame) ->
 
 
 # ---------------------------------------------------------------------------
-# Model construction -- B0/B1 only this milestone. model_type dispatch uses
+# Model construction -- B0/B1/naive_booking only. model_type dispatch uses
 # the existing config_loader.validate_model_config's own vocabulary; no
 # parallel model-selection scheme is introduced.
 # ---------------------------------------------------------------------------
 
 # model_type (config_loader.ALLOWED_MODEL_TYPES) -> FEATURE_SETS key. Only
-# the two model types this milestone supports are listed -- M2/M3/M4 raise,
+# the three model types actually implemented are listed -- M2/M3/M4 raise,
 # deliberately, rather than guessing a naming convention for an undeclared
-# FEATURE_SETS entry.
-_SUPPORTED_MODEL_TYPES: Mapping[str, str] = {"b0": "B0", "b1": "B1"}
+# FEATURE_SETS entry. naive_booking reuses B1's own 7-feature set verbatim
+# (M9: a learned ranker over the identical observable features B1 uses,
+# never a new feature set) -- see models/naive_booking_ranker.py.
+_SUPPORTED_MODEL_TYPES: Mapping[str, str] = {"b0": "B0", "b1": "B1", "naive_booking": "B1"}
+
+# model_type values whose fit() needs REWARD-LABELED training rows (task_id,
+# worker_id, <features>, booking_reward) -- exposure-selected historical
+# interactions, never the plain W(q) candidate frame B0/B1 fit on (they
+# need no labels at all). Currently only naive_booking (M9). Built via
+# experiments.reward_training_data.build_reward_training_frame -- imported
+# locally, inside run_single() itself, never at this module's top level:
+# that module already imports FROM this one (ObservableWorld,
+# build_split_feature_frame), so a module-level import here would be a
+# circular import; a call-time-only import inside the one function that
+# needs it avoids that without any change to reward_training_data.py.
+_MODEL_TYPES_REQUIRING_REWARD_TRAINING_DATA = frozenset({"naive_booking"})
 
 
 def feature_set_for_model_type(model_type: str) -> str:
     if model_type not in _SUPPORTED_MODEL_TYPES:
         raise ValueError(
-            f"feature_set_for_model_type: unsupported model_type {model_type!r} this milestone -- "
+            f"feature_set_for_model_type: unsupported model_type {model_type!r} -- "
             f"only {sorted(_SUPPORTED_MODEL_TYPES)} are implemented (M2/M3/M4 are later milestones)"
         )
     return _SUPPORTED_MODEL_TYPES[model_type]
@@ -357,16 +412,54 @@ def build_ranker(model_config: dict):
     path. B1 weights are read from `model_config["weights"]` exactly as
     `models/b1_weighted.py`'s own module docstring specifies the harness
     should supply them -- never duplicated as a literal dict here.
+    `naive_booking` needs no config beyond `model_type`/`model_seed` --
+    `NaiveBookingRanker()` takes no constructor arguments (models/
+    naive_booking_ranker.py).
     """
     model_type = model_config.get("model_type")
     if model_type not in _SUPPORTED_MODEL_TYPES:
         raise ValueError(
-            f"build_ranker: unsupported model_type {model_type!r} this milestone -- "
+            f"build_ranker: unsupported model_type {model_type!r} -- "
             f"only {sorted(_SUPPORTED_MODEL_TYPES)} are implemented (M2/M3/M4 are later milestones)"
         )
     if model_type == "b0":
         return B0Nearest()
-    return B1Weighted(weights=model_config["weights"])
+    if model_type == "b1":
+        return B1Weighted(weights=model_config["weights"])
+    return NaiveBookingRanker()
+
+
+def _build_train_fit_input(
+    model_type: str,
+    feature_frames: Mapping[str, pd.DataFrame],
+    world: ObservableWorld,
+    taxonomy: dict,
+    zones: dict,
+    detour_factor: float,
+    fitted_price_state: dict,
+    feature_set: str,
+) -> pd.DataFrame:
+    """
+    What gets passed as `ranker.fit`'s `train_features` argument -- the
+    plain `feature_frames["train"]` W(q) frame (no labels) for every model
+    type except those in `_MODEL_TYPES_REQUIRING_REWARD_TRAINING_DATA`,
+    for which it is instead the reward-labeled, exposure-selected frame
+    `experiments.reward_training_data.build_reward_training_frame` builds
+    (task_id, worker_id, <features>, booking_reward) -- imported locally
+    here, not at module level (see `_MODEL_TYPES_REQUIRING_REWARD_TRAINING_
+    DATA`'s own comment for why). `tasks_for_split(world, "train")` and
+    `fitted_price_state` are reused exactly as already computed by
+    `run_single` -- never refit, never re-derived.
+    """
+    if model_type not in _MODEL_TYPES_REQUIRING_REWARD_TRAINING_DATA:
+        return feature_frames["train"]
+
+    from experiments.reward_training_data import build_reward_training_frame
+
+    return build_reward_training_frame(
+        world, taxonomy, zones, detour_factor, fitted_price_state,
+        tasks_for_split(world, "train"), feature_set=feature_set,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -429,8 +522,15 @@ def run_single(
 
         acquire_world -> fit_price_fallback_state (train only, once) ->
         {train, val, test} candidate feature frames -> build_ranker ->
-        ranker.fit(train_features, train_groups, model_seed) ->
+        ranker.fit(train_fit_input, train_groups, model_seed) ->
         ranker.score(...) for every split -> aligned score frames.
+
+        `train_fit_input` is `feature_frames["train"]` for every model
+        type except those needing reward-labeled training rows (currently
+        only `naive_booking`), for which it is instead the exposure-
+        selected, reward-labeled frame `_build_train_fit_input` builds via
+        `experiments.reward_training_data.build_reward_training_frame`
+        (unchanged, reused verbatim) -- see that helper's own docstring.
 
     `world_config["detour_factor"]` is reused as-is (already a required
     world-config field, `simulator.config_loader.validate_world_config`) --
@@ -468,8 +568,12 @@ def run_single(
     train_groups = build_task_id_groups(feature_frames["train"])
     validate_groups_alignment(train_groups, feature_frames["train"])
 
+    train_fit_input = _build_train_fit_input(
+        model_type, feature_frames, world, taxonomy, zones, detour_factor, fitted_price_state, feature_set,
+    )
+
     model_seed = model_config["model_seed"]
-    ranker.fit(feature_frames["train"], train_groups, model_seed)
+    ranker.fit(train_fit_input, train_groups, model_seed)
 
     scores = {
         split_name: attach_scores(
