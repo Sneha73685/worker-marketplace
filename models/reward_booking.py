@@ -82,6 +82,7 @@ classifier, no more and no less.
 """
 
 import math
+from typing import Sequence
 
 import numpy as np
 import pandas as pd
@@ -93,23 +94,44 @@ from features.feature_sets import FEATURE_SETS
 #: order -- read from the single existing declaration, never a fresh
 #: literal list (mirrors models/b1_weighted.py's own REQUIRED_WEIGHT_NAMES
 #: precedent, though here order matters too, for sklearn's column matrix).
+#: Still the DEFAULT feature set for both `_design_matrix` and
+#: `BookingRewardModel` below (M10-lite addition: both now also accept an
+#: explicit `feature_names` override -- see their own docstrings) -- every
+#: existing call site in this codebase constructs `BookingRewardModel()`
+#: with zero arguments (`models/naive_booking_ranker.py`,
+#: `experiments/run_multi.py`, `experiments/m13_logging_policy_experiment.py`,
+#: `tests/test_reward_model.py`, `tests/test_naive_booking_ranker.py` --
+#: verified by repository-wide search before this change), so this default
+#: preserves every one of them byte-for-byte.
 REWARD_FEATURE_NAMES = tuple(FEATURE_SETS["B1"])
 
 
-def _design_matrix(features: pd.DataFrame) -> np.ndarray:
+def _design_matrix(features: pd.DataFrame, feature_names: Sequence[str] = REWARD_FEATURE_NAMES) -> np.ndarray:
     """
-    Select and preprocess exactly `REWARD_FEATURE_NAMES` from `features`,
-    ignoring any extra column (e.g. `task_id`/`worker_id` metadata) --
-    module docstring's "PREPROCESSING" section. Raises `KeyError` (via plain
-    column indexing) if a required feature column is missing -- never
-    silently substitutes a default for an entirely absent column.
+    Select and preprocess exactly `feature_names` (default:
+    `REWARD_FEATURE_NAMES`, B1's own 7 -- M9's unchanged behavior) from
+    `features`, ignoring any extra column (e.g. `task_id`/`worker_id`
+    metadata) -- module docstring's "PREPROCESSING" section. Raises
+    `KeyError` (via plain column indexing) if a required feature column is
+    missing -- never silently substitutes a default for an entirely absent
+    column, and never silently fabricates a column outside `feature_names`.
+
+    M10-LITE ADDITION: `budget_missing` (a Python `bool` from
+    `features/point_in_time.py`, exactly like `verification_flag`) gets the
+    IDENTICAL bool -> float cast `verification_flag` already receives --
+    same reasoning, same precedent, not a new convention. `urgency`/
+    `completion_rate`/`contact_booking_conversion` need no special-casing:
+    `urgency` is already a plain int (safely `to_numpy(dtype=float)`-able
+    with no prior cast, exactly like `years_experience`/`price_fit`) and
+    the two historical-rate features are already real-valued and never NaN
+    (features/point_in_time.py's own "well-defined at n=0" guarantee).
     """
     columns = []
-    for name in REWARD_FEATURE_NAMES:
+    for name in feature_names:
         column = features[name]
         if name == "category_match":
             column = column.fillna(0.0)
-        elif name == "verification_flag":
+        elif name in ("verification_flag", "budget_missing"):
             column = column.astype(float)
         columns.append(column.to_numpy(dtype=float))
     return np.column_stack(columns) if columns else np.empty((len(features), 0))
@@ -169,14 +191,24 @@ class BookingRewardModel:
     before `fit()` raises `RuntimeError`.
     """
 
-    def __init__(self, *, C: float = 1.0):
+    def __init__(self, *, C: float = 1.0, feature_names: Sequence[str] = REWARD_FEATURE_NAMES):
         """`C` is sklearn's own inverse-regularization-strength parameter,
         left at its library default (1.0) -- this milestone does not tune
         it (module docstring: "do not turn this into a full model-selection
         project"). Exposed as a constructor parameter, not hard-coded
         inside `fit`, purely so a future caller COULD sweep it without
-        editing this file -- not because this milestone does."""
+        editing this file -- not because this milestone does.
+
+        `feature_names` defaults to `REWARD_FEATURE_NAMES` (B1's own 7) --
+        M9's `NaiveBookingRanker` constructs `BookingRewardModel()` with no
+        arguments and is therefore completely unaffected by this parameter
+        existing (M10-lite addition; see `_design_matrix`'s own docstring).
+        A caller that passes a different `feature_names` sequence (e.g.
+        `features.feature_sets.FEATURE_SETS["M10_LITE"]`) gets a model
+        fit/scored over exactly that column set instead -- stored once,
+        frozen, never mutated after construction."""
         self._C = C
+        self._feature_names = tuple(feature_names)
         self._model = None  # fitted sklearn LogisticRegression, once fit() succeeds
         self._constant_prediction = None  # set instead of _model in the single-class fallback
 
@@ -207,7 +239,7 @@ class BookingRewardModel:
                 f"{sorted(set(rewards[invalid].tolist()))}"
             )
 
-        X = _design_matrix(train_features)
+        X = _design_matrix(train_features, self._feature_names)
         unique_labels = set(rewards.tolist())
 
         if len(unique_labels) < 2:
@@ -235,7 +267,7 @@ class BookingRewardModel:
         if self._constant_prediction is not None:
             return np.full(len(features), self._constant_prediction)
 
-        X = _design_matrix(features)
+        X = _design_matrix(features, self._feature_names)
         return self._model.predict_proba(X)[:, 1]
 
     def evaluate(self, features: pd.DataFrame, rewards: pd.Series) -> RewardModelDiagnostics:

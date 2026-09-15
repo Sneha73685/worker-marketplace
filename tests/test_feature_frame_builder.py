@@ -96,11 +96,19 @@ def _make_tasks(*task_rows: pd.Series) -> pd.DataFrame:
 
 
 def _make_interactions() -> pd.DataFrame:
+    # funnel_depth added for M10-lite's completion_rate/contact_booking_
+    # conversion (both booking_outcome="completed" rows are consistently
+    # funnel_depth=4, matching Section 5's encoding: booking_outcome is
+    # populated only once funnel_depth>=3, and rating only once
+    # booking_outcome=="completed" i.e. funnel_depth>=4) -- the original
+    # two columns (booking_outcome, rating) are unchanged, still exactly
+    # what smoothed_reputation's own wiring here has always needed.
     return pd.DataFrame({
         "task_id": ["task_000001", "task_000002"],
         "worker_id": ["worker_000001", "worker_000001"],
         "booking_outcome": ["completed", "completed"],
         "rating": [5, 3],
+        "funnel_depth": [4, 4],
     })
 
 
@@ -161,6 +169,45 @@ def test_b1_frame_has_exactly_the_nine_canonical_columns_in_feature_sets_order()
         "verification_flag",
         "smoothed_reputation",
     ]
+
+
+def test_m10_lite_frame_has_exactly_the_thirteen_canonical_columns_in_feature_sets_order():
+    frame = build_candidate_feature_frame("M10_LITE", _make_context())
+    assert list(frame.columns) == [
+        "task_id",
+        "worker_id",
+        "distance_ratio",
+        "category_match",
+        "lexical_overlap",
+        "years_experience",
+        "price_fit",
+        "verification_flag",
+        "smoothed_reputation",
+        "urgency",
+        "budget_missing",
+        "completion_rate",
+        "contact_booking_conversion",
+    ]
+
+
+def test_m10_lite_frame_passes_the_existing_forbidden_field_validation_unmodified():
+    """M10-lite's four new columns must pass features.boundary.
+    validate_feature_frame (unmodified by this milestone) exactly like
+    every other declared feature -- build_candidate_feature_frame already
+    calls it internally; this test additionally proves the result is
+    accepted STANDALONE too, the way a downstream caller might re-validate
+    a frame it received."""
+    frame = build_candidate_feature_frame("M10_LITE", _make_context())
+    validate_feature_frame(frame)  # must not raise
+
+
+def test_m10_lite_frame_never_contains_a_forbidden_or_hidden_state_column():
+    from features.boundary import ALLOWED_METADATA_COLUMNS, FORBIDDEN_FIELD_NAMES
+
+    frame = build_candidate_feature_frame("M10_LITE", _make_context())
+    feature_columns = set(frame.columns) - ALLOWED_METADATA_COLUMNS  # task_id/worker_id are legitimate metadata
+    assert not (feature_columns & FORBIDDEN_FIELD_NAMES)
+    assert not any(c.startswith("true_") for c in feature_columns)
 
 
 def test_feature_column_order_follows_feature_sets_exactly():

@@ -123,6 +123,50 @@ SHRINKAGE_PRIOR_STRENGTH = 10.0
 # hidden generative-process constant.
 GLOBAL_PRIOR_FALLBACK = 3.0
 
+# PROVISIONAL CALIBRATION CHOICE (M10-lite, mirrors GLOBAL_PRIOR_FALLBACK's
+# own justification exactly): fallback prior for `completion_rate`/
+# `contact_booking_conversion` when there are zero eligible historical
+# bookings/contacts anywhere as of `t` -- the midpoint of the [0, 1] rate
+# scale those two features live on, not derived from any hidden
+# generative-process constant (in particular, never `behavior_model.py`'s
+# own calibration constants, for the identical reason `GLOBAL_PRIOR_
+# FALLBACK` above is never derived from `behavior_model.RATING_BASE`).
+RATE_PRIOR_FALLBACK = 0.5
+
+
+def _eligible_past_interactions(
+    interactions: pd.DataFrame,
+    tasks: pd.DataFrame,
+    as_of: pd.Timestamp,
+) -> pd.DataFrame:
+    """
+    The single shared point-in-time join+filter step EVERY history-based
+    feature in this module builds on (Section 19: "use only interactions
+    rows with posted_at < t"): `interactions` joined to
+    `tasks[["task_id", "posted_at"]]` (owned here, never trusted to a
+    caller), filtered to strictly `posted_at < as_of`. Unlike
+    `_eligible_completed_ratings` (which additionally requires
+    `booking_outcome == "completed"` for its own rating-specific purpose),
+    this helper applies NO outcome filter -- it returns every column
+    `interactions` already carries, plus the joined `posted_at`, so a
+    caller can apply whatever outcome/funnel_depth condition its own
+    feature needs (`completion_rate`/`contact_booking_conversion` below;
+    `_eligible_completed_ratings` also now builds on this exact helper,
+    rather than duplicating the join).
+
+    TEMPORAL RULE, STRICT (module docstring, unchanged): the cutoff is
+    always the owning task's OWN `posted_at`, never `contacted_at`/
+    `booked_at`/`completed_at`/the interaction's own outcome timestamp --
+    an interaction whose outcome chain resolves late still counts as
+    eligible as of `t` if its owning task was posted before `t`, for the
+    identical reason `smoothed_reputation` already treats a late-
+    completing early task as eligible (module docstring, "TEMPORAL RULE,
+    STRICT").
+    """
+    return interactions.merge(
+        tasks[["task_id", "posted_at"]], on="task_id", how="left",
+    ).loc[lambda df: df["posted_at"] < as_of]
+
 
 def _eligible_completed_ratings(
     interactions: pd.DataFrame,
@@ -130,19 +174,14 @@ def _eligible_completed_ratings(
     as_of: pd.Timestamp,
 ) -> pd.DataFrame:
     """
-    The single shared point-in-time join+filter step every rating-based
-    feature in this module builds on: `interactions` joined to
-    `tasks[["task_id", "posted_at"]]` (owned here, never trusted to a
-    caller), filtered to `booking_outcome == "completed"` (the only rows
-    with a populated `rating`, Section 5) AND `posted_at < as_of` (strict,
-    Section 19). Returns just the two columns downstream aggregation needs:
-    `worker_id`, `rating`.
+    `smoothed_reputation`'s own eligible population: `_eligible_past_
+    interactions` (the shared join+temporal-filter step), additionally
+    restricted to `booking_outcome == "completed"` (the only rows with a
+    populated `rating`, Section 5). Returns just the two columns
+    downstream aggregation needs: `worker_id`, `rating`.
     """
-    joined = interactions.merge(
-        tasks[["task_id", "posted_at"]], on="task_id", how="left",
-    )
-    eligible_mask = (joined["booking_outcome"] == "completed") & (joined["posted_at"] < as_of)
-    return joined.loc[eligible_mask, ["worker_id", "rating"]]
+    eligible = _eligible_past_interactions(interactions, tasks, as_of)
+    return eligible.loc[eligible["booking_outcome"] == "completed", ["worker_id", "rating"]]
 
 
 def smoothed_reputation(
@@ -528,3 +567,368 @@ def price_fit(
         values.append(min(max(ratio, 0.0), 1.0))
 
     return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="price_fit")
+
+
+# ---------------------------------------------------------------------------
+# M10-lite additions (canonical-architecture.md Section 15, rows 8, 14, 12,
+# 13 -- urgency, budget_missing, completion_rate, contact_booking_
+# conversion). All four names are already members of `features.boundary.
+# CANONICAL_FEATURE_NAMES`; this module only newly IMPLEMENTS them.
+#
+# `urgency`/`budget_missing` are TASK-ONLY features (Section 15's own
+# "Constant within task?" column: **Yes** for both, unlike every one of the
+# seven B0/B1 features above, which are worker-level or worker-task-pair-
+# level and therefore genuinely vary across the candidates on one task).
+# Each candidate worker on the same task receives the IDENTICAL value --
+# these functions therefore take `task`/`worker_ids` only, never `workers`,
+# and exist purely to broadcast one task-level scalar into a properly
+# worker_id-indexed, properly-ordered Series (the shape every other
+# primitive in this module already returns, so `features.feature_sets.
+# build_candidate_feature_frame`'s alignment check applies identically).
+#
+# `completion_rate`/`contact_booking_conversion` are historical, worker-
+# level, `as_of`-filtered aggregates -- the SAME shape as `smoothed_
+# reputation` above (shrinkage toward an as_of-filtered global prior,
+# well-defined at n=0), built on the same `_eligible_past_interactions`
+# helper, deliberately NOT a copy-pasted reimplementation of `smoothed_
+# reputation`'s own join+filter step.
+# ---------------------------------------------------------------------------
+
+def urgency(task: pd.Series, worker_ids) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 8: raw passthrough of
+    `tasks.urgency` (an ordinal int, `simulator/task_gen.py`'s own
+    `URGENCY_LEVELS` draw) -- no transformation, exactly like
+    `verification_flag`'s own "raw" convention above. TASK-ONLY: the same
+    value is returned for every candidate on this task (Section 15:
+    "Constant within task? Yes") -- this function reads no worker-side
+    field at all.
+
+    Available at recommendation time, no interaction/outcome dependency,
+    no hidden-state dependency, no current-task future information: `task.
+    urgency` is set at task-creation time, before any candidate is ever
+    examined, viewed, contacted, or booked (`simulator/task_gen.py`) --
+    there is no leakage surface to filter, unlike the history-based
+    features below.
+
+    Parameters
+    ----------
+    task : Series (a single task row) with at least urgency.
+    worker_ids : ordered iterable of candidate worker_id strings for this
+        task -- used only to build the output Series' index/order; the
+        returned value never depends on which worker_id it is.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "urgency", the identical int value repeated once per candidate.
+    """
+    worker_ids = list(worker_ids)
+    value = int(task["urgency"])
+    return pd.Series([value] * len(worker_ids), index=pd.Index(worker_ids, name="worker_id"), name="urgency")
+
+
+def budget_missing(task: pd.Series, worker_ids) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 14: `bool(tasks.budget.
+    isna())` -- whether the ORIGINAL observable task budget was present,
+    computed directly from `task["budget"]` itself, never inferred from
+    `price_fit`'s own post-processed, fallback-substituted output (that
+    output is never NaN, by `price_fit`'s own design -- Section 15's row 5
+    Missingness column: "fallback substitution, never NaN" -- so it could
+    never even distinguish the two cases this feature exists to
+    distinguish). Uses the EXACT same missingness check `price_fit` above
+    already applies to this same raw field, not a second, independently-
+    invented one.
+
+    TASK-ONLY, exactly like `urgency` above (Section 15: "Constant within
+    task? Yes") -- every candidate on this task receives the identical
+    boolean. Missingness column: "is the indicator itself" -- this
+    feature is always defined (never NaN), by construction.
+
+    Parameters
+    ----------
+    task : Series (a single task row) with at least budget.
+    worker_ids : ordered iterable of candidate worker_id strings for this
+        task -- used only to build the output Series' index/order.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "budget_missing", the identical bool value repeated once per candidate.
+    """
+    worker_ids = list(worker_ids)
+    budget = task["budget"]
+    missing = bool(budget is None or (isinstance(budget, float) and pd.isna(budget)))
+    return pd.Series(
+        [missing] * len(worker_ids), index=pd.Index(worker_ids, name="worker_id"), name="budget_missing",
+    )
+
+
+def completion_rate(
+    interactions: pd.DataFrame,
+    tasks: pd.DataFrame,
+    worker_ids,
+    as_of: pd.Timestamp,
+) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 12: of this worker's own
+    historical BOOKINGS (`funnel_depth >= 3`) strictly before `as_of` (by
+    the owning task's own `posted_at`, identical temporal discipline to
+    `smoothed_reputation` -- never `booked_at`/`completed_at`), what
+    fraction went on to be COMPLETED (`funnel_depth >= 4`)? `funnel_depth`
+    is read directly (Section 5's canonical {0,1,2,3,4} encoding), never
+    inferred from `booking_outcome`/timestamp columns -- the same
+    convention `evaluation.ips.extract_reward` already uses for BOOKING/
+    COMPLETION reward extraction, reused here rather than reinvented.
+
+    Shrunk toward the as_of-filtered GLOBAL completion rate (completions /
+    bookings, pooled over every worker's own eligible bookings) via the
+    identical Laplace/Bayesian pseudo-count construction `smoothed_
+    reputation` already uses -- `SHRINKAGE_PRIOR_STRENGTH` reused
+    VERBATIM, a deliberate choice (same "how many phantom average
+    observations a brand-new worker is implicitly credited with"
+    semantics, dimensionless, applies identically to a rate as to a 1-5
+    rating), not a blindly-copied assumption: there is no principled way
+    to derive a DIFFERENT pseudo-count for this feature without real data
+    to calibrate against, so this module makes the same provisional,
+    documented choice `smoothed_reputation` already makes, rather than
+    inventing an unjustified second constant. Well-defined at n=0 (a
+    worker with zero eligible bookings): collapses algebraically to
+    exactly the global prior, exactly like `smoothed_reputation`'s own
+    n=0 behavior -- never NaN.
+
+    EXPOSURE-SELECTION CAVEAT (read before treating this as a "quality"
+    signal -- module docstring's own discipline, restated here because
+    this is the first feature in this module for which it is load-
+    bearing): every contributing row is, by construction, an interaction
+    the LOGGING POLICY chose to expose and progress at least to booking.
+    This is an as_of-filtered OBSERVED historical completion rate among
+    exposed, booked engagements -- a legitimate, point-in-time-safe
+    feature, but NOT an unbiased estimate of a worker's latent
+    `true_reliability` (the hidden quantity that actually dominates
+    completion, `simulator/behavior_model.py::completion_probability`). A
+    worker who is rarely exposed or rarely booked has a thin or cold-start
+    history regardless of true quality -- this module makes NO correction
+    for that selection (mirrors `experiments/reward_training_data.py`'s
+    own identical, explicit non-correction for M9's training population).
+
+    Parameters
+    ----------
+    interactions : DataFrame with at least task_id, worker_id, funnel_depth.
+    tasks : DataFrame with at least task_id, posted_at.
+    worker_ids : ordered iterable of candidate worker_id strings.
+    as_of : pd.Timestamp -- the scored task's own posted_at.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "completion_rate", values in [0, 1].
+    """
+    worker_ids = list(worker_ids)
+    eligible = _eligible_past_interactions(interactions, tasks, as_of)
+    eligible_bookings = eligible.loc[eligible["funnel_depth"] >= 3]
+
+    total_bookings = len(eligible_bookings)
+    if total_bookings > 0:
+        global_prior = float((eligible_bookings["funnel_depth"] >= 4).sum()) / total_bookings
+    else:
+        global_prior = RATE_PRIOR_FALLBACK
+
+    is_completion = (eligible_bookings["funnel_depth"] >= 4).astype(float)
+    per_worker = is_completion.groupby(eligible_bookings["worker_id"]).agg(["sum", "count"])
+
+    values = []
+    for worker_id in worker_ids:
+        if worker_id in per_worker.index:
+            worker_completions = float(per_worker.loc[worker_id, "sum"])
+            worker_bookings = float(per_worker.loc[worker_id, "count"])
+        else:
+            worker_completions = 0.0
+            worker_bookings = 0.0
+        values.append(
+            (worker_completions + SHRINKAGE_PRIOR_STRENGTH * global_prior)
+            / (worker_bookings + SHRINKAGE_PRIOR_STRENGTH)
+        )
+
+    return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="completion_rate")
+
+
+def category_specific_completion_count(
+    interactions: pd.DataFrame,
+    tasks: pd.DataFrame,
+    worker_ids,
+    task_declared_category,
+    as_of: pd.Timestamp,
+) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15's `category_specific_completion_count`
+    row (M11 Category History milestone; the name was already reserved in
+    `features.boundary.CANONICAL_FEATURE_NAMES` before this milestone
+    implemented it). Of this worker's own historical interactions strictly
+    before `as_of` (identical `_eligible_past_interactions` temporal
+    discipline as `completion_rate`/`smoothed_reputation` -- the owning
+    task's own `posted_at`, never `completed_at`), how many were COMPLETED
+    (`funnel_depth >= 4`, the identical threshold `completion_rate` already
+    uses) on a task whose OWN `declared_category` equals `task_declared_
+    category` (the CURRENT task being scored)?
+
+    RAW COUNT, DELIBERATELY NOT A RATE (M11 Category History milestone's own
+    explicit design decision, following the prior Signal Expansion audit's
+    empirical finding): a prior audit of this exact quantity found severe
+    sparsity even at the richest available `as_of` -- median positive count
+    1, only ~2.4% of (worker, category) cells reaching >=3, ~93% at zero.
+    A shrinkage-toward-prior RATE (mirroring `completion_rate`'s own
+    construction) would be dominated by an equally thin, equally noisy
+    category-specific prior at this support level -- so, UNLIKE every other
+    historical feature in this module, this one applies NO shrinkage and NO
+    prior of any kind. A raw count is well-defined at any sample size,
+    including zero, with no special-casing needed: a worker with no matching
+    history simply counts zero matching rows.
+
+    MISSING TASK CATEGORY: when `task_declared_category` is `None`/NaN (the
+    current task's own declared_category was not stated -- Section 9's
+    deliberate ambiguity mechanism), NO historical task's own `declared_
+    category` can be confirmed EQUAL to it (an equality comparison against
+    `None`/NaN is never true, for any historical category value, including
+    another missing one) -- so every candidate's count is naturally,
+    mechanically 0, with NO explicit `if category_missing` branch needed at
+    all. This is deliberately NOT `category_match`'s own NaN convention
+    (that function is a MATCH SCORE where "cannot assess" and "confirmed
+    mismatch" are two genuinely different states worth distinguishing); a
+    COUNT of matches against an unspecified category has no comparable
+    ambiguity -- there is nothing to match, so the count is exactly zero,
+    not undefined. This also means this feature is ALWAYS a finite,
+    non-negative integer, in every scenario, with no NaN-fold needed
+    anywhere downstream (unlike `category_match`/`verification_flag`/
+    `budget_missing`, which every `_design_matrix` in `models/` explicitly
+    folds).
+
+    EXPOSURE-SELECTION CAVEAT (identical discipline to `completion_rate`'s
+    own docstring, restated because it applies unchanged here, conditioned
+    further by category): every contributing row is, by construction, an
+    interaction the LOGGING POLICY chose to expose, and which happened to
+    progress to a completed booking in the SAME category as the task now
+    being scored. This is an as_of-filtered, category-conditioned OBSERVED
+    historical count among exposed, booked, completed engagements -- a
+    legitimate, point-in-time-safe feature, but NOT an unbiased census of a
+    worker's true category-specific completion history. This module makes
+    NO correction for that selection.
+
+    Parameters
+    ----------
+    interactions : DataFrame with at least task_id, worker_id, funnel_depth.
+    tasks : DataFrame with at least task_id, posted_at, declared_category.
+        Unlike every other function in this module, this one needs an
+        ADDITIONAL tasks column (declared_category) beyond what `_eligible_
+        past_interactions`'s own shared join already supplies (posted_at) --
+        handled here via one small additional merge on top of that shared
+        helper's output, never a second, independently-reimplemented
+        temporal-filter/join.
+    worker_ids : ordered iterable of candidate worker_id strings.
+    task_declared_category : the CURRENT task's own declared_category value
+        (may be None/NaN -- see "MISSING TASK CATEGORY" above).
+    as_of : pd.Timestamp -- the scored task's own posted_at.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "category_specific_completion_count", integer-valued (as float64, per
+    this module's own established convention of returning plain numeric
+    Series -- never a pandas nullable Int64 dtype), always >= 0, never NaN.
+    """
+    worker_ids = list(worker_ids)
+    eligible = _eligible_past_interactions(interactions, tasks, as_of)
+    eligible_with_category = eligible.merge(
+        tasks[["task_id", "declared_category"]], on="task_id", how="left",
+    )
+    same_category = eligible_with_category.loc[eligible_with_category["declared_category"] == task_declared_category]
+    completions = same_category.loc[same_category["funnel_depth"] >= 4]
+
+    counts = completions.groupby("worker_id").size()
+
+    values = [float(counts.get(worker_id, 0)) for worker_id in worker_ids]
+    return pd.Series(
+        values, index=pd.Index(worker_ids, name="worker_id"), name="category_specific_completion_count",
+    )
+
+
+def contact_booking_conversion(
+    interactions: pd.DataFrame,
+    tasks: pd.DataFrame,
+    worker_ids,
+    as_of: pd.Timestamp,
+) -> pd.Series:
+    """
+    Canonical-architecture.md Section 15, row 13: of this worker's own
+    historical CONTACTS (`funnel_depth >= 2`) strictly before `as_of` (by
+    the owning task's own `posted_at` -- identical temporal discipline to
+    `completion_rate`/`smoothed_reputation`), what fraction went on to be
+    BOOKED (`funnel_depth >= 3`)? "Contact" means `funnel_depth >= 2`, not
+    a specific `contacted_at` timestamp: `booking_outcome` alone cannot
+    distinguish "contacted but not booked" from "not even viewed" (Section
+    5: `booking_outcome` is populated ONLY once `funnel_depth >= 3`), so
+    `funnel_depth`'s own canonical {0,1,2,3,4} progress encoding is the
+    only field that can express this distinction at all -- the identical
+    reasoning `evaluation.ips.extract_reward` already applies for BOOKING/
+    COMPLETION.
+
+    Shrunk toward the as_of-filtered GLOBAL contact->booking conversion
+    rate via the same shrinkage construction as `completion_rate`
+    (`SHRINKAGE_PRIOR_STRENGTH` reused verbatim, `RATE_PRIOR_FALLBACK` when
+    there are zero eligible contacts anywhere as of `t`). Well-defined at
+    n=0 (a worker with zero eligible contacts): collapses to exactly the
+    global prior.
+
+    FLAGGED FOR SCRUTINY (canonical-architecture.md Section 15, row 13's
+    own annotation -- carried forward here deliberately, not softened):
+    this is the one feature of the four added in M10-lite the architecture
+    itself explicitly flags as needing extra scrutiny before being trusted
+    as a ranking signal. The reason is structural, not merely cautionary:
+    "contact" is ITSELF already a consequence of the logging policy's own
+    exposure/ranking decision (a worker is only ever contacted after being
+    shown), so this feature's denominator population is doubly exposure-
+    selected (shown, AND then contacted) -- a materially thinner and more
+    selection-prone population than `completion_rate`'s own (booked)
+    denominator. See the module docstring's exposure-selection discipline;
+    this module makes NO correction for it here either.
+
+    Parameters
+    ----------
+    interactions : DataFrame with at least task_id, worker_id, funnel_depth.
+    tasks : DataFrame with at least task_id, posted_at.
+    worker_ids : ordered iterable of candidate worker_id strings.
+    as_of : pd.Timestamp -- the scored task's own posted_at.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "contact_booking_conversion", values in [0, 1].
+    """
+    worker_ids = list(worker_ids)
+    eligible = _eligible_past_interactions(interactions, tasks, as_of)
+    eligible_contacts = eligible.loc[eligible["funnel_depth"] >= 2]
+
+    total_contacts = len(eligible_contacts)
+    if total_contacts > 0:
+        global_prior = float((eligible_contacts["funnel_depth"] >= 3).sum()) / total_contacts
+    else:
+        global_prior = RATE_PRIOR_FALLBACK
+
+    is_booking = (eligible_contacts["funnel_depth"] >= 3).astype(float)
+    per_worker = is_booking.groupby(eligible_contacts["worker_id"]).agg(["sum", "count"])
+
+    values = []
+    for worker_id in worker_ids:
+        if worker_id in per_worker.index:
+            worker_bookings = float(per_worker.loc[worker_id, "sum"])
+            worker_contacts = float(per_worker.loc[worker_id, "count"])
+        else:
+            worker_bookings = 0.0
+            worker_contacts = 0.0
+        values.append(
+            (worker_bookings + SHRINKAGE_PRIOR_STRENGTH * global_prior)
+            / (worker_contacts + SHRINKAGE_PRIOR_STRENGTH)
+        )
+
+    return pd.Series(values, index=pd.Index(worker_ids, name="worker_id"), name="contact_booking_conversion")

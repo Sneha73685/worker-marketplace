@@ -83,6 +83,9 @@ from features.feature_sets import (
 )
 from models.b0_nearest import B0Nearest
 from models.b1_weighted import B1Weighted
+from models.m10_history_lgbm_ranker import M10HistoryLGBMRanker
+from models.m10_lite_booking_ranker import M10LiteBookingRanker
+from models.m10_lite_lgbm_ranker import M10LiteLGBMRanker
 from models.naive_booking_ranker import NaiveBookingRanker
 from simulator import candidate_filter
 from simulator import exposure_policy
@@ -380,19 +383,43 @@ def validate_groups_alignment(groups: pd.Series, feature_frame: pd.DataFrame) ->
 # FEATURE_SETS entry. naive_booking reuses B1's own 7-feature set verbatim
 # (M9: a learned ranker over the identical observable features B1 uses,
 # never a new feature set) -- see models/naive_booking_ranker.py.
-_SUPPORTED_MODEL_TYPES: Mapping[str, str] = {"b0": "B0", "b1": "B1", "naive_booking": "B1"}
+_SUPPORTED_MODEL_TYPES: Mapping[str, str] = {
+    "b0": "B0", "b1": "B1", "naive_booking": "B1",
+    # M10-lite: the SAME learner family as naive_booking (M9), fit over the
+    # EXPANDED "M10_LITE" feature set instead of "B1" -- a distinct,
+    # separately-registered product-track model, never a redefinition of
+    # what "naive_booking"/M9 itself is scored on (that mapping, above,
+    # is untouched).
+    "m10_lite": "M10_LITE",
+    # M10_HISTORY + LightGBM: the SAME "M10_HISTORY" feature set the
+    # feature-group ablation identified as strongest, fit with a different
+    # learner family (models/m10_history_lgbm_ranker.py) -- a model-family
+    # control experiment, never a redefinition of naive_booking/m10_lite's
+    # own mappings above.
+    "m10_history_lgbm": "M10_HISTORY",
+    # M10_LITE + LightGBM: the SAME "M10_LITE" feature set m10_lite (the
+    # LogisticRegression variant) already uses, fit with the SAME LightGBM
+    # learner family as m10_history_lgbm (models/m10_lite_lgbm_ranker.py,
+    # a thin subclass) -- isolates whether richer features (urgency,
+    # budget_missing added on top of M10_HISTORY's 9) let LightGBM exploit
+    # nonlinear structure, never a redefinition of any mapping above.
+    "m10_lite_lgbm": "M10_LITE",
+}
 
 # model_type values whose fit() needs REWARD-LABELED training rows (task_id,
 # worker_id, <features>, booking_reward) -- exposure-selected historical
 # interactions, never the plain W(q) candidate frame B0/B1 fit on (they
-# need no labels at all). Currently only naive_booking (M9). Built via
-# experiments.reward_training_data.build_reward_training_frame -- imported
-# locally, inside run_single() itself, never at this module's top level:
-# that module already imports FROM this one (ObservableWorld,
-# build_split_feature_frame), so a module-level import here would be a
-# circular import; a call-time-only import inside the one function that
-# needs it avoids that without any change to reward_training_data.py.
-_MODEL_TYPES_REQUIRING_REWARD_TRAINING_DATA = frozenset({"naive_booking"})
+# need no labels at all). naive_booking (M9), m10_lite, and m10_history_lgbm
+# all need this. Built via experiments.reward_training_data.
+# build_reward_training_frame -- imported locally, inside run_single()
+# itself, never at this module's top level: that module already imports
+# FROM this one (ObservableWorld, build_split_feature_frame), so a
+# module-level import here would be a circular import; a call-time-only
+# import inside the one function that needs it avoids that without any
+# change to reward_training_data.py.
+_MODEL_TYPES_REQUIRING_REWARD_TRAINING_DATA = frozenset(
+    {"naive_booking", "m10_lite", "m10_history_lgbm", "m10_lite_lgbm"}
+)
 
 
 def feature_set_for_model_type(model_type: str) -> str:
@@ -412,9 +439,12 @@ def build_ranker(model_config: dict):
     path. B1 weights are read from `model_config["weights"]` exactly as
     `models/b1_weighted.py`'s own module docstring specifies the harness
     should supply them -- never duplicated as a literal dict here.
-    `naive_booking` needs no config beyond `model_type`/`model_seed` --
-    `NaiveBookingRanker()` takes no constructor arguments (models/
-    naive_booking_ranker.py).
+    `naive_booking`/`m10_lite`/`m10_history_lgbm`/`m10_lite_lgbm` need no
+    config beyond `model_type`/`model_seed` -- none of `NaiveBookingRanker()`,
+    `M10LiteBookingRanker()`, `M10HistoryLGBMRanker()`, `M10LiteLGBMRanker()`
+    takes constructor arguments (models/naive_booking_ranker.py, models/
+    m10_lite_booking_ranker.py, models/m10_history_lgbm_ranker.py, models/
+    m10_lite_lgbm_ranker.py).
     """
     model_type = model_config.get("model_type")
     if model_type not in _SUPPORTED_MODEL_TYPES:
@@ -426,6 +456,12 @@ def build_ranker(model_config: dict):
         return B0Nearest()
     if model_type == "b1":
         return B1Weighted(weights=model_config["weights"])
+    if model_type == "m10_lite":
+        return M10LiteBookingRanker()
+    if model_type == "m10_history_lgbm":
+        return M10HistoryLGBMRanker()
+    if model_type == "m10_lite_lgbm":
+        return M10LiteLGBMRanker()
     return NaiveBookingRanker()
 
 

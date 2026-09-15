@@ -446,6 +446,133 @@ def test_val_and_test_tasks_are_never_included_when_building_train_frame():
     assert "task_000003" not in set(train_frame["task_id"])
 
 
+# ===========================================================================
+# Target abstraction: target_name parameter (Target/Reward Design milestone)
+# ===========================================================================
+
+def test_default_target_name_is_booking_and_output_is_unchanged():
+    """T0's own default output, with and without an explicit target_name,
+    must be byte-for-byte identical -- the core 'default behavior MUST
+    remain byte-for-byte semantically equivalent' requirement."""
+    task = _task("task_000001", pd.Timestamp("2024-06-01"))
+    interactions = [
+        _interaction_row("task_000001", "worker_000001", funnel_depth=3, booking_outcome="not_completed"),
+        _interaction_row("task_000001", "worker_000002", funnel_depth=0),
+    ]
+    split_assignment = pd.DataFrame({"task_id": ["task_000001"], "split_name": ["train"], "day_index": [0]})
+    world = _world([task], split_assignment, interactions)
+    fitted_price_state = _fitted_price_state(world)
+
+    implicit = build_reward_training_frame(
+        world, _taxonomy(), _zones(), detour_factor=1.3, fitted_price_state=fitted_price_state,
+        split_tasks=tasks_for_split(world, "train"),
+    )
+    explicit = build_reward_training_frame(
+        world, _taxonomy(), _zones(), detour_factor=1.3, fitted_price_state=fitted_price_state,
+        split_tasks=tasks_for_split(world, "train"), target_name="booking",
+    )
+    pd.testing.assert_frame_equal(implicit, explicit)
+
+
+def test_completion_target_uses_existing_reward_kind_completion_definition():
+    """funnel_depth=4 (completed) -> 1.0; funnel_depth=3 (booked, not
+    completed) -> 0.0 -- evaluation.ips.RewardKind.COMPLETION's own,
+    already-existing definition, never redefined here."""
+    task = _task("task_000001", pd.Timestamp("2024-06-01"))
+    interactions = [
+        _interaction_row("task_000001", "worker_000001", funnel_depth=4, booking_outcome="completed", rating=5),
+        _interaction_row("task_000001", "worker_000002", funnel_depth=3, booking_outcome="not_completed"),
+        _interaction_row("task_000001", "worker_000003", funnel_depth=1),
+    ]
+    split_assignment = pd.DataFrame({"task_id": ["task_000001"], "split_name": ["train"], "day_index": [0]})
+    world = _world([task], split_assignment, interactions)
+    frame = build_reward_training_frame(
+        world, _taxonomy(), _zones(), detour_factor=1.3, fitted_price_state=_fitted_price_state(world),
+        split_tasks=tasks_for_split(world, "train"), target_name="completion",
+    )
+    by_worker = frame.set_index("worker_id")[REWARD_COLUMN]
+    assert by_worker["worker_000001"] == pytest.approx(1.0)
+    assert by_worker["worker_000002"] == pytest.approx(0.0)
+    assert by_worker["worker_000003"] == pytest.approx(0.0)
+
+
+def test_funnel_depth_graded_target_returns_raw_depth_values():
+    task = _task("task_000001", pd.Timestamp("2024-06-01"))
+    interactions = [
+        _interaction_row("task_000001", "worker_000001", funnel_depth=4, booking_outcome="completed", rating=5),
+        _interaction_row("task_000001", "worker_000002", funnel_depth=2),
+        _interaction_row("task_000001", "worker_000003", funnel_depth=0),
+    ]
+    split_assignment = pd.DataFrame({"task_id": ["task_000001"], "split_name": ["train"], "day_index": [0]})
+    world = _world([task], split_assignment, interactions)
+    frame = build_reward_training_frame(
+        world, _taxonomy(), _zones(), detour_factor=1.3, fitted_price_state=_fitted_price_state(world),
+        split_tasks=tasks_for_split(world, "train"), target_name="funnel_depth_graded",
+    )
+    by_worker = frame.set_index("worker_id")[REWARD_COLUMN]
+    assert by_worker["worker_000001"] == pytest.approx(4.0)
+    assert by_worker["worker_000002"] == pytest.approx(2.0)
+    assert by_worker["worker_000003"] == pytest.approx(0.0)
+
+
+def test_target_name_never_changes_row_membership_or_feature_values():
+    """Only the label may differ across target_name values -- same rows,
+    same features, same row order, for the SAME (world, split_tasks)."""
+    task = _task("task_000001", pd.Timestamp("2024-06-01"))
+    interactions = [
+        _interaction_row("task_000001", "worker_000001", funnel_depth=4, booking_outcome="completed", rating=5),
+        _interaction_row("task_000001", "worker_000002", funnel_depth=2),
+        # worker_000003 unexposed -- must be absent under every target_name
+    ]
+    split_assignment = pd.DataFrame({"task_id": ["task_000001"], "split_name": ["train"], "day_index": [0]})
+    world = _world([task], split_assignment, interactions)
+    fitted_price_state = _fitted_price_state(world)
+
+    frames = {
+        target_name: build_reward_training_frame(
+            world, _taxonomy(), _zones(), detour_factor=1.3, fitted_price_state=fitted_price_state,
+            split_tasks=tasks_for_split(world, "train"), target_name=target_name,
+        )
+        for target_name in ("booking", "completion", "funnel_depth_graded")
+    }
+    for target_name, frame in frames.items():
+        assert list(frame["task_id"]) == ["task_000001", "task_000001"]
+        assert list(frame["worker_id"]) == ["worker_000001", "worker_000002"]
+        assert "worker_000003" not in set(frame["worker_id"])
+
+    non_reward_columns = [c for c in frames["booking"].columns if c != REWARD_COLUMN]
+    pd.testing.assert_frame_equal(
+        frames["booking"][non_reward_columns], frames["completion"][non_reward_columns],
+    )
+    pd.testing.assert_frame_equal(
+        frames["booking"][non_reward_columns], frames["funnel_depth_graded"][non_reward_columns],
+    )
+
+
+def test_invalid_target_name_raises_clearly():
+    task = _task("task_000001", pd.Timestamp("2024-06-01"))
+    split_assignment = pd.DataFrame({"task_id": ["task_000001"], "split_name": ["train"], "day_index": [0]})
+    world = _world([task], split_assignment, [_interaction_row("task_000001", "worker_000001", funnel_depth=1)])
+    with pytest.raises(ValueError, match="target_name"):
+        build_reward_training_frame(
+            world, _taxonomy(), _zones(), detour_factor=1.3, fitted_price_state=_fitted_price_state(world),
+            split_tasks=tasks_for_split(world, "train"), target_name="not_a_real_target",
+        )
+
+
+def test_empty_split_tasks_returns_empty_frame_for_every_target_name():
+    world = _world([], pd.DataFrame(columns=["task_id", "split_name", "day_index"]), [])
+    empty_tasks = pd.DataFrame(columns=["task_id", "posted_at"])
+    for target_name in ("booking", "completion", "funnel_depth_graded"):
+        frame = build_reward_training_frame(
+            world, _taxonomy(), _zones(), detour_factor=1.3,
+            fitted_price_state={"category_medians": {}, "global_median": 100.0},
+            split_tasks=empty_tasks, target_name=target_name,
+        )
+        assert len(frame) == 0
+        assert REWARD_COLUMN in frame.columns
+
+
 def test_end_to_end_fit_and_predict_on_real_training_frame():
     """Fit BookingRewardModel directly on build_reward_training_frame's
     real output -- confirms the two modules' shapes are actually

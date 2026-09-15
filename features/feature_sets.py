@@ -87,11 +87,16 @@ import pandas as pd
 
 from features.boundary import CANONICAL_FEATURE_NAMES, validate_feature_frame
 from features.point_in_time import (
+    budget_missing,
     category_match,
+    category_specific_completion_count,
+    completion_rate,
+    contact_booking_conversion,
     distance_ratio,
     lexical_overlap,
     price_fit,
     smoothed_reputation,
+    urgency,
     verification_flag,
     years_experience,
 )
@@ -100,7 +105,10 @@ from features.point_in_time import (
 # name actually computable right now." A name may be in
 # CANONICAL_FEATURE_NAMES (the full 14-name vocabulary) without being a key
 # here -- see the module docstring's list of still-unimplemented canonical
-# names, none of which are added here this milestone.
+# names (M10-lite implements four more of them: urgency, budget_missing,
+# completion_rate, contact_booking_conversion -- semantic_similarity,
+# category_specific_completion_count, category_specific_smoothed_rating
+# remain unimplemented, exactly as before this milestone).
 IMPLEMENTED_FEATURE_SET = {
     "distance_ratio": distance_ratio,
     "category_match": category_match,
@@ -109,11 +117,38 @@ IMPLEMENTED_FEATURE_SET = {
     "price_fit": price_fit,
     "verification_flag": verification_flag,
     "smoothed_reputation": smoothed_reputation,
+    "urgency": urgency,
+    "budget_missing": budget_missing,
+    "completion_rate": completion_rate,
+    "contact_booking_conversion": contact_booking_conversion,
+    "category_specific_completion_count": category_specific_completion_count,
 }
 
 # Per-model-stage declaration (Section 14): stage name -> tuple of FEATURE
-# NAMES (strings, never function objects) that stage uses. See module
-# docstring for exactly which canonical stages are declared this milestone.
+# NAMES (strings, never function objects) that stage uses.
+#
+# B0/B1 are UNCHANGED from Milestone A -- not touched by M10-lite.
+#
+# M10_LITE/M10_HISTORY are product-development-track stages (NOT Section
+# 15/17 research-ladder names -- see canonical-architecture.md's own
+# M2-A/M2-B/M3/M4 vocabulary, which these are deliberately NOT members of):
+#
+#   M10_LITE   -- B1's exact 7 features, in B1's exact order, PLUS all four
+#                 M10-lite additions (urgency, budget_missing,
+#                 completion_rate, contact_booking_conversion).
+#   M10_HISTORY -- B1's exact 7, PLUS ONLY the two history-side additions
+#                 (completion_rate, contact_booking_conversion) -- the
+#                 feature-group ablation's strongest variant, promoted here
+#                 from an experiment-local column slice (the ablation
+#                 milestone's own deliberate choice, to avoid permanently
+#                 registering four short-lived experimental variants) to a
+#                 real, reusable FEATURE_SETS entry now that a genuine
+#                 product model (models/m10_history_lgbm_ranker.py) needs
+#                 to consume it through the standard run_single dispatch.
+#
+# M9 (`naive_booking`) is NOT changed to consume either -- it keeps reusing
+# "B1" verbatim (`experiments/run_single.py`'s own `_SUPPORTED_MODEL_TYPES`
+# mapping, unmodified).
 FEATURE_SETS = {
     "B0": ("distance_ratio",),
     "B1": (
@@ -124,6 +159,46 @@ FEATURE_SETS = {
         "price_fit",
         "verification_flag",
         "smoothed_reputation",
+    ),
+    "M10_LITE": (
+        "distance_ratio",
+        "category_match",
+        "lexical_overlap",
+        "years_experience",
+        "price_fit",
+        "verification_flag",
+        "smoothed_reputation",
+        "urgency",
+        "budget_missing",
+        "completion_rate",
+        "contact_booking_conversion",
+    ),
+    "M10_HISTORY": (
+        "distance_ratio",
+        "category_match",
+        "lexical_overlap",
+        "years_experience",
+        "price_fit",
+        "verification_flag",
+        "smoothed_reputation",
+        "completion_rate",
+        "contact_booking_conversion",
+    ),
+    # M11 Category History milestone: EXACTLY M10_HISTORY's 9 features, in
+    # M10_HISTORY's own unchanged order, plus the ONE new feature this
+    # milestone adds -- never a reordering or removal of any M10_HISTORY
+    # member (M10_HISTORY itself is untouched, above, and remains frozen).
+    "M11_CATEGORY_HISTORY": (
+        "distance_ratio",
+        "category_match",
+        "lexical_overlap",
+        "years_experience",
+        "price_fit",
+        "verification_flag",
+        "smoothed_reputation",
+        "completion_rate",
+        "contact_booking_conversion",
+        "category_specific_completion_count",
     ),
 }
 
@@ -356,6 +431,28 @@ def _invoke_smoothed_reputation(ctx: FeatureBuildContext) -> pd.Series:
     return smoothed_reputation(ctx.interactions, ctx.tasks, ctx.worker_ids, as_of=ctx.task["posted_at"])
 
 
+def _invoke_urgency(ctx: FeatureBuildContext) -> pd.Series:
+    return urgency(ctx.task, ctx.worker_ids)
+
+
+def _invoke_budget_missing(ctx: FeatureBuildContext) -> pd.Series:
+    return budget_missing(ctx.task, ctx.worker_ids)
+
+
+def _invoke_completion_rate(ctx: FeatureBuildContext) -> pd.Series:
+    return completion_rate(ctx.interactions, ctx.tasks, ctx.worker_ids, as_of=ctx.task["posted_at"])
+
+
+def _invoke_contact_booking_conversion(ctx: FeatureBuildContext) -> pd.Series:
+    return contact_booking_conversion(ctx.interactions, ctx.tasks, ctx.worker_ids, as_of=ctx.task["posted_at"])
+
+
+def _invoke_category_specific_completion_count(ctx: FeatureBuildContext) -> pd.Series:
+    return category_specific_completion_count(
+        ctx.interactions, ctx.tasks, ctx.worker_ids, ctx.task["declared_category"], as_of=ctx.task["posted_at"],
+    )
+
+
 # name -> (FeatureBuildContext) -> pd.Series. Kept separate from
 # IMPLEMENTED_FEATURE_SET (name -> raw primitive) rather than replacing it:
 # IMPLEMENTED_FEATURE_SET remains the source of truth for "is this feature
@@ -371,6 +468,11 @@ _FEATURE_INVOKERS = {
     "price_fit": _invoke_price_fit,
     "verification_flag": _invoke_verification_flag,
     "smoothed_reputation": _invoke_smoothed_reputation,
+    "urgency": _invoke_urgency,
+    "budget_missing": _invoke_budget_missing,
+    "completion_rate": _invoke_completion_rate,
+    "contact_booking_conversion": _invoke_contact_booking_conversion,
+    "category_specific_completion_count": _invoke_category_specific_completion_count,
 }
 
 assert set(IMPLEMENTED_FEATURE_SET) == set(_FEATURE_INVOKERS), (

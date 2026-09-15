@@ -31,7 +31,10 @@ ALLOWED_DENSITY_TIERS = {"high", "medium", "low"}
 
 ALLOWED_SPLIT_STRATEGIES = {"temporal", "random_debug"}
 
-ALLOWED_MODEL_TYPES = {"b0", "b1", "m2_a", "m2_b", "m3", "m4", "naive_booking"}
+ALLOWED_MODEL_TYPES = {
+    "b0", "b1", "m2_a", "m2_b", "m3", "m4",
+    "naive_booking", "m10_lite", "m10_history_lgbm", "m10_lite_lgbm",
+}
 
 # The seven sensitivity parameters locked in simulator-design.md / data-generation-strategy.md.
 SENSITIVITY_PARAMETERS = (

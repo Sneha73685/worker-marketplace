@@ -179,10 +179,23 @@ def test_implemented_feature_set_keys_are_all_canonical_names():
     assert set(IMPLEMENTED_FEATURE_SET) <= CANONICAL_FEATURE_NAMES
 
 
-def test_implemented_feature_set_declares_exactly_the_seven_b0_b1_features_this_milestone():
+def test_implemented_feature_set_declares_exactly_the_b0_b1_features_plus_m10_lite_additions():
+    """Milestone A's own original scope was exactly the seven B0/B1
+    features -- M10-lite (a later, sanctioned product-development-track
+    milestone, see features/feature_sets.py's own module docstring)
+    legitimately implements four more of the fourteen canonical names
+    (urgency, budget_missing, completion_rate, contact_booking_
+    conversion), and the M11 Category History milestone implements one
+    more still (category_specific_completion_count). This assertion is
+    deliberately widened to match, exactly like tests/
+    test_exposure_replay_integration.py's own precedent for a
+    milestone-scoped guard superseded by a later, sanctioned extension --
+    never silently, always documented here."""
     assert set(IMPLEMENTED_FEATURE_SET) == {
         "distance_ratio", "category_match", "lexical_overlap", "years_experience",
         "price_fit", "verification_flag", "smoothed_reputation",
+        "urgency", "budget_missing", "completion_rate", "contact_booking_conversion",
+        "category_specific_completion_count",
     }
 
 
@@ -195,9 +208,17 @@ def test_get_feature_function_returns_the_real_smoothed_reputation_callable():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("unimplemented_name", [
-    "urgency", "semantic_similarity",
-    "category_specific_completion_count", "category_specific_smoothed_rating",
-    "completion_rate", "contact_booking_conversion", "budget_missing",
+    "semantic_similarity",
+    "category_specific_smoothed_rating",
+    # urgency, completion_rate, contact_booking_conversion, budget_missing
+    # moved OUT of this list -- M10-lite implements all four now (see
+    # test_implemented_feature_set_declares_exactly_the_b0_b1_features_
+    # plus_m10_lite_additions above); they remain legitimate
+    # CANONICAL_FEATURE_NAMES entries, just no longer UNIMPLEMENTED ones.
+    # category_specific_completion_count moved OUT of this list too -- the
+    # M11 Category History milestone implements it now (see
+    # test_implemented_feature_set_declares_exactly_the_b0_b1_features_
+    # plus_m10_lite_additions above, widened again for this milestone).
 ])
 def test_canonical_but_unimplemented_feature_names_are_not_callable(unimplemented_name):
     assert unimplemented_name in CANONICAL_FEATURE_NAMES  # legitimate vocabulary...
@@ -309,20 +330,38 @@ def test_feature_sets_every_declared_name_is_currently_implemented():
             assert feature_name in IMPLEMENTED_FEATURE_SET
 
 
-def test_feature_sets_declares_only_a_real_canonical_stage_name():
+def test_feature_sets_declares_only_a_real_canonical_stage_name_or_the_m10_product_track():
     """Section 15's table columns (B0, B1, M2-A, M2-B, M3, M4) are the
-    stage vocabulary Section 14's "per model stage" refers to -- guards
-    against a future edit silently replacing the declared stage with an
-    invented one."""
-    assert set(FEATURE_SETS.keys()) <= {"B0", "B1", "M2-A", "M2-B", "M3", "M4"}
+    FROZEN RESEARCH stage vocabulary Section 14's "per model stage" refers
+    to -- guards against a future edit silently replacing a declared stage
+    with an invented one. "M10_LITE"/"M10_HISTORY"/"M11_CATEGORY_HISTORY" are
+    deliberately ALSO allowed here: all three are distinct, later,
+    product-development-track stage names (see features/feature_sets.py's
+    own module docstring), never a redefinition of the frozen M8-M15
+    research ladder or of Section 17's M2-A/M2-B/M3/M4 roadmap -- this
+    widening is documented, not silent, mirroring tests/
+    test_exposure_replay_integration.py's own precedent for a
+    milestone-scoped guard superseded by a later, sanctioned extension."""
+    assert set(FEATURE_SETS.keys()) <= {
+        "B0", "B1", "M2-A", "M2-B", "M3", "M4", "M10_LITE", "M10_HISTORY", "M11_CATEGORY_HISTORY",
+    }
     assert "B1" in FEATURE_SETS  # Section 14's own prose names B1 explicitly for smoothed_reputation
 
 
-def test_feature_sets_declares_exactly_the_seven_b0_b1_features_this_milestone():
+def test_feature_sets_declares_exactly_the_b0_b1_features_plus_m10_lite_additions():
+    """Milestone A's own original scope was exactly the seven B0/B1
+    features, declared across exactly B0/B1. M10-lite adds a new stage
+    (M10_LITE) declaring four more canonical names -- this assertion is
+    widened to match, exactly as the sibling IMPLEMENTED_FEATURE_SET
+    assertion above already is. B0's and B1's own exact declared contents
+    are separately, still exactly verified by the two dedicated tests
+    immediately below this one -- unchanged by this widening."""
     all_declared_features = {name for names in FEATURE_SETS.values() for name in names}
     assert all_declared_features == {
         "distance_ratio", "category_match", "lexical_overlap", "years_experience",
         "price_fit", "verification_flag", "smoothed_reputation",
+        "urgency", "budget_missing", "completion_rate", "contact_booking_conversion",
+        "category_specific_completion_count",
     }
 
 
@@ -345,6 +384,71 @@ def test_feature_sets_declares_b1_with_exactly_its_seven_canonical_features_in_o
         "verification_flag",
         "smoothed_reputation",
     )
+
+
+def test_feature_sets_declares_m10_lite_with_exactly_b1_plus_the_four_new_features_in_order():
+    """M10-lite = B1's exact 7 features, in B1's exact order, plus the
+    four newly-implemented canonical features appended in this milestone's
+    own task-list order -- exact membership AND order, mirroring B0's/
+    B1's own dedicated tests above."""
+    assert FEATURE_SETS["M10_LITE"] == (
+        "distance_ratio",
+        "category_match",
+        "lexical_overlap",
+        "years_experience",
+        "price_fit",
+        "verification_flag",
+        "smoothed_reputation",
+        "urgency",
+        "budget_missing",
+        "completion_rate",
+        "contact_booking_conversion",
+    )
+
+
+def test_feature_sets_declares_m10_history_with_exactly_b1_plus_the_two_history_features_in_order():
+    """M10_HISTORY = B1's exact 7 features, in B1's exact order, plus ONLY
+    completion_rate/contact_booking_conversion -- the feature-group
+    ablation's strongest variant, promoted to a real FEATURE_SETS entry.
+    Deliberately excludes urgency/budget_missing."""
+    assert FEATURE_SETS["M10_HISTORY"] == (
+        "distance_ratio",
+        "category_match",
+        "lexical_overlap",
+        "years_experience",
+        "price_fit",
+        "verification_flag",
+        "smoothed_reputation",
+        "completion_rate",
+        "contact_booking_conversion",
+    )
+    assert "urgency" not in FEATURE_SETS["M10_HISTORY"]
+    assert "budget_missing" not in FEATURE_SETS["M10_HISTORY"]
+
+
+def test_feature_sets_declares_m11_category_history_with_exactly_m10_history_plus_the_one_new_feature_in_order():
+    """M11 Category History milestone: EXACTLY M10_HISTORY's own 9 features,
+    in M10_HISTORY's own unchanged order (verified via the dedicated
+    M10_HISTORY test above, never re-derived here), plus exactly ONE new
+    feature appended -- category_specific_completion_count. M10_HISTORY
+    itself is untouched, verified separately."""
+    assert FEATURE_SETS["M11_CATEGORY_HISTORY"] == FEATURE_SETS["M10_HISTORY"] + ("category_specific_completion_count",)
+    assert len(FEATURE_SETS["M11_CATEGORY_HISTORY"]) == 10
+
+
+def test_get_feature_function_returns_the_real_callable_for_each_m10_lite_addition():
+    from features.point_in_time import budget_missing, completion_rate, contact_booking_conversion, urgency
+
+    assert get_feature_function("urgency") is urgency
+    assert get_feature_function("budget_missing") is budget_missing
+    assert get_feature_function("completion_rate") is completion_rate
+    assert get_feature_function("contact_booking_conversion") is contact_booking_conversion
+
+
+def test_get_feature_function_returns_the_real_category_specific_completion_count_callable():
+    from features.point_in_time import category_specific_completion_count
+
+    assert get_feature_function("category_specific_completion_count") is category_specific_completion_count
 
 
 # ---------------------------------------------------------------------------
@@ -375,10 +479,13 @@ def test_validate_feature_sets_rejects_an_unrecognized_feature_name():
 
 def test_validate_feature_sets_rejects_a_canonical_but_unimplemented_feature_name():
     """A stage declaration must never claim an unimplemented feature is
-    currently usable -- urgency is real canonical vocabulary (Section 15)
-    but has no implementation this milestone (M3/M4-only)."""
+    currently usable -- semantic_similarity is real canonical vocabulary
+    (Section 15) but has no implementation yet (deferred to M5, see
+    features/semantic.py's own docstring). urgency was this test's
+    original example, but M10-lite implements it now -- semantic_
+    similarity is the replacement example, still genuinely unimplemented."""
     with pytest.raises(ValueError):
-        validate_feature_sets({"M3": ("urgency",)})
+        validate_feature_sets({"M3": ("semantic_similarity",)})
 
 
 def test_validate_feature_sets_does_not_silently_discard_invalid_names_it_raises():

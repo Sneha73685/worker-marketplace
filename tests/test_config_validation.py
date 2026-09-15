@@ -50,6 +50,16 @@ def make_valid_naive_booking_model_config(**overrides) -> dict:
     return cfg
 
 
+def make_valid_m10_lite_model_config(**overrides) -> dict:
+    """M10-lite: identical validation shape to naive_booking -- needs
+    nothing beyond model_type/model_seed. The feature-set expansion lives
+    entirely in features/feature_sets.py's FEATURE_SETS["M10_LITE"], never
+    in the model config itself."""
+    cfg = {"model_type": "m10_lite", "model_seed": 5}
+    cfg.update(overrides)
+    return cfg
+
+
 def make_valid_b1_model_config(**overrides) -> dict:
     cfg = {
         "model_type": "b1",
@@ -187,6 +197,42 @@ def test_naive_booking_model_config_requires_no_extra_fields():
     no model-specific validation branch at all -- model_type/model_seed
     alone must already be sufficient."""
     cfg = {"model_type": "naive_booking", "model_seed": 0}
+    cl.validate_model_config(cfg)  # must not raise
+
+
+def test_valid_m10_lite_model_config_passes():
+    cl.validate_model_config(make_valid_m10_lite_model_config())
+
+
+def test_m10_lite_model_config_requires_no_extra_fields():
+    """Identical validation shape to naive_booking's own equivalent test
+    -- model_type/model_seed alone must already be sufficient."""
+    cfg = {"model_type": "m10_lite", "model_seed": 0}
+    cl.validate_model_config(cfg)  # must not raise
+
+
+def test_valid_m10_history_lgbm_model_config_passes():
+    cl.validate_model_config({"model_type": "m10_history_lgbm", "model_seed": 5})
+
+
+def test_m10_history_lgbm_model_config_requires_no_extra_fields():
+    """Identical validation shape to naive_booking/m10_lite's own
+    equivalent tests -- model_type/model_seed alone must already be
+    sufficient (LightGBM's own hyperparameters are a fixed, conservative,
+    non-config-driven constant inside models/m10_history_lgbm_ranker.py,
+    unlike M3/M4's config-driven lightgbm_params)."""
+    cfg = {"model_type": "m10_history_lgbm", "model_seed": 0}
+    cl.validate_model_config(cfg)  # must not raise
+
+
+def test_valid_m10_lite_lgbm_model_config_passes():
+    cl.validate_model_config({"model_type": "m10_lite_lgbm", "model_seed": 5})
+
+
+def test_m10_lite_lgbm_model_config_requires_no_extra_fields():
+    """Identical validation shape to m10_history_lgbm's own equivalent test
+    -- model_type/model_seed alone must already be sufficient."""
+    cfg = {"model_type": "m10_lite_lgbm", "model_seed": 0}
     cl.validate_model_config(cfg)  # must not raise
 
 

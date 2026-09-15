@@ -75,6 +75,63 @@ applies IDENTICALLY whether the row being built is a training row (T is a
 train-split task) or a later scoring row (T is a val/test-split task) --
 this file adds no new temporal logic of its own, it only chooses WHICH
 already-point-in-time-safe rows become supervised examples.
+
+===============================================================================
+TARGET ABSTRACTION (Target/Reward Design milestone)
+===============================================================================
+
+`target_name` (keyword-only, DEFAULTS to `"booking"` -- every existing
+caller passes no `target_name` at all, so this parameter's existence changes
+NOTHING for them; verified by this module's own full, unmodified prior test
+suite continuing to pass unchanged) selects WHICH observed outcome, already
+present on `world.interactions`, becomes the label for a row -- it never
+changes WHICH rows are selected (the exposure-selected, PIT-safe population
+above is identical regardless of `target_name`) and never changes the
+feature columns. Three values are supported, `TARGET_NAMES` below:
+
+  - `"booking"` (default): `evaluation.ips.extract_reward(row, RewardKind.
+    BOOKING)` -- the ORIGINAL, unmodified T0 definition, reused verbatim,
+    never redefined here. `1.0 iff funnel_depth >= 3`.
+  - `"completion"`: `evaluation.ips.extract_reward(row, RewardKind.
+    COMPLETION)` -- an EXISTING `evaluation/ips.py` definition (`1.0 iff
+    funnel_depth >= 4`), already implemented and used elsewhere (`evaluation/
+    dr.py`'s own module docstring names it as a possible future extension);
+    this milestone is the first to actually request it here. No new
+    evaluation/-owned definition is introduced -- `evaluation/ips.py` is not
+    touched.
+  - `"funnel_depth_graded"`: the RAW observed `funnel_depth` value (0-4),
+    cast to float, read directly from the merged `observed` frame -- never
+    routed through `extract_reward` (which only ever returns a binary 0.0/
+    1.0 for BOOKING/COMPLETION, by its own module docstring's design). This
+    is NOT a new reward definition competing with `evaluation.ips.
+    RewardKind` -- it is simply the interaction row's own already-observed
+    `funnel_depth` field, unmodified, exposed as a label for a model that
+    wants the full ordinal signal instead of a binarized threshold
+    (`models.reward_funnel_depth.FunnelDepthRewardModel` is the one
+    consumer). No numeric weighting/spacing is invented: the value used IS
+    the funnel's own native integer depth, never rescaled or transformed by
+    this function (any normalization for a downstream scoring convention is
+    the CONSUMING model's concern, not this data-construction function's).
+
+Every `target_name` is well-defined (never `None`/dropped) for every row in
+`observed`, because `funnel_depth` is always populated on a real interaction
+row (module docstring, "EXPOSURE SELECTION") -- so choosing a different
+`target_name` never changes the training POPULATION (row count, which
+(task_id, worker_id) pairs appear), only the label attached to each already-
+selected row. This is what makes a same-population comparison across targets
+possible without dropping any row (Target/Reward Design milestone's own
+"same training population" requirement).
+
+The returned column is still always named `REWARD_COLUMN` ("booking_reward")
+regardless of `target_name`, for the identical reason `BOOKING_REWARD_COLUMN`
+is hard-coded as a literal (never imported) in every `models/` ranker that
+already reads it: changing the column's NAME per `target_name` would be a
+wider, unrequested refactor of every existing reward-model-backed ranker's
+own hard-coded column-name convention, when nothing about the DATA SHAPE
+(one label column) actually differs. Callers that need to know which target
+produced a given frame already have that information from the `target_name`
+argument they themselves passed -- it is not re-derivable from the column
+name today, and this milestone does not change that.
 """
 
 import pandas as pd
@@ -85,6 +142,24 @@ from features.feature_sets import FEATURE_SETS
 
 REWARD_COLUMN = "booking_reward"
 
+#: Supported `target_name` values -- see module docstring's "TARGET
+#: ABSTRACTION" section for the exact meaning of each.
+TARGET_NAMES = ("booking", "completion", "funnel_depth_graded")
+
+_REWARD_KIND_BY_TARGET_NAME = {
+    "booking": RewardKind.BOOKING,
+    "completion": RewardKind.COMPLETION,
+}
+
+
+def _extract_target(row: pd.Series, target_name: str) -> float:
+    if target_name == "funnel_depth_graded":
+        return float(row["funnel_depth"])
+    return extract_reward(
+        {"funnel_depth": row["funnel_depth"], "booking_outcome": row["booking_outcome"], "rating": row["rating"]},
+        _REWARD_KIND_BY_TARGET_NAME[target_name],
+    )
+
 
 def build_reward_training_frame(
     world: ObservableWorld,
@@ -94,10 +169,12 @@ def build_reward_training_frame(
     fitted_price_state: dict,
     split_tasks: pd.DataFrame,
     feature_set: str = "B1",
+    *,
+    target_name: str = "booking",
 ) -> pd.DataFrame:
     """
-    Build the supervised (features, booking_reward) training/evaluation
-    frame for `split_tasks` -- see module docstring for the full pipeline.
+    Build the supervised (features, reward) training/evaluation frame for
+    `split_tasks` -- see module docstring for the full pipeline.
 
     Parameters
     ----------
@@ -130,6 +207,10 @@ def build_reward_training_frame(
         cross-validate the two, since it has no reward-model dependency at
         all, mirroring how `build_split_feature_frame` itself never knows
         which `Ranker` will eventually consume its output).
+    target_name : str
+        One of `TARGET_NAMES` -- `"booking"` by default (module docstring's
+        "TARGET ABSTRACTION" section has the full definition of each).
+        Raises `ValueError` for any other value.
 
     Returns
     -------
@@ -138,12 +219,17 @@ def build_reward_training_frame(
     that BOTH (a) is a member of that task's candidate pool W(q) and (b)
     has an observed logging-policy interaction row in `world.interactions`.
     An unexposed candidate (in W(q) but absent from `world.interactions`
-    for that task) contributes NO row here -- never a row with
-    `booking_reward = 0.0` (module docstring, "EXPOSURE SELECTION"; this is
-    the exact "missing counterfactual outcome, not negative reward"
-    distinction milestone Part 9 requires). `booking_reward` is `float`,
-    always exactly `0.0` or `1.0`.
+    for that task) contributes NO row here -- never a row with a
+    fabricated reward (module docstring, "EXPOSURE SELECTION"; this is the
+    exact "missing counterfactual outcome, not negative reward" distinction
+    milestone Part 9 requires) -- identically true for every `target_name`,
+    since row selection never depends on it. The reward column is `float`,
+    always exactly `0.0`/`1.0` for `target_name in ("booking", "completion")`
+    and one of `{0.0, 1.0, 2.0, 3.0, 4.0}` for `"funnel_depth_graded"`.
     """
+    if target_name not in TARGET_NAMES:
+        raise ValueError(f"build_reward_training_frame: target_name must be one of {TARGET_NAMES}, got {target_name!r}")
+
     feature_frame = build_split_feature_frame(
         feature_set, split_tasks, world, taxonomy, zones, detour_factor, fitted_price_state,
     )
@@ -159,14 +245,8 @@ def build_reward_training_frame(
     if len(observed) == 0:
         return feature_frame.iloc[0:0].assign(**{REWARD_COLUMN: pd.Series(dtype=float)})
 
-    booking_reward = observed.apply(
-        lambda row: extract_reward(
-            {"funnel_depth": row["funnel_depth"], "booking_outcome": row["booking_outcome"], "rating": row["rating"]},
-            RewardKind.BOOKING,
-        ),
-        axis=1,
-    )
+    reward = observed.apply(lambda row: _extract_target(row, target_name), axis=1)
 
     result = observed[["task_id", "worker_id", *feature_names]].copy()
-    result[REWARD_COLUMN] = booking_reward.to_numpy(dtype=float)
+    result[REWARD_COLUMN] = reward.to_numpy(dtype=float)
     return result.reset_index(drop=True)

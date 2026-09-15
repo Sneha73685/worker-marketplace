@@ -456,6 +456,25 @@ def test_feature_set_for_model_type_maps_naive_booking_to_b1():
     assert feature_set_for_model_type("naive_booking") == "B1"
 
 
+def test_feature_set_for_model_type_maps_m10_lite_to_m10_lite_feature_set():
+    """M10-lite's ranker uses the EXPANDED "M10_LITE" feature set -- never
+    silently reused from B1/naive_booking's own "B1" mapping."""
+    assert feature_set_for_model_type("m10_lite") == "M10_LITE"
+
+
+def test_feature_set_for_model_type_maps_m10_history_lgbm_to_m10_history_feature_set():
+    """The LightGBM model-family control uses the "M10_HISTORY" feature
+    set (B1's 7 + completion_rate + contact_booking_conversion) -- never
+    "M10_LITE" (which also has urgency/budget_missing) or "B1"."""
+    assert feature_set_for_model_type("m10_history_lgbm") == "M10_HISTORY"
+
+
+def test_feature_set_for_model_type_maps_m10_lite_lgbm_to_m10_lite_feature_set():
+    """The richer-features LightGBM variant uses the "M10_LITE" feature set
+    (M10_HISTORY's 9 + urgency + budget_missing) -- never "M10_HISTORY"."""
+    assert feature_set_for_model_type("m10_lite_lgbm") == "M10_LITE"
+
+
 def test_feature_set_for_model_type_rejects_unsupported():
     for unsupported in ("m2_a", "m2_b", "m3", "m4", "not_a_model"):
         with pytest.raises(ValueError):
@@ -484,6 +503,27 @@ def test_build_ranker_constructs_naive_booking():
 
     ranker = build_ranker({"model_type": "naive_booking", "model_seed": 0})
     assert isinstance(ranker, NaiveBookingRanker)
+
+
+def test_build_ranker_constructs_m10_lite():
+    from models.m10_lite_booking_ranker import M10LiteBookingRanker
+
+    ranker = build_ranker({"model_type": "m10_lite", "model_seed": 0})
+    assert isinstance(ranker, M10LiteBookingRanker)
+
+
+def test_build_ranker_constructs_m10_history_lgbm():
+    from models.m10_history_lgbm_ranker import M10HistoryLGBMRanker
+
+    ranker = build_ranker({"model_type": "m10_history_lgbm", "model_seed": 0})
+    assert isinstance(ranker, M10HistoryLGBMRanker)
+
+
+def test_build_ranker_constructs_m10_lite_lgbm():
+    from models.m10_lite_lgbm_ranker import M10LiteLGBMRanker
+
+    ranker = build_ranker({"model_type": "m10_lite_lgbm", "model_seed": 0})
+    assert isinstance(ranker, M10LiteLGBMRanker)
 
 
 def test_build_ranker_uses_the_real_committed_b1_weights_yaml(project_root):
