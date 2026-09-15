@@ -26,6 +26,17 @@ all -- structurally incapable of consuming randomness -- so only the
 per-task branch-selection draw and, when the random branch is taken, the
 full-pool permutation draw ever touch this stream.
 
+M16 (Deterministic Event/RNG Semantics for Stateful Marketplace
+Simulation): `generate_exposure` derives a FRESH `task_keyed_rng(world_seed,
+EXPOSURE_SPAWN_KEY, task_id)` Generator per task rather than sharing one
+Generator sequentially across tasks -- so a task's exposure draw depends
+only on its own task_id, never on iteration order (see `task_keyed_rng`'s
+own docstring). This is an intentional, disclosed change to realized
+numeric output relative to the pre-M16 sequential-stream design; `apply_
+exposure_policy` itself, and everything about the probability model
+(branch-selection epsilon, the deterministic heuristic, top-N truncation,
+propensity), is completely unchanged by M16.
+
 `policy_id` is explicitly NOT a world-config YAML knob (canonical-
 architecture.md Section 12: "the versioned policy_id (pinning the
 heuristic-score formula, which is fixed by code/policy version, not a YAML
@@ -84,6 +95,55 @@ EXPOSURE_COLUMNS = ("task_id", "worker_id", "rank_position", "propensity", "poli
 
 def _stage_rng(world_seed: int, spawn_key: tuple) -> np.random.Generator:
     seed_seq = np.random.SeedSequence(entropy=world_seed, spawn_key=spawn_key)
+    return np.random.default_rng(seed_seq)
+
+
+def _extract_id_int(id_str: str) -> int:
+    """
+    Small, self-contained duplicate of `simulator.behavior_model.
+    _extract_id_int` (module docstring convention: every module owning an
+    RNG-construction helper duplicates it rather than importing a sibling
+    module's private helper) -- identical logic: recover the integer
+    suffix from a canonical "<prefix>_<digits>" id, never Python's built-in
+    hashing, never object identity.
+    """
+    if not isinstance(id_str, str) or "_" not in id_str:
+        raise ValueError(f"_extract_id_int: id_str must be '<prefix>_<digits>', got {id_str!r}")
+    suffix = id_str.rsplit("_", 1)[-1]
+    if not suffix.isdigit():
+        raise ValueError(f"_extract_id_int: id_str must be '<prefix>_<digits>', got {id_str!r}")
+    return int(suffix)
+
+
+def task_keyed_rng(world_seed: int, spawn_key: tuple, task_id: str) -> np.random.Generator:
+    """
+    M16 (Deterministic Event/RNG Semantics for Stateful Marketplace
+    Simulation): a FRESH, independent Generator for exactly one task,
+    derived from `SeedSequence(entropy=world_seed, spawn_key=spawn_key +
+    (task_id_int,))` -- never Python's built-in hashing, never traversal
+    order.
+
+    WHY A SINGLE PER-TASK GENERATOR SUFFICES (unlike behavior's per-
+    (task,worker,stage) keying): `apply_exposure_policy` consumes AT MOST
+    two draws for one task -- the branch-selection draw (`rng.random()`,
+    always) and, only when the epsilon branch is taken, the full-pool
+    permutation draw (`rng.permutation(...)`) -- and this internal order is
+    a FIXED function of that task's own inputs, never of any OTHER task's
+    processing. A single fresh Generator per task therefore already gives
+    every task's exposure decision an identity independent of iteration
+    order; no further per-draw-name sub-keying is needed the way behavior's
+    multiple workers/stages need it (see `simulator.behavior_model.
+    KeyedGenerationDrawSource`).
+
+    Public (not `_`-prefixed): reused by `simulator.worker_capacity.
+    generate_marketplace_with_capacity` for its own per-task exposure draw,
+    exactly like `apply_exposure_policy`/`EXPOSURE_SPAWN_KEY`/`DEFAULT_
+    POLICY_ID` already are -- consistent with this codebase's own
+    established convention of importing PUBLIC symbols across simulator/
+    internal modules (only PRIVATE helpers are duplicated per module).
+    """
+    task_id_int = _extract_id_int(task_id)
+    seed_seq = np.random.SeedSequence(entropy=world_seed, spawn_key=spawn_key + (task_id_int,))
     return np.random.default_rng(seed_seq)
 
 
@@ -280,10 +340,17 @@ def generate_exposure(
     """
     Generate exposure records for every task in `observable_tasks`, in the
     given row order, against `observable_workers` (never hidden state).
-    Owns exactly one exposure-randomization RNG stream for the whole call
-    (SeedSequence(world_seed, spawn_key=(7,))), consumed sequentially across
-    tasks -- the same "one stage, one owned stream" discipline every other
-    generation stage follows (canonical-architecture.md Section 26).
+    Owns exactly the named exposure-randomization namespace (SeedSequence(
+    world_seed, spawn_key=(7,))) -- but (M16: Deterministic Event/RNG
+    Semantics) derives a FRESH `task_keyed_rng(world_seed, EXPOSURE_
+    SPAWN_KEY, task_id)` Generator per task, rather than one shared stream
+    threaded sequentially across `observable_tasks`' row order. This makes
+    a task's exposure decision depend only on its own logical identity,
+    never on iteration order or on how many draws any other task consumed
+    -- see `task_keyed_rng`'s own docstring, and M16's final report for the
+    disclosed, intentional change to realized numeric output this causes
+    relative to the pre-M16 sequential-stream design (same distributions,
+    same determinism -- not the same literal random numbers).
 
     Each task's candidate pool is recomputed via
     candidate_filter.compute_candidate_pool -- never a second, independently
@@ -296,11 +363,11 @@ def generate_exposure(
         return pd.DataFrame(columns=EXPOSURE_COLUMNS)
 
     centroids = zone_centroids(zones)
-    rng = _stage_rng(world_seed, EXPOSURE_SPAWN_KEY)
 
     frames = []
     for _, task in observable_tasks.iterrows():
         pool = compute_candidate_pool(task, observable_workers, taxonomy, centroids, detour_factor)
+        rng = task_keyed_rng(world_seed, EXPOSURE_SPAWN_KEY, task["task_id"])
         frames.append(apply_exposure_policy(task, pool, taxonomy, centroids, detour_factor, epsilon, top_n, policy_id, rng))
 
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=EXPOSURE_COLUMNS)

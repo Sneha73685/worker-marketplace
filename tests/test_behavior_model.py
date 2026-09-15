@@ -17,6 +17,7 @@ from simulator.behavior_model import (
     BEHAVIOR_DRAW_STAGES,
     BEHAVIOR_SPAWN_KEY,
     INTERACTION_COLUMNS,
+    KeyedGenerationDrawSource,
     KeyedReplayDrawSource,
     PROB_CEIL,
     PROB_FLOOR,
@@ -964,28 +965,31 @@ def test_run_cascade_works_with_a_real_keyed_replay_draw_source():
 # R. Golden generation compatibility
 # ---------------------------------------------------------------------------
 #
-# Captured from the PRE-refactor implementation at commit 768c356, using
-# _make_small_world_frames()'s fixed synthetic world (world_seed=555,
-# n_workers=8, n_tasks=6) and generate_behavior's ordinary call shape.
-# Canonicalized via persistence.canonicalize_dataframe (Section 25's
-# logical-equivalence definition -- sorted rows/columns, list-columns
-# normalized to tuples) and then hashed (sha256 over a stable
-# to_json(orient="records") serialization) rather than committing a golden
-# parquet/CSV fixture, per the task's preference for a compact reference
-# representation. Timestamps/floats are deterministic given the fixed seed
-# and fixed synthetic world -- no filesystem artifact and no wall-clock
-# dependency is involved anywhere in this comparison, so there is no
-# stability obstacle here to work around.
+# M16 (Deterministic Event/RNG Semantics for Stateful Marketplace
+# Simulation) INTENTIONALLY changed generate_behavior's realized numeric
+# output: it now derives a FRESH KeyedGenerationDrawSource(world_seed,
+# task_id) per task instead of threading one shared SequentialDrawSource
+# across observable_tasks' row order (module docstring's "RNG" section) --
+# a deliberate, disclosed departure from byte-for-byte pre-M16 output,
+# needed so a task's draws no longer depend on which order tasks/workers
+# happen to be visited in (M15's own discovered contamination, see M16's
+# final report). The ORIGINAL golden hashes below (pinned at commit
+# 768c356, pre-M16) are kept only as a historical record of what the
+# PRE-M16 SequentialDrawSource-based implementation produced -- they are
+# NOT expected to match anymore, and no test asserts they still do.
 #
-# This is intentionally NOT the same thing as
-# test_generate_behavior_reproducible_for_same_seed_and_inputs above (which
-# only proves the CURRENT code is self-consistent) -- this test pins the
-# refactored code's output against the ACTUAL PRE-refactor implementation's
-# numeric content, which is the only way to prove SequentialDrawSource is
-# byte-for-byte behavior-preserving rather than merely structurally similar.
+# _PRE_M16_GOLDEN_INTERACTIONS_HASH = "f6874e6b1bf90458760147a553e3e65acbf66298633be0e9d67ed1059dbc1f95"
+# _PRE_M16_GOLDEN_DRAWS_HASH = "4d54eb73dc6ab122f75771f97f6ee93a96de11c8bb8f353e88cb584caac9a298"
+#
+# The hashes below are a FRESH baseline captured immediately after the M16
+# refactor, using the identical fixture/methodology (_make_small_world_
+# frames()'s fixed synthetic world, canonicalize_dataframe + sha256 over a
+# stable to_json serialization) -- this test's job is unchanged: catch any
+# FUTURE accidental change to generate_behavior's numeric output, now
+# relative to the post-M16 baseline rather than the pre-M16 one.
 
-_GOLDEN_INTERACTIONS_HASH = "f6874e6b1bf90458760147a553e3e65acbf66298633be0e9d67ed1059dbc1f95"
-_GOLDEN_DRAWS_HASH = "4d54eb73dc6ab122f75771f97f6ee93a96de11c8bb8f353e88cb584caac9a298"
+_GOLDEN_INTERACTIONS_HASH = "d2c07e72bb47a1e0b948f07433a573b0ecd1d35b55c214b40db3db8544a654cf"
+_GOLDEN_DRAWS_HASH = "fc2119761e16cf87ebb0c89fc0eb70bd48d019dd34ebb5640916e812919e61de"
 
 
 def _canonical_hash(df: pd.DataFrame, primary_key) -> str:
@@ -994,10 +998,11 @@ def _canonical_hash(df: pd.DataFrame, primary_key) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def test_generate_behavior_output_matches_pre_refactor_golden_hash():
-    """If this fails, SequentialDrawSource has changed generate_behavior's
-    numeric output and the RNG-plumbing refactor is NOT behavior-preserving
-    -- this is the test that proves it, rather than assumes it."""
+def test_generate_behavior_output_matches_post_m16_golden_hash():
+    """If this fails, generate_behavior's numeric output has changed AGAIN
+    since the M16 keyed-RNG refactor -- a regression guard against a
+    future accidental change, not a claim that this output matches
+    anything from before M16 (see section banner above)."""
     frames = _make_small_world_frames()
     interactions, draws = generate_behavior(
         frames["world_seed"], frames["observable_tasks"], frames["observable_workers"],
@@ -1006,6 +1011,105 @@ def test_generate_behavior_output_matches_pre_refactor_golden_hash():
     )
     assert _canonical_hash(interactions, ["task_id", "worker_id"]) == _GOLDEN_INTERACTIONS_HASH
     assert _canonical_hash(draws, ["task_id", "worker_id", "stage"]) == _GOLDEN_DRAWS_HASH
+
+
+# ---------------------------------------------------------------------------
+# R2. RNG plumbing -- KeyedGenerationDrawSource (M16 generation-time adapter)
+# ---------------------------------------------------------------------------
+
+def test_keyed_generation_draw_source_is_deterministic():
+    a = KeyedGenerationDrawSource(world_seed=123, task_id="task_000001")
+    b = KeyedGenerationDrawSource(world_seed=123, task_id="task_000001")
+    assert (
+        a.for_stage("worker_000001", "examination").random()
+        == b.for_stage("worker_000001", "examination").random()
+    )
+
+
+def test_keyed_generation_draw_source_is_stable_regardless_of_call_order():
+    source_first = KeyedGenerationDrawSource(world_seed=555, task_id="task_000010")
+    draw_called_first = source_first.for_stage("worker_000001", "contact").random()
+
+    source_second = KeyedGenerationDrawSource(world_seed=555, task_id="task_000010")
+    _ = source_second.for_stage("worker_000099", "examination").random()
+    _ = source_second.for_stage("worker_000002", "booking_decision").random()
+    draw_called_later = source_second.for_stage("worker_000001", "contact").random()
+
+    assert draw_called_first == draw_called_later
+
+
+def test_keyed_generation_draw_source_distinguishes_stages():
+    source = KeyedGenerationDrawSource(world_seed=9, task_id="task_000005")
+    values = {stage: source.for_stage("worker_000001", stage).random() for stage in STAGE_SEED_INDEX}
+    assert len(set(values.values())) == len(values)
+
+
+def test_keyed_generation_draw_source_distinguishes_workers():
+    source = KeyedGenerationDrawSource(world_seed=9, task_id="task_000005")
+    values = {
+        w: source.for_stage(w, "examination").random()
+        for w in ("worker_000001", "worker_000002", "worker_000003")
+    }
+    assert len(set(values.values())) == 3
+
+
+def test_keyed_generation_draw_source_distinguishes_tasks():
+    a = KeyedGenerationDrawSource(world_seed=9, task_id="task_000001")
+    b = KeyedGenerationDrawSource(world_seed=9, task_id="task_000002")
+    assert (
+        a.for_stage("worker_000001", "examination").random()
+        != b.for_stage("worker_000001", "examination").random()
+    )
+
+
+def test_keyed_generation_draw_source_never_uses_python_hash():
+    import inspect
+    source = inspect.getsource(KeyedGenerationDrawSource)
+    assert "hash(" not in source
+
+
+def test_keyed_generation_draw_source_differs_from_keyed_replay_draw_source():
+    """The namespace-independence guarantee both docstrings claim: the
+    SAME (task_id, worker_id, stage) triple must produce DIFFERENT draws
+    under the two classes, since they are rooted at different namespaces
+    ((8,...) vs (1000,...)) -- replay's counterfactual independence from
+    generation-time outcomes must be completely unaffected by M16."""
+    generation_value = (
+        KeyedGenerationDrawSource(world_seed=4242, task_id="task_000001")
+        .for_stage("worker_000001", "examination")
+        .random()
+    )
+    replay_value = (
+        KeyedReplayDrawSource(world_seed=4242, task_id="task_000001")
+        .for_stage("worker_000001", "examination")
+        .random()
+    )
+    assert generation_value != replay_value
+
+
+def test_keyed_generation_draw_source_reordering_tasks_does_not_change_the_draw():
+    """The CENTRAL M16 invariant for behavior: a task's draw at a given
+    (worker, stage) must be identical regardless of which OTHER tasks were
+    constructed/queried first -- directly refutes the sequential-stream
+    reordering contamination M15 discovered."""
+    value_when_queried_first = (
+        KeyedGenerationDrawSource(world_seed=77, task_id="task_000042")
+        .for_stage("worker_000001", "booking_decision")
+        .random()
+    )
+
+    # Simulate a DIFFERENT visitation order: several other tasks "processed" first.
+    for other_task_id in ("task_000001", "task_000002", "task_000099", "task_000007"):
+        _ = KeyedGenerationDrawSource(world_seed=77, task_id=other_task_id).for_stage(
+            "worker_000001", "booking_decision"
+        ).random()
+
+    value_when_queried_last = (
+        KeyedGenerationDrawSource(world_seed=77, task_id="task_000042")
+        .for_stage("worker_000001", "booking_decision")
+        .random()
+    )
+    assert value_when_queried_first == value_when_queried_last
 
 
 # ---------------------------------------------------------------------------

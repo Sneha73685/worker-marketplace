@@ -448,7 +448,13 @@ def test_generate_exposure_also_validates_epsilon_and_top_n():
 # ---------------------------------------------------------------------------
 
 def test_generate_exposure_is_reproducible_for_the_same_world_seed():
-    tasks = pd.DataFrame([make_task(task_id="t1", zone_id="z1"), make_task(task_id="t2", zone_id="z1", posted_at=pd.Timestamp("2024-01-11"))])
+    # M16: generate_exposure now keys its per-task RNG off task_id via
+    # _extract_id_int (exposure_policy.task_keyed_rng), which requires the
+    # canonical "<prefix>_<digits>" id format every real generated task_id
+    # already uses -- "t1"/"t2" (this test's original shortcut, never
+    # touched by exposure's OWN RNG before M16 since it only threaded a
+    # single shared stream) no longer parses; canonical-format ids do.
+    tasks = pd.DataFrame([make_task(task_id="task_000001", zone_id="z1"), make_task(task_id="task_000002", zone_id="z1", posted_at=pd.Timestamp("2024-01-11"))])
     workers = workers_df(*[make_worker(worker_id=f"w{i:03d}", zone_id="z1") for i in range(6)])
 
     result_a = generate_exposure(999, tasks, workers, TAXONOMY, ZONES, detour_factor=1.3, epsilon=0.2, top_n=3)

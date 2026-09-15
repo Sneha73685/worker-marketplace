@@ -33,41 +33,66 @@ RNG: this stage owns exactly one named namespace (canonical-architecture.md
 Section 26): SeedSequence(world_seed, spawn_key=(8,)) -- independent of
 namespaces (1)-(7). `generate_behavior` (the world-level orchestrator, the
 "generation orchestration [that] may live elsewhere" Section 22 allows
-outside the pure cascade) owns one Generator instance from this namespace
-for the whole call, consumed sequentially across tasks in `observable_tasks`
-row order, then sequentially within each task in ascending rank_position --
-deterministic and documented (Section 14/15), never global np.random state,
-never keyed by which model produced a ranking (that distinction belongs only
-to replay's separate spawn_key=(1000, task_id) namespace, not touched here).
+outside the pure cascade) derives a FRESH, task-keyed draw source per task
+from this namespace (M16: Deterministic Event/RNG Semantics for Stateful
+Marketplace Simulation -- see `KeyedGenerationDrawSource` below), never a
+single Generator threaded sequentially across `observable_tasks`' row
+order. Prior to M16, this stage used exactly that sequential-threading
+design (`SequentialDrawSource`, still defined below); M16 changed it
+because `simulator.worker_capacity.generate_marketplace_with_capacity`
+must visit tasks in `(posted_at, task_id)` order for correct stateful
+availability, and sharing a sequential stream across two DIFFERENT
+visitation orders (native task_id order here vs. chronological order
+there) silently reassigned which random draw landed on which task --
+exactly the contamination M15's control/treatment diagnostic discovered.
+Under the current, keyed design, a task's realized draws depend only on
+its own logical identity, never on iteration order, so this is no longer
+possible. See M16's own final report for the exact, disclosed change to
+realized numeric output this caused (same distributions, same
+determinism -- not the same literal random numbers as before M16).
 
-RNG PLUMBING (approved design, RNG Plumbing Design Review): `run_cascade`'s
-`rng` parameter is a small draw-source abstraction, not a raw
-np.random.Generator directly -- it exposes exactly one method,
+RNG PLUMBING (approved design, RNG Plumbing Design Review; extended by
+M16): `run_cascade`'s `rng` parameter is a small draw-source abstraction,
+not a raw np.random.Generator directly -- it exposes exactly one method,
 `for_stage(worker_id, stage) -> np.random.Generator`, and every stochastic
 draw site below calls that before ever calling `.random()`/`.normal(...)`.
-Two implementations live in this module:
+Three implementations live in this module:
 
-  - `SequentialDrawSource` wraps the single (8,)-namespace Generator
-    `generate_behavior` owns; `for_stage` ignores its arguments and always
-    returns that same Generator -- a pure pass-through adapter that
-    preserves today's exact sequential draw ordering/values byte-for-byte
-    (proven, not merely asserted, by a golden-output regression test in
-    tests/test_behavior_model.py). This is what `generate_behavior` uses.
+  - `SequentialDrawSource` wraps a single shared Generator; `for_stage`
+    ignores its arguments and always returns that same Generator -- a pure
+    pass-through adapter. No longer `generate_behavior`'s default (M16),
+    but kept defined and tested as a general-purpose adapter over any
+    single shared stream (e.g. a caller-supplied ad hoc Generator).
+
+  - `KeyedGenerationDrawSource` (M16; constructed from `world_seed` and
+    `task_id`) derives a FRESH, independent Generator per (task_id,
+    worker_id, stage) triple via SeedSequence(entropy=world_seed,
+    spawn_key=(8, task_id_int, worker_id_int, STAGE_SEED_INDEX[stage])) --
+    never Python hash(), never traversal order, never model identity. This
+    is `generate_behavior`'s current default (both the disabled path,
+    unchanged ordering, and `simulator.worker_capacity`'s
+    chronologically-ordered path use the identical derivation, so a task
+    unaffected by capacity draws the identical numbers in both).
 
   - `KeyedReplayDrawSource` (constructed from `world_seed` and `task_id`)
     derives a FRESH, independent Generator per (task_id, worker_id, stage)
     triple via SeedSequence(entropy=world_seed, spawn_key=(1000,
     task_id_int, worker_id_int, STAGE_SEED_INDEX[stage])) -- never Python
     hash(), never traversal order, never model identity. This is what
-    simulator/replay.py will use (not implemented here); it is what makes
-    paired counterfactual comparison across different rankings sound: a
-    worker's draw at a given stage is the same raw realization regardless
-    of what rank it is assigned or which other workers share the ranking.
-    Rank is deliberately never part of this key -- rank only ever changes a
-    rank-dependent PROBABILITY (examination_probability, view_probability),
-    never the underlying stochastic realization compared against it.
+    simulator/replay.py uses; it is what makes paired counterfactual
+    comparison across different rankings sound: a worker's draw at a given
+    stage is the same raw realization regardless of what rank it is
+    assigned or which other workers share the ranking. Rank is deliberately
+    never part of this key -- rank only ever changes a rank-dependent
+    PROBABILITY (examination_probability, view_probability), never the
+    underlying stochastic realization compared against it.
+    `KeyedGenerationDrawSource` and `KeyedReplayDrawSource` are rooted at
+    different namespaces ((8,...) vs (1000,...)) precisely so replay's
+    counterfactual draws remain independent of the original generation-time
+    outcome, exactly as before M16 -- this module's replay-facing surface
+    is otherwise completely unmodified by M16.
 
-Both classes cover all SIX stochastic draw points in the cascade
+All three classes cover all SIX stochastic draw points in the cascade
 (examination, view, contact, booking_decision, completion, rating) via the
 fixed, named `STAGE_SEED_INDEX` below -- not just the four
 BEHAVIOR_DRAW_STAGES that happen to produce a persisted behavior_draws row.
@@ -221,6 +246,61 @@ class SequentialDrawSource:
 
     def for_stage(self, worker_id, stage) -> np.random.Generator:
         return self._rng
+
+
+class KeyedGenerationDrawSource:
+    """
+    M16 (Deterministic Event/RNG Semantics for Stateful Marketplace
+    Simulation): generation-time draw source rooted at the GENERATION
+    behavior namespace `BEHAVIOR_SPAWN_KEY` (`(8,)`) rather than replay's
+    `(1000,)` -- otherwise the IDENTICAL derivation `KeyedReplayDrawSource`
+    uses: one FRESH, independent Generator per (task_id, worker_id, stage)
+    triple, via `SeedSequence(entropy=world_seed, spawn_key=BEHAVIOR_
+    SPAWN_KEY + (task_id_int, worker_id_int, STAGE_SEED_INDEX[stage]))`.
+
+    WHY THIS EXISTS (M16 problem statement): `generate_behavior`'s prior
+    default, `SequentialDrawSource`, wraps ONE shared Generator threaded
+    sequentially across whatever order tasks/workers happen to be visited
+    in. That is exactly correct when tasks are always visited in one fixed
+    order (the disabled path's own native `task_id` order always was) --
+    but `simulator.worker_capacity.generate_marketplace_with_capacity`
+    must visit tasks in `(posted_at, task_id)` order for correct stateful
+    availability, and sharing that SAME sequential-stream design across a
+    DIFFERENT visitation order silently reassigns which random draw lands
+    on which task -- M15's own discovered contamination. This class fixes
+    that by keying each triple's draw to its own LOGICAL IDENTITY, never to
+    loop position, so `generate_behavior`'s realized draws no longer
+    depend on which order `observable_tasks`/a task's own shown-list happen
+    to be iterated in.
+
+    NAMESPACE INDEPENDENCE FROM REPLAY, PRESERVED: rooting at `(8,
+    task_id_int, worker_id_int, stage_index)` instead of `(1000, task_id_
+    int, worker_id_int, stage_index)` means this class's draws are, by
+    construction, always DIFFERENT numbers from `KeyedReplayDrawSource`'s
+    own draws for the identical (task_id, worker_id, stage) -- `numpy.
+    random.SeedSequence` treats spawn_key tuples with a different leading
+    element as fully independent entropy, never a shared prefix/subspace.
+    Replay's own counterfactual independence from the original generation-
+    time outcome (module docstring, "RNG") is therefore completely
+    unaffected by this class's existence; `KeyedReplayDrawSource` itself is
+    not modified by this milestone in any way.
+
+    Never Python's built-in hashing, never traversal order, never model
+    identity -- identical guarantee to `KeyedReplayDrawSource`, via the
+    same `_extract_id_int` conversion.
+    """
+
+    def __init__(self, world_seed: int, task_id: str):
+        self._world_seed = world_seed
+        self._task_id_int = _extract_id_int(task_id)
+
+    def for_stage(self, worker_id, stage) -> np.random.Generator:
+        worker_id_int = _extract_id_int(worker_id)
+        seed_seq = np.random.SeedSequence(
+            entropy=self._world_seed,
+            spawn_key=BEHAVIOR_SPAWN_KEY + (self._task_id_int, worker_id_int, STAGE_SEED_INDEX[stage]),
+        )
+        return np.random.default_rng(seed_seq)
 
 
 class KeyedReplayDrawSource:
@@ -873,11 +953,22 @@ def generate_behavior(
     output (Section 17: "Do NOT recompute the exposure policy inside
     behavior_model.py... Do NOT create a second exposure definition") and
     already-generated `suitability` (Section 17: consumed, never
-    recomputed). Owns exactly one behavior-generation RNG stream for the
-    whole call (SeedSequence(world_seed, spawn_key=(8,))), consumed
-    sequentially across tasks in `observable_tasks` row order -- the same
-    "one stage, one owned stream" discipline every prior generation stage
-    follows (Section 26).
+    recomputed).
+
+    RNG (M16: Deterministic Event/RNG Semantics): still owns exactly the
+    named behavior-generation namespace, SeedSequence(world_seed,
+    spawn_key=(8,)) -- but each task now derives its OWN fresh, independent
+    `KeyedGenerationDrawSource(world_seed, task_id)` (module docstring, "M16
+    problem statement") rather than sharing one sequential Generator across
+    every task, so a task's realized draws depend on its own logical
+    identity (task_id, worker_id, stage), never on `observable_tasks`' row
+    order or on how many draws any OTHER task consumed first. This is an
+    INTENTIONAL, disclosed departure from the exact numeric sequence the
+    prior `SequentialDrawSource`-based implementation produced (see M16's
+    own final report for the compatibility contract: same distributions,
+    same determinism, same schemas -- not the same literal random numbers)
+    -- `SequentialDrawSource` itself remains defined and tested, but is no
+    longer this function's default draw source.
 
     Returns (interactions_df, behavior_draws_df) with exactly
     INTERACTION_COLUMNS / BEHAVIOR_DRAW_COLUMNS. Tasks with no exposure rows
@@ -886,8 +977,6 @@ def generate_behavior(
     """
     if len(exposure) == 0:
         return pd.DataFrame(columns=INTERACTION_COLUMNS), pd.DataFrame(columns=BEHAVIOR_DRAW_COLUMNS)
-
-    rng = SequentialDrawSource(_stage_rng(world_seed, BEHAVIOR_SPAWN_KEY))
 
     hidden_workers_idx = hidden_workers.set_index("worker_id")
     observable_workers_idx = observable_workers.set_index("worker_id")
@@ -916,6 +1005,7 @@ def generate_behavior(
             task_row, customer_row, shown_worker_ids,
             hidden_workers_idx, observable_workers_idx, suitability_by_pair, taxonomy,
         )
+        rng = KeyedGenerationDrawSource(world_seed, task_id)
         outcome = run_cascade(shown[["worker_id", "rank_position"]], bundle, rng)
 
         policy_id_by_worker = dict(zip(shown["worker_id"], shown["policy_id"]))

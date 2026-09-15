@@ -23,10 +23,11 @@ THE MODEL-INDEPENDENT EXPOSURE INVARIANT -- READ BEFORE MODIFYING
 ===============================================================================
 
 `simulator.exposure_policy.generate_exposure` (called once, internally, by
-`simulator.world_builder.build_world` at world-generation time) iterates
-every task in `observable_tasks`' OWN row order and threads ONE exposure
-RNG stream (`SeedSequence(world_seed, spawn_key=(7,))`) across ALL of them,
-sequentially -- this is the single historical exposure realization whose
+`simulator.world_builder.build_world` at world-generation time) derives a
+FRESH, task-keyed Generator per task (M16: Deterministic Event/RNG
+Semantics -- `exposure_policy.task_keyed_rng(world_seed, EXPOSURE_
+SPAWN_KEY, task_id)`, `SeedSequence(world_seed, spawn_key=(7, task_id_
+int))`) -- this is the single historical exposure realization whose
 behavioral outcomes (`funnel_depth`/`booking_outcome`/`rating`) are
 persisted in `world.interactions`. Crucially, `interactions.parquet` does
 NOT carry `propensity` (`simulator.behavior_model.INTERACTION_COLUMNS` has
@@ -37,17 +38,20 @@ evaluation REQUIRES recomputing exposure via
 `simulator.exposure_policy.apply_exposure_policy`).
 
 For that recomputation to correspond to the SAME historical event whose
-outcomes are in `world.interactions` (not a different, never-actually-run
-counterfactual realization), it MUST replay `compute_actual_exposure`
-across EVERY task in `world.tasks`' OWN NATIVE ROW ORDER (never
-split-sorted, never filtered to one split first) through ONE
-`experiments.run_single.build_exposure_rng(world_seed)` stream, threaded
-sequentially exactly as `generate_exposure` itself does. Recomputing
-exposure for only a subset of tasks (e.g. test-split tasks alone) would
-desynchronize the RNG stream at exactly the tasks skipped and silently
-produce propensities/exposed_rankings for an exposure event that never
-actually happened -- paired against `world.interactions` rows that
-recorded a DIFFERENT event. `compute_world_actual_exposure` below is the
+outcomes are in `world.interactions`, it replays `compute_actual_exposure`
+for EVERY task in `world.tasks`, deriving the IDENTICAL per-task keyed
+Generator `generate_exposure` itself now derives (`exposure_policy.
+task_keyed_rng`) -- never a single shared sequential stream (that was the
+PRE-M16 design; M15's own control/treatment diagnostic discovered its
+central weakness: it made reconstruction depend on task VISITATION ORDER,
+which is exactly the coupling M16 removes). Because each task's draw now
+depends only on its own task_id, `world.tasks`' iteration order is no
+longer significant to this reconstruction, and recomputing exposure for
+only a subset of tasks (e.g. test-split tasks alone) is no longer a
+desynchronization risk the way it was under the old sequential design --
+though this module still computes it for every task, once, for clarity and
+because propensity is genuinely needed for every task's own actual-
+exposure record regardless. `compute_world_actual_exposure` below is the
 one place this replay happens; every other function in this module
 receives its result already computed and never re-derives it.
 
@@ -117,7 +121,6 @@ from experiments.run_single import (
     ExperimentRunResult,
     ObservableWorld,
     acquire_world,
-    build_exposure_rng,
     build_split_feature_frame,
     compute_actual_exposure,
     run_single,
@@ -125,7 +128,7 @@ from experiments.run_single import (
 )
 from features.feature_sets import fit_price_fallback_state
 from models.reward_booking import REWARD_FEATURE_NAMES, BookingRewardModel
-from simulator import candidate_filter, persistence
+from simulator import candidate_filter, exposure_policy, persistence
 from simulator.world_builder import current_git_commit
 
 # ---------------------------------------------------------------------------
@@ -251,28 +254,45 @@ def compute_world_actual_exposure(
 ) -> dict:
     """
     Reconstruct the exact historical actual-exposure event for EVERY task
-    in `world.tasks`, in `world.tasks`' own native row order (never
-    re-sorted -- see module docstring's "MODEL-INDEPENDENT EXPOSURE
-    INVARIANT"), by replaying `experiments.run_single.compute_actual_exposure`
-    across all of them through ONE shared
-    `experiments.run_single.build_exposure_rng(world_seed)` stream. Returns
-    `{task_id: ActualExposure}` covering every task, not just one split --
-    callers select the subset they need (this milestone: the test split).
+    in `world.tasks`, by replaying `experiments.run_single.
+    compute_actual_exposure` for each of them.
 
-    Computed exactly ONCE per `world_seed` by `run_multi`'s own loop, then
-    reused unchanged for every `model_config` at that seed.
+    RNG (M16: Deterministic Event/RNG Semantics): `simulator.exposure_
+    policy.generate_exposure` (the real generation-time function this
+    reconstruction must match) now derives a FRESH, task-keyed Generator
+    per task (`exposure_policy.task_keyed_rng`) rather than threading one
+    shared stream across `observable_tasks`' row order -- this function
+    mirrors that exact change, deriving the identical per-task keyed
+    Generator here, so its reconstruction continues to match the real
+    persisted `world.interactions` exactly (verified directly by tests/
+    test_run_multi.py's own `test_compute_world_actual_exposure_matches_
+    persisted_interactions_exactly`). Before M16 this function threaded
+    ONE shared `experiments.run_single.build_exposure_rng(world_seed)`
+    stream across `world.tasks`' native row order, matching the pre-M16
+    `generate_exposure`'s own sequential design -- that design is no
+    longer what `generate_exposure` does, so this function no longer uses
+    it either. `world.tasks`' own row order is now irrelevant to the
+    result (each task's draw depends only on its own task_id), so the
+    "never re-sorted" native-order requirement this docstring previously
+    stated no longer applies -- iterating in any order produces the same
+    per-task result.
+
+    Returns `{task_id: ActualExposure}` covering every task, not just one
+    split -- callers select the subset they need (this milestone: the test
+    split). Computed exactly ONCE per `world_seed` by `run_multi`'s own
+    loop, then reused unchanged for every `model_config` at that seed.
     """
     zone_centroid_map = candidate_filter.zone_centroids(zones)
     detour_factor = world_config["detour_factor"]
     epsilon = world_config["baseline_policy_epsilon"]
     top_n = world_config["exposure_top_n"]
-    rng = build_exposure_rng(world_seed)
 
     exposures = {}
     for _, task in world.tasks.iterrows():
         candidate_workers = candidate_filter.compute_candidate_pool(
             task, world.workers, taxonomy, zone_centroid_map, detour_factor,
         )
+        rng = exposure_policy.task_keyed_rng(world_seed, exposure_policy.EXPOSURE_SPAWN_KEY, task["task_id"])
         exposures[task["task_id"]] = compute_actual_exposure(
             task, candidate_workers, taxonomy, zone_centroid_map, detour_factor, epsilon, top_n, rng,
         )
