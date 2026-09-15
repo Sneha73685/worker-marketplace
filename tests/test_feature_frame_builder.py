@@ -103,12 +103,18 @@ def _make_interactions() -> pd.DataFrame:
     # booking_outcome=="completed" i.e. funnel_depth>=4) -- the original
     # two columns (booking_outcome, rating) are unchanged, still exactly
     # what smoothed_reputation's own wiring here has always needed.
+    # booked_at added for M14's worker_active_commitment_count, which reads
+    # it directly (not via the owning task's posted_at) -- both rows here
+    # are booked well before the scored task's own posted_at (2024-06-01)
+    # and outside any default commitment window, so they contribute 0 to
+    # that feature without needing a dedicated fixture per test.
     return pd.DataFrame({
         "task_id": ["task_000001", "task_000002"],
         "worker_id": ["worker_000001", "worker_000001"],
         "booking_outcome": ["completed", "completed"],
         "rating": [5, 3],
         "funnel_depth": [4, 4],
+        "booked_at": [pd.Timestamp("2024-01-05"), pd.Timestamp("2024-01-06")],
     })
 
 

@@ -853,6 +853,101 @@ def category_specific_completion_count(
     )
 
 
+#: M14 Worker Capacity & Availability milestone: mirrors `simulator.
+#: world_builder.DEFAULT_COMMITMENT_DURATION_DAYS` in VALUE only (an
+#: independent, documented choice, never imported across the features/ <->
+#: simulator/ boundary, which `tests/test_no_leakage_imports.py` forbids in
+#: this direction too -- features/ must never import simulator/). Used only
+#: as this function's own default when a caller does not supply a world's
+#: actual configured duration explicitly.
+DEFAULT_COMMITMENT_DURATION_DAYS = 2
+
+
+def worker_active_commitment_count(
+    interactions: pd.DataFrame,
+    worker_ids,
+    as_of: pd.Timestamp,
+    commitment_duration_days: float = DEFAULT_COMMITMENT_DURATION_DAYS,
+) -> pd.Series:
+    """
+    M14 Worker Capacity & Availability milestone: how many of this worker's
+    own BOOKINGS (`funnel_depth >= 3`, the identical threshold `completion_
+    rate` already uses) are still "active" as of `as_of` -- i.e. `booked_at
+    < as_of < booked_at + commitment_duration_days` -- reconstructed
+    PIT-safely, purely from already-observable, already-persisted
+    `interactions` columns (`worker_id`, `funnel_depth`, `booked_at`),
+    exactly mirroring the SAME `booked_at + duration` release rule
+    `simulator.worker_capacity.CapacityState`/`generate_marketplace_with_
+    capacity` uses during generation (see that module's own docstring,
+    "OCCUPANCY WINDOW / RELEASE RULE") -- this function never reads or
+    imports anything from `simulator/` (mechanically enforced for all of
+    `features/` by `tests/test_no_leakage_imports.py`'s `SIMULATOR_
+    INTERNALS`), it only reconstructs the same quantity from data a
+    recommender could legitimately observe.
+
+    WHY THIS FILTERS ON `booked_at` DIRECTLY, NOT THE OWNING TASK'S OWN
+    `posted_at` (unlike every OTHER history-based feature in this module,
+    which all build on the shared `_eligible_past_interactions` helper):
+    `booked_at` is always strictly AFTER its own task's `posted_at`
+    (booking follows posting), so filtering on owning-task `posted_at <
+    as_of` (the `_eligible_past_interactions` convention) would incorrectly
+    admit a booking whose OWNING TASK was posted long ago but whose ACTUAL
+    booking event has not yet occurred as of `as_of` -- exactly the kind of
+    leakage this milestone's own Section 3/12 explicitly warns against
+    ("Do NOT use future bookings... booking timestamp < t" is the literal
+    rule specified there). This function therefore does NOT build on
+    `_eligible_past_interactions` and does NOT need a `tasks` argument at
+    all -- a deliberate, narrower, more precise temporal condition than
+    every sibling feature in this module, not an oversight.
+
+    NO SPECIAL-CASING NEEDED FOR THE CURRENT TASK'S OWN OUTCOME: the task
+    currently being scored has `as_of == that task's own posted_at`, and
+    ANY interaction belonging to that same task (for any candidate,
+    including the one being scored) necessarily has `booked_at > posted_at
+    == as_of` (booking always follows posting) -- so `booked_at < as_of`
+    structurally excludes it, with no explicit filter needed, mirroring
+    this module's own "the required behavior falls out of the formula"
+    discipline used throughout (e.g. `smoothed_reputation`'s n=0 case).
+
+    WELL-DEFINED FOR ANY WORLD, CAPACITY-ENABLED OR NOT: `booked_at` exists
+    in `interactions` regardless of whether `simulator.worker_capacity`'s
+    mechanism was enabled for the world that produced it -- for a capacity-
+    DISABLED world this simply reports "how many bookings has this worker
+    had in the trailing `commitment_duration_days` window," a well-defined
+    diagnostic quantity that just happens not to CAUSALLY constrain
+    anything in that world (no leakage risk either way, since it is always
+    computed from strictly-past bookings only).
+
+    Parameters
+    ----------
+    interactions : DataFrame with at least worker_id, funnel_depth, booked_at.
+    worker_ids : ordered iterable of candidate worker_id strings.
+    as_of : pd.Timestamp -- the scored task's own posted_at.
+    commitment_duration_days : float -- the same occupancy-window length
+        `simulator.worker_capacity` used to generate this world (a world-
+        config value, never a magic number); defaults to `DEFAULT_
+        COMMITMENT_DURATION_DAYS` for a caller that does not know/need a
+        world-specific value.
+
+    Returns
+    -------
+    pd.Series indexed by worker_id (same order as `worker_ids`), named
+    "worker_active_commitment_count", non-negative integers (as float64,
+    this module's own established convention), never NaN.
+    """
+    worker_ids = list(worker_ids)
+    duration = pd.Timedelta(days=commitment_duration_days)
+
+    bookings = interactions.loc[(interactions["funnel_depth"] >= 3) & interactions["booked_at"].notna()]
+    active = bookings.loc[(bookings["booked_at"] < as_of) & ((bookings["booked_at"] + duration) > as_of)]
+    counts = active.groupby("worker_id").size()
+
+    values = [float(counts.get(worker_id, 0)) for worker_id in worker_ids]
+    return pd.Series(
+        values, index=pd.Index(worker_ids, name="worker_id"), name="worker_active_commitment_count",
+    )
+
+
 def contact_booking_conversion(
     interactions: pd.DataFrame,
     tasks: pd.DataFrame,

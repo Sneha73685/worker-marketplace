@@ -47,6 +47,19 @@ import pandas as pd
 WORLD_START = pd.Timestamp("2024-01-01")
 PRE_WINDOW_JOIN_DAYS = 365
 
+# M14 Worker Capacity & Availability milestone: the default commitment
+# occupancy window (see simulator/worker_capacity.py's own module
+# docstring, "OCCUPANCY WINDOW / RELEASE RULE") when a `worker_capacity`
+# config block enables the mechanism but omits `commitment_duration_days`
+# -- deliberately matching `simulator/behavior_model.py`'s own existing
+# `_STAGE_OFFSET_BASE["completion"]` base value (2 days) for consistency
+# with the DGP's own pre-existing completion-latency convention, never a
+# newly-invented magic number, and never something this module derives
+# from behavior_model.py's own PRIVATE constant (an independent, documented
+# choice that happens to match it, exactly the "small self-contained
+# duplicate" convention already used throughout simulator/).
+DEFAULT_COMMITMENT_DURATION_DAYS = 2
+
 
 def sample_join_times(rng: np.random.Generator, n: int, window_days: int) -> pd.Series:
     """
@@ -274,27 +287,62 @@ def build_world(
         world_config["detour_factor"],
     )
 
-    exposure = generate_exposure(
-        world_seed,
-        observable_tasks,
-        observable_workers,
-        taxonomy,
-        zones,
-        world_config["detour_factor"],
-        world_config["baseline_policy_epsilon"],
-        world_config["exposure_top_n"],
-    )
+    # M14 Worker Capacity & Availability milestone: entirely opt-in --
+    # `worker_capacity.enabled` absent or False (every world config that
+    # predates this milestone, and any new config that simply omits the
+    # block) takes the EXACT, UNCHANGED disabled-path call sequence below,
+    # byte-for-byte identical to before this milestone. Only an explicit
+    # `worker_capacity: {enabled: true, ...}` takes the new, capacity-aware
+    # path (simulator.worker_capacity.generate_marketplace_with_capacity),
+    # which replaces the two separate generate_exposure/generate_behavior
+    # calls with one interleaved, (posted_at, task_id)-ordered pass -- see
+    # that module's own docstring for the full causal design. Neither
+    # `generate_exposure` nor `generate_behavior` is modified by this
+    # milestone; the disabled branch calls them exactly as before.
+    worker_capacity_cfg = world_config.get("worker_capacity") or {}
+    if worker_capacity_cfg.get("enabled", False):
+        from simulator.worker_capacity import generate_marketplace_with_capacity
 
-    interactions, behavior_draws = generate_behavior(
-        world_seed,
-        observable_tasks,
-        observable_workers,
-        hidden_workers,
-        hidden_customers,
-        suitability,
-        exposure,
-        taxonomy,
-    )
+        interactions, behavior_draws, exposure = generate_marketplace_with_capacity(
+            world_seed,
+            observable_tasks,
+            observable_workers,
+            hidden_workers,
+            hidden_customers,
+            suitability,
+            taxonomy,
+            zones,
+            world_config["detour_factor"],
+            world_config["baseline_policy_epsilon"],
+            world_config["exposure_top_n"],
+            capacity_min=worker_capacity_cfg["min"],
+            capacity_max=worker_capacity_cfg["max"],
+            commitment_duration_days=worker_capacity_cfg.get(
+                "commitment_duration_days", DEFAULT_COMMITMENT_DURATION_DAYS
+            ),
+        )
+    else:
+        exposure = generate_exposure(
+            world_seed,
+            observable_tasks,
+            observable_workers,
+            taxonomy,
+            zones,
+            world_config["detour_factor"],
+            world_config["baseline_policy_epsilon"],
+            world_config["exposure_top_n"],
+        )
+
+        interactions, behavior_draws = generate_behavior(
+            world_seed,
+            observable_tasks,
+            observable_workers,
+            hidden_workers,
+            hidden_customers,
+            suitability,
+            exposure,
+            taxonomy,
+        )
 
     write_hidden_worker_state(hidden_workers, world_id, ground_truth_root=ground_truth_root)
     write_observable_workers(observable_workers, world_id, observable_root=observable_root)

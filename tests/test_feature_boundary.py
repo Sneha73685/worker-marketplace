@@ -54,18 +54,27 @@ def _imported_modules(py_file: Path) -> set:
 # Whitelist / vocabulary sanity
 # ---------------------------------------------------------------------------
 
-def test_canonical_feature_names_matches_section_15_exactly():
+def test_canonical_feature_names_matches_section_15_plus_the_m14_addition_exactly():
+    """Section 15's own table names exactly the first 14 of these --
+    `worker_active_commitment_count` is the one addition Section 15 itself
+    never names (see features/boundary.py's own module docstring's
+    documented account of why: it corresponds to a marketplace mechanism,
+    worker capacity, that did not exist in the DGP until the M14 Worker
+    Capacity & Availability milestone introduced it). This assertion is
+    deliberately widened to match, exactly like every prior product-track
+    addition's own equivalent test in this file -- never silently."""
     assert CANONICAL_FEATURE_NAMES == {
         "distance_ratio", "category_match", "lexical_overlap", "years_experience",
         "price_fit", "verification_flag", "smoothed_reputation", "urgency",
         "semantic_similarity", "category_specific_completion_count",
         "category_specific_smoothed_rating", "completion_rate",
         "contact_booking_conversion", "budget_missing",
+        "worker_active_commitment_count",
     }
 
 
-def test_canonical_feature_names_has_exactly_fourteen_entries():
-    assert len(CANONICAL_FEATURE_NAMES) == 14
+def test_canonical_feature_names_has_exactly_fifteen_entries():
+    assert len(CANONICAL_FEATURE_NAMES) == 15
 
 
 def test_forbidden_field_names_and_canonical_feature_names_never_overlap():
@@ -185,17 +194,19 @@ def test_implemented_feature_set_declares_exactly_the_b0_b1_features_plus_m10_li
     milestone, see features/feature_sets.py's own module docstring)
     legitimately implements four more of the fourteen canonical names
     (urgency, budget_missing, completion_rate, contact_booking_
-    conversion), and the M11 Category History milestone implements one
-    more still (category_specific_completion_count). This assertion is
-    deliberately widened to match, exactly like tests/
-    test_exposure_replay_integration.py's own precedent for a
-    milestone-scoped guard superseded by a later, sanctioned extension --
-    never silently, always documented here."""
+    conversion), the M11 Category History milestone implements one more
+    still (category_specific_completion_count), and the M14 Worker
+    Capacity & Availability milestone implements one more again
+    (worker_active_commitment_count). This assertion is deliberately
+    widened to match, exactly like tests/test_exposure_replay_
+    integration.py's own precedent for a milestone-scoped guard
+    superseded by a later, sanctioned extension -- never silently, always
+    documented here."""
     assert set(IMPLEMENTED_FEATURE_SET) == {
         "distance_ratio", "category_match", "lexical_overlap", "years_experience",
         "price_fit", "verification_flag", "smoothed_reputation",
         "urgency", "budget_missing", "completion_rate", "contact_booking_conversion",
-        "category_specific_completion_count",
+        "category_specific_completion_count", "worker_active_commitment_count",
     }
 
 
@@ -334,16 +345,17 @@ def test_feature_sets_declares_only_a_real_canonical_stage_name_or_the_m10_produ
     """Section 15's table columns (B0, B1, M2-A, M2-B, M3, M4) are the
     FROZEN RESEARCH stage vocabulary Section 14's "per model stage" refers
     to -- guards against a future edit silently replacing a declared stage
-    with an invented one. "M10_LITE"/"M10_HISTORY"/"M11_CATEGORY_HISTORY" are
-    deliberately ALSO allowed here: all three are distinct, later,
-    product-development-track stage names (see features/feature_sets.py's
-    own module docstring), never a redefinition of the frozen M8-M15
-    research ladder or of Section 17's M2-A/M2-B/M3/M4 roadmap -- this
-    widening is documented, not silent, mirroring tests/
+    with an invented one. "M10_LITE"/"M10_HISTORY"/"M11_CATEGORY_HISTORY"/
+    "M14_CAPACITY" are deliberately ALSO allowed here: all four are
+    distinct, later, product-development-track stage names (see
+    features/feature_sets.py's own module docstring), never a redefinition
+    of the frozen M8-M15 research ladder or of Section 17's M2-A/M2-B/M3/M4
+    roadmap -- this widening is documented, not silent, mirroring tests/
     test_exposure_replay_integration.py's own precedent for a
     milestone-scoped guard superseded by a later, sanctioned extension."""
     assert set(FEATURE_SETS.keys()) <= {
-        "B0", "B1", "M2-A", "M2-B", "M3", "M4", "M10_LITE", "M10_HISTORY", "M11_CATEGORY_HISTORY",
+        "B0", "B1", "M2-A", "M2-B", "M3", "M4", "M10_LITE", "M10_HISTORY",
+        "M11_CATEGORY_HISTORY", "M14_CAPACITY",
     }
     assert "B1" in FEATURE_SETS  # Section 14's own prose names B1 explicitly for smoothed_reputation
 
@@ -361,7 +373,7 @@ def test_feature_sets_declares_exactly_the_b0_b1_features_plus_m10_lite_addition
         "distance_ratio", "category_match", "lexical_overlap", "years_experience",
         "price_fit", "verification_flag", "smoothed_reputation",
         "urgency", "budget_missing", "completion_rate", "contact_booking_conversion",
-        "category_specific_completion_count",
+        "category_specific_completion_count", "worker_active_commitment_count",
     }
 
 
@@ -436,6 +448,17 @@ def test_feature_sets_declares_m11_category_history_with_exactly_m10_history_plu
     assert len(FEATURE_SETS["M11_CATEGORY_HISTORY"]) == 10
 
 
+def test_feature_sets_declares_m14_capacity_with_exactly_m10_history_plus_the_one_new_feature_in_order():
+    """M14 Worker Capacity & Availability milestone: EXACTLY M10_HISTORY's
+    own 9 features, in M10_HISTORY's own unchanged order, plus exactly ONE
+    new feature appended -- worker_active_commitment_count. A sibling of
+    M11_CATEGORY_HISTORY (both extend M10_HISTORY by one feature each),
+    never built on top of M11's own addition. M10_HISTORY itself is
+    untouched, verified separately."""
+    assert FEATURE_SETS["M14_CAPACITY"] == FEATURE_SETS["M10_HISTORY"] + ("worker_active_commitment_count",)
+    assert len(FEATURE_SETS["M14_CAPACITY"]) == 10
+
+
 def test_get_feature_function_returns_the_real_callable_for_each_m10_lite_addition():
     from features.point_in_time import budget_missing, completion_rate, contact_booking_conversion, urgency
 
@@ -449,6 +472,12 @@ def test_get_feature_function_returns_the_real_category_specific_completion_coun
     from features.point_in_time import category_specific_completion_count
 
     assert get_feature_function("category_specific_completion_count") is category_specific_completion_count
+
+
+def test_get_feature_function_returns_the_real_worker_active_commitment_count_callable():
+    from features.point_in_time import worker_active_commitment_count
+
+    assert get_feature_function("worker_active_commitment_count") is worker_active_commitment_count
 
 
 # ---------------------------------------------------------------------------

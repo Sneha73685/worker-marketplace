@@ -160,6 +160,102 @@ def test_epsilon_missing_fails():
         cl.validate_world_config(cfg)
 
 
+# ---------------------------------------------------------------------------
+# M14 Worker Capacity & Availability: worker_capacity config block
+# ---------------------------------------------------------------------------
+
+def test_world_config_without_worker_capacity_key_passes_unchanged():
+    """The mandatory backward-compatibility case: make_valid_world_config's
+    own fixture never declares worker_capacity at all (exactly like every
+    pre-M14 world config) -- must pass exactly as before this milestone."""
+    cfg = make_valid_world_config()
+    assert "worker_capacity" not in cfg
+    cl.validate_world_config(cfg)  # must not raise
+
+
+def test_worker_capacity_enabled_false_passes():
+    cfg = make_valid_world_config(worker_capacity={"enabled": False})
+    cl.validate_world_config(cfg)  # must not raise
+
+
+def test_worker_capacity_absent_min_max_when_disabled_still_passes():
+    """min/max are only required when enabled=True -- an explicitly-
+    disabled block with no min/max at all is still valid."""
+    cfg = make_valid_world_config(worker_capacity={"enabled": False})
+    assert "min" not in cfg["worker_capacity"]
+    cl.validate_world_config(cfg)  # must not raise
+
+
+def test_worker_capacity_enabled_true_with_valid_min_max_passes():
+    cfg = make_valid_world_config(worker_capacity={"enabled": True, "min": 1, "max": 3})
+    cl.validate_world_config(cfg)  # must not raise
+
+
+def test_worker_capacity_enabled_true_with_optional_duration_passes():
+    cfg = make_valid_world_config(
+        worker_capacity={"enabled": True, "min": 1, "max": 3, "commitment_duration_days": 1.5},
+    )
+    cl.validate_world_config(cfg)  # must not raise
+
+
+def test_worker_capacity_not_a_mapping_fails():
+    cfg = make_valid_world_config(worker_capacity="yes")
+    with pytest.raises(cl.ConfigValidationError):
+        cl.validate_world_config(cfg)
+
+
+def test_worker_capacity_enabled_not_a_bool_fails():
+    cfg = make_valid_world_config(worker_capacity={"enabled": 1})
+    with pytest.raises(cl.ConfigValidationError):
+        cl.validate_world_config(cfg)
+
+
+def test_worker_capacity_enabled_true_missing_min_fails():
+    cfg = make_valid_world_config(worker_capacity={"enabled": True, "max": 3})
+    with pytest.raises(cl.ConfigValidationError):
+        cl.validate_world_config(cfg)
+
+
+def test_worker_capacity_enabled_true_missing_max_fails():
+    cfg = make_valid_world_config(worker_capacity={"enabled": True, "min": 1})
+    with pytest.raises(cl.ConfigValidationError):
+        cl.validate_world_config(cfg)
+
+
+def test_worker_capacity_min_zero_fails():
+    cfg = make_valid_world_config(worker_capacity={"enabled": True, "min": 0, "max": 3})
+    with pytest.raises(cl.ConfigValidationError):
+        cl.validate_world_config(cfg)
+
+
+def test_worker_capacity_max_less_than_min_fails():
+    cfg = make_valid_world_config(worker_capacity={"enabled": True, "min": 3, "max": 2})
+    with pytest.raises(cl.ConfigValidationError):
+        cl.validate_world_config(cfg)
+
+
+def test_worker_capacity_min_equals_max_passes():
+    """Homogeneous/fixed capacity -- a valid, common configuration."""
+    cfg = make_valid_world_config(worker_capacity={"enabled": True, "min": 2, "max": 2})
+    cl.validate_world_config(cfg)  # must not raise
+
+
+def test_worker_capacity_negative_duration_fails():
+    cfg = make_valid_world_config(
+        worker_capacity={"enabled": True, "min": 1, "max": 2, "commitment_duration_days": -1},
+    )
+    with pytest.raises(cl.ConfigValidationError):
+        cl.validate_world_config(cfg)
+
+
+def test_worker_capacity_zero_duration_fails():
+    cfg = make_valid_world_config(
+        worker_capacity={"enabled": True, "min": 1, "max": 2, "commitment_duration_days": 0},
+    )
+    with pytest.raises(cl.ConfigValidationError):
+        cl.validate_world_config(cfg)
+
+
 def test_negative_exposure_top_n_fails():
     cfg = make_valid_world_config(exposure_top_n=-1)
     with pytest.raises(cl.ConfigValidationError):

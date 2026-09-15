@@ -9,12 +9,20 @@ feature frame.
 
 Two DISTINCT sets are deliberately kept separate here:
 
-  - `CANONICAL_FEATURE_NAMES`: the full 14-name feature VOCABULARY frozen by
-    Section 15's table (distance_ratio ... budget_missing). Membership here
-    means "this is a legitimate feature name the architecture defines,"
-    NOT "this is implemented yet." This milestone implements exactly one of
-    the 14 (smoothed_reputation) -- which of the 14 are actually callable
-    right now is features/feature_sets.py's concern (its own
+  - `CANONICAL_FEATURE_NAMES`: originally the 14-name feature VOCABULARY
+    frozen by Section 15's table (distance_ratio ... budget_missing).
+    Membership here means "this is a legitimate feature name the
+    architecture defines (or a later, explicitly-scoped product milestone
+    has legitimately extended it to define)," NOT "this is implemented
+    yet." M14 (Worker Capacity & Availability) adds the one genuinely NEW
+    15th name, `worker_active_commitment_count` -- unlike every prior
+    product-track addition (M10-lite, M11), which only ever IMPLEMENTED a
+    name Section 15 had already reserved, this is the first name in this
+    set that Section 15's own table never named at all, because it
+    corresponds to a marketplace mechanism (worker capacity) that did not
+    exist anywhere in the DGP until M14 introduced it -- documented here
+    explicitly, never silently. Which names are actually callable right
+    now is features/feature_sets.py's own concern (its
     IMPLEMENTED_FEATURE_SET registry), never this module's.
   - `FORBIDDEN_FIELD_NAMES`: explicit, enumerated names that must NEVER
     appear in a model-facing feature frame under any circumstances --
@@ -62,6 +70,7 @@ CANONICAL_FEATURE_NAMES = frozenset({
     "completion_rate",
     "contact_booking_conversion",
     "budget_missing",
+    "worker_active_commitment_count",
 })
 
 # Alignment/join columns a feature frame is legitimately allowed to carry

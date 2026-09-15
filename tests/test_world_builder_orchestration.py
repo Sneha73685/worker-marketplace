@@ -7,6 +7,7 @@ together and persisting the full M1 artifact set (Section 30's M1 row).
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from simulator.config_loader import load_and_validate_taxonomy, load_and_validate_zones
@@ -246,6 +247,140 @@ def test_build_world_different_seed_produces_different_world(tmp_path):
     assert not dataframes_logically_equal(
         result_1["observable_workers"], result_2["observable_workers"], primary_key="worker_id"
     )
+
+
+# ---------------------------------------------------------------------------
+# M14 Worker Capacity & Availability -- opt-in, backward-compatible branch
+# ---------------------------------------------------------------------------
+
+def test_build_world_worker_capacity_absent_or_disabled_never_calls_the_new_module(tmp_path, monkeypatch):
+    """The real backward-compatibility guarantee: when worker_capacity is
+    absent, or present with enabled=False, build_world's disabled branch
+    must never even import/call generate_marketplace_with_capacity -- the
+    exact original generate_exposure + generate_behavior call sequence
+    runs untouched. (A cross-config output-equality test would be invalid
+    here: world_id is a hash of the FULL config dict per compute_world_id,
+    so merely adding an explicit worker_capacity={"enabled": False} block
+    legitimately changes world_id -- and therefore the suitability noise
+    term seeded from it -- even though the capacity mechanism itself never
+    runs. That is intentional cache-invalidation behavior, not something
+    to assert equal.)"""
+    import simulator.worker_capacity as worker_capacity_module
+
+    called = {"count": 0}
+    original = worker_capacity_module.generate_marketplace_with_capacity
+
+    def _spy(*args, **kwargs):
+        called["count"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(worker_capacity_module, "generate_marketplace_with_capacity", _spy)
+
+    taxonomy = make_small_taxonomy()
+    zones = make_small_zones()
+
+    absent = make_world_config()
+    assert "worker_capacity" not in absent
+    build_world(absent["world_seed"], absent, taxonomy, zones, **_roots(tmp_path / "absent"))
+    assert called["count"] == 0
+
+    explicit_disabled = make_world_config(worker_capacity={"enabled": False})
+    build_world(explicit_disabled["world_seed"], explicit_disabled, taxonomy, zones, **_roots(tmp_path / "disabled"))
+    assert called["count"] == 0
+
+    enabled = make_world_config(worker_capacity={"enabled": True, "min": 1, "max": 2})
+    build_world(enabled["world_seed"], enabled, taxonomy, zones, **_roots(tmp_path / "enabled"))
+    assert called["count"] == 1
+
+
+def test_build_world_capacity_enabled_produces_a_distinct_world_id(tmp_path):
+    """Requirement: an availability-enabled config must produce a
+    DIFFERENT world_id than the disabled/absent equivalent (same seed) --
+    verified via the existing, unmodified compute_world_id hash, never a
+    new world-identity algorithm."""
+    taxonomy = make_small_taxonomy()
+    zones = make_small_zones()
+    disabled_cfg = make_world_config()
+    enabled_cfg = make_world_config(worker_capacity={"enabled": True, "min": 1, "max": 2})
+
+    disabled_id = compute_world_id(disabled_cfg["world_seed"], disabled_cfg, taxonomy, zones)
+    enabled_id = compute_world_id(enabled_cfg["world_seed"], enabled_cfg, taxonomy, zones)
+    assert disabled_id != enabled_id
+
+
+def test_build_world_capacity_enabled_is_reproducible(tmp_path):
+    taxonomy = make_small_taxonomy()
+    zones = make_small_zones()
+    world_config = make_world_config(worker_capacity={"enabled": True, "min": 1, "max": 2, "commitment_duration_days": 2})
+
+    result_a = build_world(
+        world_config["world_seed"], world_config, taxonomy, zones,
+        ground_truth_root=tmp_path / "a" / "ground_truth", observable_root=tmp_path / "a" / "observable",
+        cache_root=tmp_path / "a" / "cache",
+    )
+    result_b = build_world(
+        world_config["world_seed"], world_config, taxonomy, zones,
+        ground_truth_root=tmp_path / "b" / "ground_truth", observable_root=tmp_path / "b" / "observable",
+        cache_root=tmp_path / "b" / "cache",
+    )
+
+    assert result_a["world_id"] == result_b["world_id"]
+    for key, primary_key in [
+        ("observable_workers", "worker_id"), ("observable_tasks", "task_id"),
+        ("suitability", ["task_id", "worker_id"]), ("exposure", ["task_id", "worker_id"]),
+        ("interactions", ["task_id", "worker_id"]), ("behavior_draws", ["task_id", "worker_id", "stage"]),
+    ]:
+        assert dataframes_logically_equal(result_a[key], result_b[key], primary_key=primary_key), key
+
+
+def test_build_world_capacity_enabled_returns_same_table_shape_as_disabled(tmp_path):
+    """The enabled path's return-dict must have the exact same keys as the
+    disabled path -- verified directly against test_build_world_returns_
+    all_expected_tables's own expected-keys set."""
+    taxonomy = make_small_taxonomy()
+    zones = make_small_zones()
+    world_config = make_world_config(worker_capacity={"enabled": True, "min": 1, "max": 2})
+
+    result = build_world(world_config["world_seed"], world_config, taxonomy, zones, **_roots(tmp_path))
+    expected_keys = {
+        "world_id", "hidden_workers", "observable_workers", "hidden_customers",
+        "observable_customers", "hidden_tasks", "observable_tasks",
+        "split_assignment", "world_meta", "suitability",
+        "exposure", "interactions", "behavior_draws",
+    }
+    assert set(result.keys()) == expected_keys
+    assert len(result["interactions"]) == len(result["exposure"])
+
+
+def test_build_world_capacity_enabled_never_exceeds_capacity_for_any_worker(tmp_path):
+    """A global, world-scale invariant check: at no point should a single
+    worker be BOOKED for more overlapping tasks than the smallest possible
+    capacity (min) could ever allow, i.e. every worker's own recorded
+    bookings, sorted by booked_at, never have MORE than `max` mutually
+    overlapping [booked_at, booked_at + duration) windows -- a coarse but
+    real end-to-end sanity check on the whole generated world, not just
+    the unit-level CapacityState tests."""
+    taxonomy = make_small_taxonomy()
+    zones = make_small_zones()
+    duration_days = 2
+    world_config = make_world_config(
+        n_workers=15, n_tasks=120,
+        worker_capacity={"enabled": True, "min": 1, "max": 1, "commitment_duration_days": duration_days},
+    )
+    result = build_world(world_config["world_seed"], world_config, taxonomy, zones, **_roots(tmp_path))
+    interactions = result["interactions"]
+    bookings = interactions[interactions["funnel_depth"] >= 3].sort_values("booked_at")
+
+    duration = pd.Timedelta(days=duration_days)
+    for worker_id, group in bookings.groupby("worker_id"):
+        booked_ats = group["booked_at"].tolist()
+        for i in range(len(booked_ats) - 1):
+            # capacity=1 for EVERY worker -- consecutive bookings for the
+            # SAME worker must never overlap at all.
+            assert booked_ats[i] + duration <= booked_ats[i + 1], (
+                f"worker {worker_id!r} has overlapping bookings at capacity=1: "
+                f"{booked_ats[i]} + {duration} > {booked_ats[i + 1]}"
+            )
 
 
 # ---------------------------------------------------------------------------

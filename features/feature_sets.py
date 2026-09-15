@@ -87,6 +87,7 @@ import pandas as pd
 
 from features.boundary import CANONICAL_FEATURE_NAMES, validate_feature_frame
 from features.point_in_time import (
+    DEFAULT_COMMITMENT_DURATION_DAYS,
     budget_missing,
     category_match,
     category_specific_completion_count,
@@ -98,6 +99,7 @@ from features.point_in_time import (
     smoothed_reputation,
     urgency,
     verification_flag,
+    worker_active_commitment_count,
     years_experience,
 )
 
@@ -122,6 +124,7 @@ IMPLEMENTED_FEATURE_SET = {
     "completion_rate": completion_rate,
     "contact_booking_conversion": contact_booking_conversion,
     "category_specific_completion_count": category_specific_completion_count,
+    "worker_active_commitment_count": worker_active_commitment_count,
 }
 
 # Per-model-stage declaration (Section 14): stage name -> tuple of FEATURE
@@ -199,6 +202,30 @@ FEATURE_SETS = {
         "completion_rate",
         "contact_booking_conversion",
         "category_specific_completion_count",
+    ),
+    # M14 Worker Capacity & Availability milestone: EXACTLY M10_HISTORY's
+    # 9 features, in M10_HISTORY's own unchanged order, plus the ONE new
+    # feature this milestone adds -- never a reordering/removal of any
+    # M10_HISTORY member (M10_HISTORY itself is untouched, above, and
+    # remains frozen), and never mixed with M11's own separate addition
+    # (a distinct, sibling stage -- M14 does not build on M11_CATEGORY_
+    # HISTORY). This milestone implements the mechanism/feature only --
+    # NOTHING evaluates this stage yet; it exists purely so a FUTURE
+    # evaluation milestone has a real, registered feature set to consume
+    # via the standard build_candidate_feature_frame path, exactly
+    # mirroring M11's own "implement + register first, evaluate later"
+    # precedent.
+    "M14_CAPACITY": (
+        "distance_ratio",
+        "category_match",
+        "lexical_overlap",
+        "years_experience",
+        "price_fit",
+        "verification_flag",
+        "smoothed_reputation",
+        "completion_rate",
+        "contact_booking_conversion",
+        "worker_active_commitment_count",
     ),
 }
 
@@ -390,6 +417,16 @@ class FeatureBuildContext:
         state already produced by `fit_price_fallback_state` -- needed by
         `price_fit`. This context never fits it and never inspects
         split_assignment; fitting remains that function's job alone.
+    commitment_duration_days : float
+        M14 Worker Capacity & Availability milestone -- needed only by
+        `worker_active_commitment_count`, the world's own configured
+        commitment occupancy window (`world_config["worker_capacity"]
+        ["commitment_duration_days"]`, or `simulator.world_builder.
+        DEFAULT_COMMITMENT_DURATION_DAYS` when a world's capacity block
+        omits it). Defaults to `features.point_in_time.DEFAULT_
+        COMMITMENT_DURATION_DAYS` here too, so every EXISTING caller that
+        constructs a `FeatureBuildContext` without this field (every call
+        site that predates M14) is completely unaffected.
     """
 
     task: pd.Series
@@ -401,6 +438,7 @@ class FeatureBuildContext:
     zones: dict
     detour_factor: float
     fitted_price_state: dict
+    commitment_duration_days: float = DEFAULT_COMMITMENT_DURATION_DAYS
 
 
 def _invoke_distance_ratio(ctx: FeatureBuildContext) -> pd.Series:
@@ -453,6 +491,13 @@ def _invoke_category_specific_completion_count(ctx: FeatureBuildContext) -> pd.S
     )
 
 
+def _invoke_worker_active_commitment_count(ctx: FeatureBuildContext) -> pd.Series:
+    return worker_active_commitment_count(
+        ctx.interactions, ctx.worker_ids, as_of=ctx.task["posted_at"],
+        commitment_duration_days=ctx.commitment_duration_days,
+    )
+
+
 # name -> (FeatureBuildContext) -> pd.Series. Kept separate from
 # IMPLEMENTED_FEATURE_SET (name -> raw primitive) rather than replacing it:
 # IMPLEMENTED_FEATURE_SET remains the source of truth for "is this feature
@@ -473,6 +518,7 @@ _FEATURE_INVOKERS = {
     "completion_rate": _invoke_completion_rate,
     "contact_booking_conversion": _invoke_contact_booking_conversion,
     "category_specific_completion_count": _invoke_category_specific_completion_count,
+    "worker_active_commitment_count": _invoke_worker_active_commitment_count,
 }
 
 assert set(IMPLEMENTED_FEATURE_SET) == set(_FEATURE_INVOKERS), (

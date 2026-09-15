@@ -247,6 +247,52 @@ def validate_world_config(cfg: dict) -> None:
     if epsilon > 1:
         raise ConfigValidationError("world config: baseline_policy_epsilon must be <= 1")
 
+    _validate_worker_capacity_config(cfg.get("worker_capacity"))
+
+
+def _validate_worker_capacity_config(worker_capacity) -> None:
+    """
+    M14 Worker Capacity & Availability milestone: `worker_capacity` is an
+    OPTIONAL world-config block -- entirely ABSENT (or `None`) is valid and
+    means capacity/availability is disabled, preserving every existing
+    world config's exact current behavior (this milestone's own mandatory
+    backward-compatibility requirement; verified directly by this function
+    never raising for the many existing world configs that predate this
+    key and therefore never declare it at all). When present, it must be a
+    mapping with at least `enabled: bool`; when `enabled` is `True`, `min`/
+    `max` (positive integers, `max >= min`) are additionally required --
+    `commitment_duration_days` is optional (a positive number, defaulting
+    to `simulator.worker_capacity`'s own documented default at the call
+    site, never re-derived here) so a caller may omit it and still get a
+    well-defined world.
+    """
+    if worker_capacity is None:
+        return
+    if not isinstance(worker_capacity, dict):
+        raise ConfigValidationError("world config: worker_capacity, if present, must be a mapping")
+
+    enabled = worker_capacity.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigValidationError("world config: worker_capacity.enabled must be a boolean")
+    if not enabled:
+        return
+
+    capacity_min = worker_capacity.get("min")
+    if not _is_int(capacity_min) or capacity_min < 1:
+        raise ConfigValidationError("world config: worker_capacity.min must be a positive integer when enabled")
+    capacity_max = worker_capacity.get("max")
+    if not _is_int(capacity_max) or capacity_max < capacity_min:
+        raise ConfigValidationError(
+            "world config: worker_capacity.max must be an integer >= worker_capacity.min when enabled"
+        )
+
+    if "commitment_duration_days" in worker_capacity:
+        duration = worker_capacity["commitment_duration_days"]
+        if not _is_number(duration) or duration <= 0:
+            raise ConfigValidationError(
+                "world config: worker_capacity.commitment_duration_days must be a positive number when present"
+            )
+
 
 def load_and_validate_world_config(path) -> dict:
     data = load_yaml(path)

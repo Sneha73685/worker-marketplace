@@ -18,6 +18,7 @@ import pandas as pd
 import pytest
 
 from features.point_in_time import (
+    DEFAULT_COMMITMENT_DURATION_DAYS,
     GLOBAL_PRIOR_FALLBACK,
     RATE_PRIOR_FALLBACK,
     SHRINKAGE_PRIOR_STRENGTH,
@@ -27,6 +28,7 @@ from features.point_in_time import (
     contact_booking_conversion,
     smoothed_reputation,
     urgency,
+    worker_active_commitment_count,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1023,3 +1025,229 @@ def test_category_specific_completion_count_always_finite_never_nan_across_scena
         assert result.isna().sum() == 0
         assert (result >= 0.0).all()
         assert (result == result.round()).all()  # always integer-valued
+
+
+# ---------------------------------------------------------------------------
+# H. worker_active_commitment_count (M14 Worker Capacity & Availability)
+# ---------------------------------------------------------------------------
+
+def _commitment_interactions(*rows) -> pd.DataFrame:
+    """Builds a minimal interactions frame with only the columns
+    worker_active_commitment_count actually reads: worker_id, funnel_depth,
+    booked_at. Every row not specifying funnel_depth defaults to 3 (booked,
+    not-yet-completed) since that is the threshold this feature cares about."""
+    defaults = {"funnel_depth": 3}
+    records = [{**defaults, **row} for row in rows]
+    df = pd.DataFrame(records)
+    df["booked_at"] = pd.to_datetime(df["booked_at"])
+    return df
+
+
+def test_worker_active_commitment_count_zero_history_is_zero():
+    interactions = pd.DataFrame({
+        "worker_id": pd.Series([], dtype="object"),
+        "funnel_depth": pd.Series([], dtype="int64"),
+        "booked_at": pd.Series([], dtype="datetime64[ns]"),
+    })
+    as_of = pd.Timestamp("2024-02-01")
+    result = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    assert result["worker_000001"] == pytest.approx(0.0)
+
+
+def test_worker_active_commitment_count_active_commitment_is_counted():
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-10")},
+    )
+    as_of = pd.Timestamp("2024-01-11")  # one day into a 2-day (default) window
+    result = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    assert result["worker_000001"] == pytest.approx(1.0)
+
+
+def test_worker_active_commitment_count_expired_commitment_is_excluded():
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-01")},
+    )
+    as_of = pd.Timestamp("2024-01-10")  # well past the default 2-day window
+    result = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    assert result["worker_000001"] == pytest.approx(0.0)
+
+
+def test_worker_active_commitment_count_future_booking_is_excluded():
+    """A booking that has not happened yet as of `as_of` must never count
+    -- this is the specific leakage this feature's own docstring calls out
+    as the reason it cannot reuse _eligible_past_interactions' owning-task-
+    posted_at filter."""
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-03-01")},
+    )
+    as_of = pd.Timestamp("2024-01-01")
+    result = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    assert result["worker_000001"] == pytest.approx(0.0)
+
+
+def test_worker_active_commitment_count_release_boundary_is_strictly_exclusive():
+    """as_of == booked_at + duration exactly must NOT count -- mirrors
+    CapacityState's own release-boundary semantics (already available at
+    the release instant), and as_of == booked_at exactly must also not
+    count (the booking has not yet begun to occupy that instant)."""
+    booked_at = pd.Timestamp("2024-01-01T00:00:00")
+    duration_days = 2
+    interactions = _commitment_interactions({"worker_id": "worker_000001", "booked_at": booked_at})
+
+    at_release = booked_at + pd.Timedelta(days=duration_days)
+    result_at_release = worker_active_commitment_count(
+        interactions, ["worker_000001"], at_release, commitment_duration_days=duration_days,
+    )
+    assert result_at_release["worker_000001"] == pytest.approx(0.0)
+
+    at_booking = booked_at
+    result_at_booking = worker_active_commitment_count(
+        interactions, ["worker_000001"], at_booking, commitment_duration_days=duration_days,
+    )
+    assert result_at_booking["worker_000001"] == pytest.approx(0.0)
+
+    just_before_release = booked_at + pd.Timedelta(days=duration_days) - pd.Timedelta(seconds=1)
+    result_just_before = worker_active_commitment_count(
+        interactions, ["worker_000001"], just_before_release, commitment_duration_days=duration_days,
+    )
+    assert result_just_before["worker_000001"] == pytest.approx(1.0)
+
+
+def test_worker_active_commitment_count_multiple_simultaneous_commitments_counted():
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-03T01:00:00")},
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-03T02:00:00")},
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-03T03:00:00")},
+    )
+    as_of = pd.Timestamp("2024-01-04")  # one day later -- all three still within their own 2-day windows
+    result = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    assert result["worker_000001"] == pytest.approx(3.0)
+
+
+def test_worker_active_commitment_count_booking_without_completion_still_counts():
+    """funnel_depth == 3 (booked, not completed) must count -- this feature
+    tracks OCCUPANCY, not success, mirroring CapacityState's own rule that
+    the commitment window applies identically regardless of completion
+    outcome."""
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "funnel_depth": 3, "booked_at": pd.Timestamp("2024-01-01")},
+    )
+    as_of = pd.Timestamp("2024-01-02")
+    result = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    assert result["worker_000001"] == pytest.approx(1.0)
+
+
+def test_worker_active_commitment_count_completed_booking_still_counts_within_window():
+    """funnel_depth == 4 (booked and completed) must ALSO count while still
+    within the occupancy window -- the feature keys on booked_at, not on
+    completion status."""
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "funnel_depth": 4, "booked_at": pd.Timestamp("2024-01-01")},
+    )
+    as_of = pd.Timestamp("2024-01-02")
+    result = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    assert result["worker_000001"] == pytest.approx(1.0)
+
+
+def test_worker_active_commitment_count_below_booking_threshold_is_excluded():
+    """funnel_depth < 3 (viewed/contacted, never booked) must never count,
+    even if a booked_at value is somehow present."""
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "funnel_depth": 2, "booked_at": pd.Timestamp("2024-01-01")},
+    )
+    as_of = pd.Timestamp("2024-01-02")
+    result = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    assert result["worker_000001"] == pytest.approx(0.0)
+
+
+def test_worker_active_commitment_count_null_booked_at_is_excluded():
+    """A booked-outcome row with no booked_at timestamp (should not occur
+    in practice, but defensively guarded by the function's own `.notna()`
+    filter) must never count."""
+    interactions = pd.DataFrame({
+        "worker_id": ["worker_000001"], "funnel_depth": [3], "booked_at": [pd.NaT],
+    })
+    as_of = pd.Timestamp("2024-01-02")
+    result = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    assert result["worker_000001"] == pytest.approx(0.0)
+
+
+def test_worker_active_commitment_count_respects_custom_commitment_duration():
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-01")},
+    )
+    as_of = pd.Timestamp("2024-01-06")  # 5 days later
+
+    short_window = worker_active_commitment_count(
+        interactions, ["worker_000001"], as_of, commitment_duration_days=2,
+    )
+    assert short_window["worker_000001"] == pytest.approx(0.0)
+
+    long_window = worker_active_commitment_count(
+        interactions, ["worker_000001"], as_of, commitment_duration_days=10,
+    )
+    assert long_window["worker_000001"] == pytest.approx(1.0)
+
+
+def test_worker_active_commitment_count_default_duration_matches_documented_constant():
+    assert DEFAULT_COMMITMENT_DURATION_DAYS == 2
+
+
+def test_worker_active_commitment_count_is_deterministic():
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-01")},
+    )
+    as_of = pd.Timestamp("2024-01-02")
+    a = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    b = worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+    pd.testing.assert_series_equal(a, b)
+
+
+def test_worker_active_commitment_count_aligns_exactly_with_worker_ids_order():
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_A", "booked_at": pd.Timestamp("2024-01-01")},
+    )
+    as_of = pd.Timestamp("2024-01-02")
+    worker_ids = ["worker_C", "worker_B", "worker_A"]  # deliberately scrambled, including absent workers
+    result = worker_active_commitment_count(interactions, worker_ids, as_of)
+    assert list(result.index) == worker_ids
+    assert result["worker_C"] == pytest.approx(0.0)
+    assert result["worker_B"] == pytest.approx(0.0)
+    assert result["worker_A"] == pytest.approx(1.0)
+
+
+def test_worker_active_commitment_count_per_worker_independence():
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-01")},
+        {"worker_id": "worker_000002", "booked_at": pd.Timestamp("2023-01-01")},  # long expired
+    )
+    as_of = pd.Timestamp("2024-01-02")
+    result = worker_active_commitment_count(interactions, ["worker_000001", "worker_000002"], as_of)
+    assert result["worker_000001"] == pytest.approx(1.0)
+    assert result["worker_000002"] == pytest.approx(0.0)
+
+
+def test_worker_active_commitment_count_never_touches_the_filesystem(monkeypatch):
+    def _forbidden_open(*args, **kwargs):
+        raise AssertionError("worker_active_commitment_count must never touch the filesystem")
+
+    monkeypatch.setattr(builtins, "open", _forbidden_open)
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-01")},
+    )
+    as_of = pd.Timestamp("2024-01-02")
+    worker_active_commitment_count(interactions, ["worker_000001"], as_of)
+
+
+def test_worker_active_commitment_count_always_non_negative_integer_and_finite():
+    interactions = _commitment_interactions(
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-01")},
+        {"worker_id": "worker_000001", "booked_at": pd.Timestamp("2024-01-02")},
+    )
+    as_of = pd.Timestamp("2024-01-03")
+    result = worker_active_commitment_count(
+        interactions, ["worker_000001", "worker_000099"], as_of,
+    )
+    assert result.isna().sum() == 0
+    assert (result >= 0.0).all()
+    assert (result == result.round()).all()
