@@ -139,6 +139,7 @@ import pandas as pd
 from evaluation.ips import RewardKind, extract_reward
 from experiments.run_single import ObservableWorld, build_split_feature_frame
 from features.feature_sets import FEATURE_SETS
+from features.point_in_time import DEFAULT_COMMITMENT_DURATION_DAYS
 
 REWARD_COLUMN = "booking_reward"
 
@@ -171,6 +172,7 @@ def build_reward_training_frame(
     feature_set: str = "B1",
     *,
     target_name: str = "booking",
+    commitment_duration_days: float = DEFAULT_COMMITMENT_DURATION_DAYS,
 ) -> pd.DataFrame:
     """
     Build the supervised (features, reward) training/evaluation frame for
@@ -211,6 +213,14 @@ def build_reward_training_frame(
         One of `TARGET_NAMES` -- `"booking"` by default (module docstring's
         "TARGET ABSTRACTION" section has the full definition of each).
         Raises `ValueError` for any other value.
+    commitment_duration_days : float
+        M20 fix -- keyword-only, forwarded unchanged to `experiments.
+        run_single.build_split_feature_frame` (see that function's own
+        docstring). Defaults to `features.point_in_time.DEFAULT_
+        COMMITMENT_DURATION_DAYS`, so every existing caller that omits it
+        is unaffected; a caller building the `"M14_CAPACITY"` feature set
+        for a world whose `worker_capacity.commitment_duration_days`
+        differs from the default should pass that real value here.
 
     Returns
     -------
@@ -232,6 +242,7 @@ def build_reward_training_frame(
 
     feature_frame = build_split_feature_frame(
         feature_set, split_tasks, world, taxonomy, zones, detour_factor, fitted_price_state,
+        commitment_duration_days=commitment_duration_days,
     )
     feature_names = FEATURE_SETS[feature_set]
 

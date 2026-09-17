@@ -81,6 +81,7 @@ from features.feature_sets import (
     build_candidate_feature_frame,
     fit_price_fallback_state,
 )
+from features.point_in_time import DEFAULT_COMMITMENT_DURATION_DAYS
 from models.b0_nearest import B0Nearest
 from models.b1_weighted import B1Weighted
 from models.m10_history_lgbm_ranker import M10HistoryLGBMRanker
@@ -262,6 +263,8 @@ def build_task_feature_frame(
     zone_centroid_map: dict,
     detour_factor: float,
     fitted_price_state: dict,
+    *,
+    commitment_duration_days: float = DEFAULT_COMMITMENT_DURATION_DAYS,
 ) -> pd.DataFrame:
     """
     Candidate feature frame for ONE task: compute W(q) via
@@ -276,6 +279,20 @@ def build_task_feature_frame(
     passed in: `compute_candidate_pool` takes the former, `distance_ratio`
     (via FeatureBuildContext.zones) takes the latter -- two different real
     signatures, not a redundancy to collapse.
+
+    `commitment_duration_days` (M20 fix -- keyword-only, DEFAULTS to
+    `features.point_in_time.DEFAULT_COMMITMENT_DURATION_DAYS`, so every
+    existing caller that does not pass it is completely unaffected):
+    forwarded to `FeatureBuildContext`, which already had this exact field
+    since M14 but was never handed a non-default value from here -- M15's
+    own module docstring (`experiments.m15_capacity_evaluation`) named this
+    gap explicitly ("WHY commitment_duration_days IS FIXED AT 2") and M19's
+    own evaluation confirmed it as a real, active confound once a world's
+    configured duration diverges from the default. A caller that knows its
+    world's real `world_config["worker_capacity"]["commitment_duration_days"]`
+    (when capacity is enabled) now passes it explicitly here; a caller with
+    no such config (capacity absent/disabled, or a caller that simply does
+    not need `worker_active_commitment_count` at all) is unaffected.
     """
     candidate_workers = candidate_filter.compute_candidate_pool(
         task, world.workers, taxonomy, zone_centroid_map, detour_factor,
@@ -292,6 +309,7 @@ def build_task_feature_frame(
         zones=zones,
         detour_factor=detour_factor,
         fitted_price_state=fitted_price_state,
+        commitment_duration_days=commitment_duration_days,
     )
     return build_candidate_feature_frame(feature_set, context)
 
@@ -304,6 +322,8 @@ def build_split_feature_frame(
     zones: dict,
     detour_factor: float,
     fitted_price_state: dict,
+    *,
+    commitment_duration_days: float = DEFAULT_COMMITMENT_DURATION_DAYS,
 ) -> pd.DataFrame:
     """
     Concatenate `build_task_feature_frame`'s output across every task in
@@ -322,6 +342,12 @@ def build_split_feature_frame(
     branched here; it is processed through the exact same code path as
     every other task and simply contributes nothing to the concatenated
     result.
+
+    `commitment_duration_days` (M20 fix, keyword-only, same default as
+    `build_task_feature_frame`'s own -- see that function's docstring):
+    forwarded unchanged to every per-task call below, never altered per
+    task. Every existing caller that omits it keeps the exact pre-M20
+    behavior.
     """
     zone_centroid_map = candidate_filter.zone_centroids(zones)
     feature_names = FEATURE_SETS[feature_set]
@@ -332,6 +358,7 @@ def build_split_feature_frame(
     frames = [
         build_task_feature_frame(
             task, feature_set, world, taxonomy, zones, zone_centroid_map, detour_factor, fitted_price_state,
+            commitment_duration_days=commitment_duration_days,
         )
         for _, task in split_tasks.iterrows()
     ]
