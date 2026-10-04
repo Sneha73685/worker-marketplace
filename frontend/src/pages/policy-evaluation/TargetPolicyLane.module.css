@@ -1,0 +1,61 @@
+.lane {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.node {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-paper-raised);
+  min-width: 160px;
+}
+
+.nodeLabel {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+}
+
+.nodeValue {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.connector {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.arrow {
+  color: var(--color-structural);
+  font-size: var(--text-lg);
+}
+
+.connectorLabel {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--color-ink-faint);
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .lane {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .node {
+    min-width: 0;
+  }
+}

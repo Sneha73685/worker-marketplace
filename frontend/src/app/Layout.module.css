@@ -1,0 +1,23 @@
+/* minmax(0, 1fr), not bare 1fr: a bare 1fr track's implicit minimum is
+   "auto", which is the largest min-content size of anything inside it —
+   NavRail's horizontally-scrolling nav strip has a wide min-content size
+   by design, and without the explicit 0 floor here that width leaks into
+   the grid track itself, stretching the whole page instead of staying
+   contained in NavRail's own overflow-x:auto. */
+.shell {
+  display: grid;
+  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  min-height: 100dvh;
+}
+
+.main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+@media (max-width: 960px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

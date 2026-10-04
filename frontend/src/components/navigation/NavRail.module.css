@@ -1,0 +1,210 @@
+.rail {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100dvh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-5) var(--space-4) var(--space-5) var(--space-5);
+  border-right: var(--border-width) solid var(--color-border);
+  background: var(--color-paper);
+  min-width: 0;
+}
+
+.brand {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: var(--space-4);
+  border-bottom: var(--border-width) solid var(--color-border);
+  flex: none;
+}
+
+.brandName {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.brandKind {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+}
+
+.nav {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.overviewList,
+.groupList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.overviewLink,
+.navLink {
+  display: block;
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
+  border-left: 2px solid transparent;
+  font-size: var(--text-sm);
+  color: var(--color-ink-soft);
+  text-decoration: none;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  transition:
+    color var(--motion-duration-fast) var(--motion-ease),
+    border-color var(--motion-duration-fast) var(--motion-ease),
+    background-color var(--motion-duration-fast) var(--motion-ease);
+}
+
+.overviewLink {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.overviewLink:hover,
+.navLink:hover {
+  color: var(--color-ink);
+  background: var(--color-paper-raised);
+}
+
+.overviewLink[aria-current='page'],
+.navLink[aria-current='page'] {
+  color: var(--color-ink);
+  font-weight: 600;
+  border-left-color: var(--color-signal);
+  background: var(--color-signal-soft);
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.groupLabel {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+  padding-left: var(--space-3);
+}
+
+.themeToggle {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-ink-soft);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  transition:
+    border-color var(--motion-duration-fast) var(--motion-ease),
+    color var(--motion-duration-fast) var(--motion-ease);
+}
+
+.themeToggle:hover {
+  color: var(--color-ink);
+  border-color: var(--color-ink-faint);
+}
+
+.themeDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-signal);
+  flex: none;
+}
+
+@media (max-width: 960px) {
+  .rail {
+    position: static;
+    height: auto;
+    overflow-y: visible;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'brand toggle' 'nav nav';
+    align-items: center;
+    column-gap: var(--space-4);
+    row-gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
+    border-right: none;
+    border-bottom: var(--border-width) solid var(--color-border);
+  }
+
+  .brand {
+    grid-area: brand;
+    padding-bottom: 0;
+    border-bottom: none;
+  }
+
+  .nav {
+    grid-area: nav;
+    min-width: 0;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--space-6);
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+
+  .overviewList,
+  .group {
+    flex: none;
+  }
+
+  .overviewList,
+  .groupList {
+    flex-direction: row;
+    gap: 2px;
+  }
+
+  .group {
+    display: flex;
+    flex-direction: row;
+    align-items: baseline;
+    gap: var(--space-2);
+  }
+
+  .groupLabel {
+    padding-left: 0;
+    white-space: nowrap;
+  }
+
+  .overviewLink,
+  .navLink {
+    white-space: nowrap;
+    border-left: none;
+    border-bottom: 2px solid transparent;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  }
+
+  .overviewLink[aria-current='page'],
+  .navLink[aria-current='page'] {
+    border-left-color: transparent;
+    border-bottom-color: var(--color-signal);
+  }
+
+  .themeToggle {
+    grid-area: toggle;
+  }
+}

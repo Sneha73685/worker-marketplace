@@ -1,0 +1,81 @@
+.wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.field {
+  position: relative;
+  height: 120px;
+}
+
+.histogram {
+  position: absolute;
+  inset: 0;
+}
+
+.bar {
+  position: absolute;
+  bottom: 0;
+  background: var(--color-uncertainty);
+  opacity: 0.55;
+  border-radius: 1px 1px 0 0;
+  transition: height var(--motion-duration-fast) var(--motion-ease);
+}
+
+.zeroLine {
+  position: absolute;
+  top: 0;
+  bottom: -34px;
+  width: 0;
+  border-left: 1.5px dashed var(--color-structural);
+  transform: translateX(-50%);
+  z-index: 1;
+}
+
+.baseline {
+  position: relative;
+  padding: var(--space-4) 0 0;
+  margin-top: var(--space-2);
+  border-top: var(--border-width) solid var(--color-border);
+}
+
+.axis {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  margin-top: var(--space-2);
+  font-size: var(--text-2xs);
+  color: var(--color-ink-faint);
+}
+
+.axisZero {
+  font-family: var(--font-mono);
+  color: var(--color-structural);
+}
+
+.summary {
+  margin: var(--space-4) 0 0;
+  font-size: var(--text-sm);
+  color: var(--color-ink);
+  max-width: 74ch;
+}
+
+.zeroNote {
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-sm);
+  color: var(--color-ink-soft);
+  font-style: italic;
+}
+
+.nanNote {
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-xs);
+  color: var(--color-uncertainty);
+  max-width: 74ch;
+}
+
+.empty {
+  color: var(--color-ink-faint);
+  font-style: italic;
+  font-size: var(--text-sm);
+}

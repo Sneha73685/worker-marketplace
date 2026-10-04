@@ -1,0 +1,138 @@
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.poolTrace,
+.scoreTrace {
+  display: flex;
+  gap: var(--space-6);
+  align-items: flex-end;
+  min-height: 160px;
+  padding: var(--space-4) 0;
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.poolColumn,
+.scoreColumn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1;
+  max-width: 120px;
+}
+
+.seedTick {
+  font-size: var(--text-2xs);
+  color: var(--color-ink-faint);
+  order: 3;
+}
+
+.poolBarTrack {
+  position: relative;
+  width: 28px;
+  height: 100px;
+  display: flex;
+  align-items: flex-end;
+  background: var(--color-paper-sunken);
+  border: var(--border-width) solid var(--color-border);
+}
+
+.poolBar {
+  width: 100%;
+  background: var(--color-bias);
+  opacity: 0.75;
+  transition: height var(--motion-duration) var(--motion-ease);
+}
+
+.poolValue {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.scoreBarTrack {
+  position: relative;
+  width: 44px;
+  height: 100px;
+  display: flex;
+  justify-content: center;
+}
+
+.scoreZero {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  right: 0;
+  height: 0;
+  border-top: 1.5px dashed var(--color-structural);
+}
+
+.scoreBarB0,
+.scoreBarB1 {
+  position: absolute;
+  width: 10px;
+  transition: height var(--motion-duration) var(--motion-ease);
+}
+
+.scoreBarB0 {
+  left: 10px;
+  background: transparent;
+  border: 1.5px solid var(--color-ink-soft);
+}
+
+.scoreBarB1 {
+  right: 10px;
+  background: var(--color-signal);
+}
+
+.scoreReadout {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: center;
+}
+
+.scoreValue {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-xs);
+  color: var(--color-ink);
+}
+
+.markerHollow {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--color-ink-soft);
+  flex: none;
+}
+
+.markerFilled {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-signal);
+  flex: none;
+}
+
+.caption {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--color-ink-faint);
+  max-width: 74ch;
+}
+
+@media (max-width: 640px) {
+  .poolTrace,
+  .scoreTrace {
+    gap: var(--space-4);
+  }
+  .poolColumn,
+  .scoreColumn {
+    max-width: none;
+  }
+}

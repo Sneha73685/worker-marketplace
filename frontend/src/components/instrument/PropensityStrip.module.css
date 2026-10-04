@@ -1,0 +1,97 @@
+.wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.track {
+  position: relative;
+  height: 6px;
+  margin: var(--space-6) 0 var(--space-2);
+  background: var(--color-paper-sunken);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-pill);
+}
+
+.tick {
+  position: absolute;
+  top: 50%;
+  width: 2px;
+  height: 14px;
+  transform: translate(-50%, -50%);
+  background: var(--color-uncertainty);
+  opacity: 0.55;
+}
+
+.tick[data-kind='p50'] {
+  height: 20px;
+  opacity: 1;
+}
+
+.highlight {
+  position: absolute;
+  top: 50%;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--color-uncertainty);
+  box-shadow: 0 0 0 3px var(--color-paper);
+  transition: left var(--motion-duration) var(--motion-ease);
+}
+
+.axis {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--color-ink-faint);
+}
+
+.axisLabel {
+  color: var(--color-ink-faint);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-6);
+  margin: var(--space-4) 0 0;
+}
+
+.legendItem {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.legendItem dt {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+  margin: 0;
+}
+
+.legendItem dd {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.legendHighlight dd {
+  color: var(--color-uncertainty);
+}
+
+.population {
+  margin: var(--space-3) 0 0;
+  font-size: var(--text-xs);
+  color: var(--color-ink-faint);
+}
+
+.empty {
+  color: var(--color-ink-faint);
+  font-style: italic;
+  font-size: var(--text-sm);
+}

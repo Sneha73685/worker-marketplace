@@ -1,0 +1,88 @@
+.detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.empty {
+  padding: var(--space-6) 0;
+}
+
+.empty p {
+  color: var(--color-ink-faint);
+  font-style: italic;
+  font-size: var(--text-sm);
+  max-width: 56ch;
+}
+
+.workerHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  padding-bottom: var(--space-4);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.workerLabel {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+}
+
+.workerId {
+  font-size: var(--text-lg);
+  font-weight: 700;
+  color: var(--color-ink);
+}
+
+.stateBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.02em;
+  padding: 3px var(--space-3);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-pill);
+  color: var(--color-ink-soft);
+}
+
+.stateBadge[data-state='model_shown_and_exposed'] {
+  border-color: var(--color-signal);
+  color: var(--color-signal-ink);
+}
+
+.stateBadge[data-state='model_shown_not_exposed'],
+.stateBadge[data-state='exposed_outside_model_shown'] {
+  border-color: var(--color-bias);
+  color: var(--color-bias);
+}
+
+.scoreRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+}
+
+.sectionLabel {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+  font-weight: 500;
+  margin: 0 0 var(--space-3);
+}
+
+.noPropensity {
+  margin: 0;
+  color: var(--color-ink-faint);
+  font-style: italic;
+  font-size: var(--text-sm);
+  max-width: 60ch;
+}

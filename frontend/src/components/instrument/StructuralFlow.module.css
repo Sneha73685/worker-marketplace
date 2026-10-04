@@ -1,0 +1,191 @@
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* Seven dense nodes rarely fit beside the rail at laptop widths — contain
+   the overflow in its own horizontal scroller (same pattern as
+   WorldReadoutTable's .wrap) rather than letting it spill past the page,
+   or letting flex silently clip the last node. */
+.scroll {
+  overflow-x: auto;
+  padding-bottom: var(--space-2);
+}
+
+.flow {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-5);
+  min-width: max-content;
+}
+
+/* the structural line every marker sits on */
+.flow::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 5px;
+  height: var(--border-width);
+  background: var(--color-structural);
+}
+
+.stage {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 136px;
+  max-width: 172px;
+}
+
+.node {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-decoration: none;
+  color: inherit;
+  padding: var(--space-1) 0;
+  border-radius: var(--radius-sm);
+}
+
+a.node:hover .label,
+a.node:focus-visible .label {
+  color: var(--color-signal);
+}
+
+a.node:hover .go,
+a.node:focus-visible .go {
+  color: var(--color-signal);
+}
+
+.marker {
+  flex: none;
+  margin-bottom: var(--space-2);
+  position: relative;
+  background: var(--color-paper);
+}
+
+.marker[data-status='implemented'] {
+  fill: var(--color-signal);
+  stroke: var(--color-signal);
+}
+
+.marker[data-status='not_built'] {
+  fill: none;
+  stroke: var(--color-ink-faint);
+}
+
+.label {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--color-ink);
+  transition: color var(--motion-duration-fast) var(--motion-ease);
+}
+
+.detail {
+  font-size: var(--text-xs);
+  color: var(--color-ink-soft);
+  line-height: 1.45;
+  max-width: 26ch;
+}
+
+.ref {
+  font-size: var(--text-2xs);
+  color: var(--color-ink-faint);
+  margin-top: var(--space-1);
+}
+
+.go {
+  margin-top: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--color-ink-faint);
+  transition: color var(--motion-duration-fast) var(--motion-ease);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--color-ink-faint);
+}
+
+.legendGlyph {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex: none;
+  margin-left: var(--space-3);
+}
+
+.legendGlyph:first-child {
+  margin-left: 0;
+}
+
+.legendGlyph[data-kind='implemented'] {
+  background: var(--color-signal);
+}
+
+.legendGlyph[data-kind='not_built'] {
+  background: transparent;
+  border: var(--border-width) dashed var(--color-ink-faint);
+}
+
+.legendNote {
+  color: var(--color-ink-faint);
+  font-family: var(--font-sans);
+}
+
+@media (max-width: 860px) {
+  .flow {
+    flex-direction: column;
+    gap: var(--space-5);
+  }
+
+  .flow {
+    min-width: 0;
+  }
+
+  .flow::before {
+    left: 5px;
+    top: 0;
+    bottom: 0;
+    right: auto;
+    width: var(--border-width);
+    height: auto;
+  }
+
+  .stage {
+    min-width: 0;
+    max-width: none;
+  }
+
+  .node {
+    display: grid;
+    grid-template-columns: 10px 1fr;
+    column-gap: var(--space-3);
+    row-gap: 3px;
+    align-items: start;
+  }
+
+  .marker {
+    grid-column: 1;
+    grid-row: 1 / -1;
+    margin: 5px 0 0;
+  }
+
+  .label,
+  .detail,
+  .ref,
+  .go {
+    grid-column: 2;
+    max-width: none;
+  }
+}

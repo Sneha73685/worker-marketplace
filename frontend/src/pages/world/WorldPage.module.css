@@ -1,0 +1,30 @@
+.snapshot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+}
+
+.categoryList {
+  display: flex;
+  flex-direction: column;
+  max-width: 420px;
+}
+
+.categoryItem {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-2) 0;
+  border-top: var(--border-width) solid var(--color-border);
+  font-size: var(--text-sm);
+  color: var(--color-ink);
+}
+
+.categoryItem:first-child {
+  border-top: none;
+}
+
+.categoryLabel {
+  font-weight: 500;
+}

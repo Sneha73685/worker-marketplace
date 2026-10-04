@@ -1,0 +1,215 @@
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.pair {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: start;
+  gap: var(--space-7);
+}
+
+.column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--color-paper-raised);
+}
+
+.header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-paper);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.columnLabel {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.columnSub {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+}
+
+.rows {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 44px;
+  padding: 0 var(--space-4);
+  border: none;
+  border-left: 2px solid transparent;
+  border-bottom: var(--border-width) solid var(--color-border);
+  background: transparent;
+  text-align: left;
+  color: inherit;
+  transition:
+    background-color var(--motion-duration-fast) var(--motion-ease),
+    border-color var(--motion-duration-fast) var(--motion-ease);
+}
+
+.rows li:last-child .row {
+  border-bottom: none;
+}
+
+.row:hover {
+  background: var(--color-paper);
+}
+
+.row[data-selected='true'] {
+  background: var(--color-structural-soft);
+  border-left-color: var(--color-structural);
+}
+
+.marker {
+  flex: none;
+}
+
+.marker[data-state='model_shown_and_exposed'] {
+  fill: var(--color-signal);
+}
+
+.marker[data-state='model_shown_not_exposed'] {
+  fill: none;
+  stroke: var(--color-bias);
+}
+
+.marker[data-state='exposed_outside_model_shown'] {
+  fill: var(--color-bias);
+  stroke: var(--color-bias);
+}
+
+.marker[data-state='neither'] {
+  fill: var(--color-ink-faint);
+  opacity: 0.5;
+}
+
+.crossRef {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--color-bias);
+  white-space: nowrap;
+}
+
+.crossRefMuted {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--color-ink-faint);
+  white-space: nowrap;
+}
+
+.propensity {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--color-uncertainty);
+  white-space: nowrap;
+}
+
+.boundary {
+  padding: 4px var(--space-4);
+  background: var(--color-paper);
+  border-top: 1px dashed var(--color-structural);
+  border-bottom: 1px dashed var(--color-structural);
+  text-align: center;
+}
+
+.boundary span {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+}
+
+.connector {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.connectorLine {
+  stroke: var(--color-structural);
+  stroke-width: 1.5;
+  animation: exposure-connector-fade-in var(--motion-duration) var(--motion-ease);
+}
+
+@keyframes exposure-connector-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.empty {
+  padding: var(--space-4);
+  color: var(--color-ink-faint);
+  font-style: italic;
+  font-size: var(--text-sm);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-6);
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--color-ink-soft);
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+@media (max-width: 860px) {
+  .pair {
+    grid-template-columns: 1fr;
+    gap: var(--space-6);
+  }
+  .connector {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .row {
+    padding: 0 var(--space-3);
+    gap: var(--space-2);
+  }
+  .crossRef,
+  .crossRefMuted {
+    display: none;
+  }
+}

@@ -1,0 +1,25 @@
+.marker {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.marker[data-state='implemented'] {
+  color: var(--color-signal);
+}
+
+.marker[data-state='not_built'] {
+  color: var(--color-ink-faint);
+}
+
+.glyph {
+  flex: none;
+  fill: currentColor;
+  stroke: currentColor;
+}

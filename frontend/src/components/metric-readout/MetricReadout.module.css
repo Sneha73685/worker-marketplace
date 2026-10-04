@@ -1,0 +1,29 @@
+.readout {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-1) 0;
+  border-left: var(--border-width) solid var(--color-border);
+  padding-left: var(--space-4);
+  min-width: 96px;
+}
+
+.value {
+  font-family: var(--font-mono);
+  font-size: var(--text-xl);
+  font-weight: 600;
+  color: var(--color-ink);
+  line-height: 1;
+}
+
+.label {
+  font-size: var(--text-2xs);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-ink-faint);
+}
+
+.detail {
+  font-size: var(--text-xs);
+  color: var(--color-ink-soft);
+}
