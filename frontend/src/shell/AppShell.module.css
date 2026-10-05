@@ -1,0 +1,37 @@
+/* minmax(0, 1fr), never bare 1fr: a bare track's implicit minimum is the
+   widest min-content inside it, which would let wide tables stretch the
+   page instead of scrolling inside their own containers. */
+.shell {
+  display: grid;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  min-height: 100dvh;
+}
+
+.column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.main:focus {
+  outline: none;
+}
+
+@media (min-width: 900px) and (max-width: 1199px) {
+  .shell {
+    grid-template-columns: var(--rail-w-compact) minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 899px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

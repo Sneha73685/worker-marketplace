@@ -1,0 +1,26 @@
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--color-ink-soft);
+}
+
+.tag[data-state='included'] {
+  color: var(--state-included);
+}
+
+.tag[data-state='excluded'] {
+  color: var(--state-excluded);
+}
+
+.tag[data-state='undefined'] {
+  color: var(--state-undefined);
+}
+
+.glyph {
+  flex: none;
+}

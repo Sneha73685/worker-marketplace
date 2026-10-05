@@ -1,0 +1,71 @@
+.grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+/* beside the run table (≥1200px): one column, three charts stacked */
+.grid[data-layout='stack'] {
+  flex-direction: column;
+  flex-wrap: nowrap;
+}
+
+.cell {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.title {
+  display: flex;
+  flex-direction: column;
+  font-size: var(--type-label-size);
+  font-weight: 600;
+}
+
+.note {
+  font-size: var(--type-micro-size);
+  font-weight: 400;
+  color: var(--color-ink-soft);
+}
+
+.svg {
+  display: block;
+  max-width: none;
+}
+
+.gridline {
+  stroke: var(--color-border);
+}
+
+.tick {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink-faint);
+}
+
+.line {
+  fill: none;
+  stroke: var(--color-structural);
+  stroke-width: 1.5;
+}
+
+.dot {
+  fill: var(--color-ink);
+}
+
+.ring {
+  fill: none;
+  stroke: var(--color-select);
+  stroke-width: 2;
+}
+
+.value {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink);
+}

@@ -1,0 +1,98 @@
+.header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-4) var(--space-5);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.headRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  font-size: var(--type-title-size);
+  line-height: var(--type-title-lh);
+  font-weight: 600;
+}
+
+.index {
+  font-family: var(--font-mono);
+  font-size: var(--type-prose-size);
+  font-weight: 500;
+  color: var(--color-ink-faint);
+}
+
+.question {
+  font-family: var(--font-serif);
+  font-size: var(--type-question-size);
+  line-height: var(--type-question-lh);
+  font-weight: 400;
+  max-width: 80ch;
+  text-wrap: balance;
+}
+
+/* provenance chip(s) and the scope note share one row when there is room */
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+}
+
+.context {
+  position: sticky;
+  top: var(--topbar-h, 0px);
+  z-index: 30;
+  background: var(--color-paper);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.contextInner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-5);
+  min-height: var(--context-min-h);
+  padding: var(--space-2) var(--space-5);
+}
+
+.body {
+  padding: var(--space-4) var(--space-5) var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+@media (max-width: 899px) {
+  .stepper {
+    display: none;
+  }
+
+  .header,
+  .body,
+  .contextInner {
+    padding-left: var(--space-4);
+    padding-right: var(--space-4);
+  }
+}
+
+@media (max-width: 599px) {
+  .question {
+    font-size: var(--type-prose-size);
+    line-height: var(--type-prose-lh);
+  }
+
+  /* on phones the context bar scrolls with the page — controls stay reachable at the top */
+  .context {
+    position: static;
+  }
+}

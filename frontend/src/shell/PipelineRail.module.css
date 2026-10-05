@@ -1,0 +1,200 @@
+.rail {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100dvh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  padding: var(--space-5) var(--space-3) var(--space-4);
+  border-right: var(--border-width) solid var(--color-border);
+  background: var(--color-paper);
+}
+
+.brand {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 var(--space-2) var(--space-4);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.brandName {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 600;
+}
+
+.brandKind {
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  color: var(--color-ink-soft);
+}
+
+.nav {
+  flex: 1;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+/* the structural spine linking the eight chain stages */
+.list::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--space-2) + 9px);
+  top: 52px;
+  bottom: 18px;
+  width: 1px;
+  background: var(--color-structural);
+  opacity: 0.6;
+}
+
+.item[data-brief='true'] {
+  margin-bottom: var(--space-3);
+}
+
+.link {
+  position: relative;
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: max(var(--target-min), 36px);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+  color: var(--color-ink-soft);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  transition:
+    background-color var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out);
+}
+
+.link:hover {
+  color: var(--color-ink);
+  background: var(--color-hover);
+}
+
+.link[aria-current='page'] {
+  color: var(--color-ink);
+  font-weight: 600;
+  background: var(--color-select-soft);
+  box-shadow: inset 2px 0 0 var(--color-select);
+}
+
+.index {
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  color: var(--color-ink-faint);
+  background: var(--color-paper);
+  text-align: center;
+  line-height: 16px;
+}
+
+.link:hover .index {
+  background: var(--color-hover);
+}
+
+.link[aria-current='page'] .index {
+  color: var(--color-ink);
+  background: var(--color-select-soft);
+}
+
+.label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.markers {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.legend {
+  display: flex;
+  gap: var(--space-4);
+  padding: 0 var(--space-2);
+  font-size: var(--type-micro-size);
+  color: var(--color-ink-soft);
+}
+
+.legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.footer {
+  padding: var(--space-3) var(--space-2) 0;
+  border-top: var(--border-width) solid var(--color-border);
+}
+
+/* laptop: compact rail — index + source marker, label on hover/focus */
+@media (min-width: 900px) and (max-width: 1199px) {
+  .rail {
+    padding-left: var(--space-2);
+    padding-right: var(--space-2);
+    align-items: stretch;
+  }
+
+  .brand,
+  .legend {
+    display: none;
+  }
+
+  .link {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    gap: 2px;
+    padding: var(--space-1) 0;
+    min-height: 44px;
+  }
+
+  .list::before {
+    left: 50%;
+    top: 60px;
+  }
+
+  .label {
+    position: absolute;
+    left: calc(100% + var(--space-2));
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 70;
+    padding: var(--space-1) var(--space-2);
+    border: var(--border-width) solid var(--color-border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--color-paper-raised);
+    box-shadow: var(--shadow-overlay);
+    color: var(--color-ink);
+    font-weight: 500;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--dur-1) var(--ease-out);
+  }
+
+  .link:hover .label,
+  .link:focus-visible .label {
+    opacity: 1;
+  }
+
+  .footer {
+    padding-left: 0;
+    padding-right: 0;
+  }
+}
+
+@media (max-width: 899px) {
+  .rail {
+    display: none;
+  }
+}

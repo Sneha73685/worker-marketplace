@@ -1,0 +1,58 @@
+.figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.scroll {
+  overflow-x: auto;
+}
+
+.svg {
+  display: block;
+  max-width: none;
+}
+
+.axis {
+  stroke: var(--color-structural);
+}
+
+.tick {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink-faint);
+}
+
+.dot {
+  fill: var(--color-uncertainty);
+  fill-opacity: 0.75;
+}
+
+.dot[data-highlight='true'] {
+  fill-opacity: 1;
+  stroke: var(--color-ink);
+  stroke-width: 1.5;
+}
+
+.mark {
+  stroke: var(--color-ink-soft);
+}
+
+.markLabel {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink-soft);
+}
+
+.caption {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+  max-width: 80ch;
+}
+
+.empty {
+  color: var(--color-ink-soft);
+}

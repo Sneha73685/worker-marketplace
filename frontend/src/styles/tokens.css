@@ -1,80 +1,162 @@
 /*
-  Design tokens for the research console — "The Signal Deck."
+  Design tokens — "The Signal Deck", v2 (Phase B redesign).
 
-  Dark-first: this is an instrument panel, not a document, so dark is the
-  product's default register. Theme resolution still follows three states:
-  - no explicit choice, OS prefers light -> the light media-query block wins
-  - no explicit choice, OS prefers dark (or reports nothing) -> bare :root
-    (dark) wins — this is the deliberate dark-first fallback
-  - [data-theme="light"] / [data-theme="dark"] -> explicit user choice,
-    always wins regardless of OS setting
+  Three tiers:
+    1. Primitive  — raw values (--p-*). Never read by components.
+    2. Semantic   — what a value MEANS (--color-*, --prov-*, --state-*,
+                    --life-*, --type-*, --dur-*). Components read only these.
+    3. Component  — layout constants for specific primitives (--rail-w,
+                    --inspector-w, --row-h, ...).
 
-  Every color a component uses must come from a token defined here.
-  Nothing below is decorative: the three semantic accents (signal,
-  uncertainty, bias) each carry exactly one meaning across the whole
-  app and must not be reused for anything else —
-    --color-signal       model / target policy
+  Dark-first. Theme resolution follows three states:
+    - [data-theme="dark"] / [data-theme="light"] → explicit user choice
+    - no attribute ("system") → prefers-color-scheme decides
+    - bare :root → dark (the product's default register)
+
+  SEMANTIC ACCENTS — each carries exactly one meaning, app-wide:
+    --color-signal       model / target policy (M10, B0, B1 as the thing being ranked or evaluated)
     --color-uncertainty  confidence intervals / propensity / bootstrap
     --color-bias         exposure divergence / selection effects
-  --color-error is reserved for actual errors, never a stand-in for bias.
-  --color-structural is separate again: diagram lines, axes, gridlines and
-  other structural drawing marks that carry no semantic meaning of their
-  own — it must never be used for anything the three semantic accents or
-  error already own.
+    --color-structural   axes, gridlines, connectors — structure only
+    --color-error        actual errors only
+  Interaction state (focus, selection, hover) has its OWN neutral tokens and
+  never borrows signal. Provenance, inclusion and lifecycle are carried by
+  SHAPE + TEXT first; their color tokens only reinforce.
+
+  Breakpoint tiers (CSS cannot read custom properties in @media, so these
+  literals are the contract; src/styles/breakpoints.ts mirrors them):
+    wide   ≥ 1600px
+    desktop 1200–1599px
+    laptop  900–1199px  (compact rail, inspector drawer)
+    tablet  600–899px   (top stepper, single column, inline inspector)
+    phone   < 600px     (top stepper, bottom-sheet inspector)
 */
 
 :root {
-  color-scheme: dark light;
+  /* ---- tier 1: primitives ---- */
+  --p-ink-0: #f4f6f5;
+  --p-ink-50: #edefee;
+  --p-ink-200: #c4ccce;
+  --p-ink-300: #a7afae;
+  --p-ink-400: #929b9d; /* ≥4.9:1 on every dark surface incl. selection fill */
+  --p-ink-500: #66707b;
+  --p-ink-550: #636d74;
+  --p-ink-700: #3b4245;
+  --p-ink-750: #2b3033;
+  --p-ink-800: #262d31;
+  --p-ink-850: #1f2427;
+  --p-ink-900: #1b1f22;
+  --p-ink-925: #14171a;
+  --p-ink-950: #101315;
 
-  /* ---- dark theme (default) ---- */
-  --color-paper: #14171a;
-  --color-paper-raised: #1b1f22;
-  --color-paper-sunken: #101315;
-  --color-ink: #edefee;
-  --color-ink-soft: #a7afae;
-  --color-ink-faint: #858e90;
-  --color-border: #2b3033;
-  --color-border-strong: #3b4245;
+  --p-paper-0: #ffffff;
+  --p-paper-50: #f6f7f6;
+  --p-paper-100: #eef0ef;
+  --p-paper-150: #e2e7e8;
+  --p-paper-200: #dbdfde;
+  --p-paper-300: #b9c0be;
+  --p-paper-450: #808a8d;
+  --p-paper-500: #6f7a88;
+  --p-paper-600: #5e6669;
+  --p-paper-700: #454c50;
+  --p-paper-800: #3a4347;
+  --p-paper-950: #14181a;
 
-  --color-signal: #6fbdb3;
-  --color-signal-ink: #bfe6df;
-  --color-signal-soft: #1e2e2c;
+  --p-teal-300: #6fbdb3;
+  --p-teal-100: #bfe6df;
+  --p-teal-900: #1e2e2c;
+  --p-teal-700: #2f6b66;
+  --p-teal-800: #1c433f;
+  --p-teal-50: #e4eeec;
 
-  --color-uncertainty: #d4a94e;
-  --color-uncertainty-soft: #332a17;
+  --p-amber-400: #d4a94e;
+  --p-amber-900: #332a17;
+  --p-amber-700: #8a6a1f;
+  --p-amber-50: #f3ead2;
 
-  --color-bias: #d08287;
-  --color-bias-soft: #33191b;
+  --p-rose-300: #d08287;
+  --p-rose-900: #33191b;
+  --p-rose-700: #8f4145;
+  --p-rose-50: #f3e0e1;
 
-  --color-error: #e5847f;
-  --color-error-soft: #3a201f;
+  --p-red-300: #e5847f;
+  --p-red-900: #3a201f;
+  --p-red-700: #b3261e;
+  --p-red-50: #f7e2e0;
 
-  --color-structural: #5b6570;
-  --color-structural-soft: #1c2124;
+  color-scheme: dark;
 
-  --color-focus-ring: #6fbdb3;
+  /* ---- tier 2: semantic (dark default) ---- */
+  --color-paper: var(--p-ink-925);
+  --color-paper-raised: var(--p-ink-900);
+  --color-paper-sunken: var(--p-ink-950);
+  --color-ink: var(--p-ink-50);
+  --color-ink-soft: var(--p-ink-300);
+  --color-ink-faint: var(--p-ink-400);
+  --color-border: var(--p-ink-750);
+  --color-border-strong: var(--p-ink-700);
+  /* control boundaries (inputs, segmented, picker trigger) — ≥3:1 non-text */
+  --color-border-control: var(--p-ink-550);
+
+  --color-signal: var(--p-teal-300);
+  --color-signal-ink: var(--p-teal-100);
+  --color-signal-soft: var(--p-teal-900);
+  --color-uncertainty: var(--p-amber-400);
+  --color-uncertainty-soft: var(--p-amber-900);
+  --color-bias: var(--p-rose-300);
+  --color-bias-soft: var(--p-rose-900);
+  --color-error: var(--p-red-300);
+  --color-error-soft: var(--p-red-900);
+  --color-structural: var(--p-ink-500);
+  --color-structural-soft: var(--p-ink-850);
+
+  /* interaction — neutral, never signal */
+  --color-focus: var(--p-ink-0);
+  --color-select: var(--p-ink-200);
+  --color-select-soft: var(--p-ink-800);
+  --color-hover: var(--p-ink-850);
+
+  /* provenance — shape carries it (filled / hatched / dashed-empty) */
+  --prov-live: var(--p-ink-50);
+  --prov-fixture: var(--p-ink-300);
+  --prov-none: var(--p-ink-400);
+
+  /* inclusion — shape carries it (solid / slashed / dashed) */
+  --state-included: var(--p-ink-50);
+  --state-excluded: var(--p-ink-400);
+  --state-undefined: var(--p-ink-400);
+
+  /* lifecycle — shape carries it (filled / struck / dashed) */
+  --life-implemented: var(--p-ink-50);
+  --life-superseded: var(--p-ink-400);
+  --life-stub: var(--p-ink-400);
+
   --shadow-overlay: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px -12px rgba(0, 0, 0, 0.6);
 
   /* ---- type ----
-     Interface: IBM Plex Sans. Data/numbers: JetBrains Mono, always.
-     Research voice: Source Serif 4 — reserved for research questions,
-     deliberate research statements and direct architecture quotations.
-     It is not a general heading font; do not reach for it for UI chrome. */
+     Interface: IBM Plex Sans. Data/numbers/IDs: JetBrains Mono, always.
+     Research voice: Source Serif 4, roman, research questions only. */
   --font-sans: 'IBM Plex Sans', ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --font-serif: 'Source Serif 4', Georgia, 'Times New Roman', serif;
 
-  --text-2xs: 0.6875rem; /* 11px */
-  --text-xs: 0.75rem; /* 12px */
-  --text-sm: 0.8125rem; /* 13px */
-  --text-base: 0.9375rem; /* 15px */
-  --text-md: 1rem; /* 16px */
-  --text-lg: 1.125rem; /* 18px */
-  --text-xl: 1.375rem; /* 22px */
-  --text-2xl: 1.75rem; /* 28px */
-  --text-3xl: 2.25rem; /* 36px */
+  /* six roles + numeric display; nothing below 12px */
+  --type-micro-size: 0.75rem; /* 12 — mono: provenance keys, axis ticks */
+  --type-micro-lh: 16px;
+  --type-label-size: 0.8125rem; /* 13 — sans 500: labels, meta */
+  --type-label-lh: 18px;
+  --type-body-size: 0.875rem; /* 14 — sans 400: body, tables */
+  --type-body-lh: 22px;
+  --type-prose-size: 1rem; /* 16 — sans 400: reading prose, panel titles (600) */
+  --type-prose-lh: 26px;
+  --type-title-size: 1.375rem; /* 22 — sans 600: stage title */
+  --type-title-lh: 28px;
+  --type-question-size: 1.25rem; /* 20 — serif roman: research question */
+  --type-question-lh: 30px;
+  --type-readout-sm: 1.25rem; /* 20 — mono 500 tabular */
+  --type-readout-lg: 1.75rem; /* 28 — mono 500 tabular, hero quantity */
 
-  /* ---- 8px spacing rhythm ---- */
+  /* ---- 8px rhythm (4px half-step) ---- */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -87,105 +169,153 @@
   --radius-sm: 2px;
   --radius-md: 3px;
   --radius-pill: 999px;
-
   --border-width: 1px;
 
-  --motion-duration: 300ms;
-  --motion-duration-fast: 150ms;
-  --motion-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  /* ---- motion: continuity only, never data entrance ---- */
+  --dur-1: 120ms; /* state change */
+  --dur-2: 200ms; /* inspector swap, connector draw, route fade */
+  --dur-3: 280ms; /* drawer / sheet */
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
 
-  --content-max: 1180px;
-  --rail-width: 248px;
+  /* ---- tier 3: component ---- */
+  --rail-w: 240px;
+  --rail-w-compact: 72px;
+  --inspector-w: 360px;
+  --instrument-max: 1440px;
+  --row-h: 32px;
+  --target-min: 32px;
+  --context-min-h: 56px; /* the context bar's minimum height (a constant) */
+  --context-h: 56px; /* MEASURED: StageFrame publishes the bar's real height — never feed it back into the bar */
+  --topbar-h: 0px; /* TopBar publishes its measured height (<900px) */
+}
+
+@media (min-width: 1600px) {
+  :root {
+    --inspector-w: 400px;
+  }
+}
+
+/* coarse pointers: every interactive row/control reaches 44px */
+@media (pointer: coarse) {
+  :root {
+    --row-h: 44px;
+    --target-min: 44px;
+  }
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']) {
-    --color-paper: #f6f7f6;
-    --color-paper-raised: #ffffff;
-    --color-paper-sunken: #eef0ef;
-    --color-ink: #14181a;
-    --color-ink-soft: #454c50;
-    --color-ink-faint: #5e6669;
-    --color-border: #dbdfde;
-    --color-border-strong: #b9c0be;
-
-    --color-signal: #2f6b66;
-    --color-signal-ink: #1c433f;
-    --color-signal-soft: #e4eeec;
-
-    --color-uncertainty: #8a6a1f;
-    --color-uncertainty-soft: #f3ead2;
-
-    --color-bias: #8f4145;
-    --color-bias-soft: #f3e0e1;
-
-    --color-error: #b3261e;
-    --color-error-soft: #f7e2e0;
-
-    --color-structural: #8a95a3;
-    --color-structural-soft: #eef1f3;
-
-    --color-focus-ring: #2f6b66;
+    color-scheme: light;
+    --color-paper: var(--p-paper-50);
+    --color-paper-raised: var(--p-paper-0);
+    --color-paper-sunken: var(--p-paper-100);
+    --color-ink: var(--p-paper-950);
+    --color-ink-soft: var(--p-paper-700);
+    --color-ink-faint: var(--p-paper-600);
+    --color-border: var(--p-paper-200);
+    --color-border-strong: var(--p-paper-300);
+    --color-border-control: var(--p-paper-450);
+    --color-signal: var(--p-teal-700);
+    --color-signal-ink: var(--p-teal-800);
+    --color-signal-soft: var(--p-teal-50);
+    --color-uncertainty: var(--p-amber-700);
+    --color-uncertainty-soft: var(--p-amber-50);
+    --color-bias: var(--p-rose-700);
+    --color-bias-soft: var(--p-rose-50);
+    --color-error: var(--p-red-700);
+    --color-error-soft: var(--p-red-50);
+    --color-structural: var(--p-paper-500);
+    --color-structural-soft: var(--p-paper-100);
+    --color-focus: var(--p-paper-950);
+    --color-select: var(--p-paper-800);
+    --color-select-soft: var(--p-paper-150);
+    --color-hover: var(--p-paper-100);
+    --prov-live: var(--p-paper-950);
+    --prov-fixture: var(--p-paper-700);
+    --prov-none: var(--p-paper-600);
+    --state-included: var(--p-paper-950);
+    --state-excluded: var(--p-paper-600);
+    --state-undefined: var(--p-paper-600);
+    --life-implemented: var(--p-paper-950);
+    --life-superseded: var(--p-paper-600);
+    --life-stub: var(--p-paper-600);
     --shadow-overlay: 0 1px 2px rgba(20, 24, 26, 0.08), 0 12px 32px -12px rgba(20, 24, 26, 0.22);
   }
 }
 
 :root[data-theme='light'] {
-  --color-paper: #f6f7f6;
-  --color-paper-raised: #ffffff;
-  --color-paper-sunken: #eef0ef;
-  --color-ink: #14181a;
-  --color-ink-soft: #454c50;
-  --color-ink-faint: #5e6669;
-  --color-border: #dbdfde;
-  --color-border-strong: #b9c0be;
-
-  --color-signal: #2f6b66;
-  --color-signal-ink: #1c433f;
-  --color-signal-soft: #e4eeec;
-
-  --color-uncertainty: #8a6a1f;
-  --color-uncertainty-soft: #f3ead2;
-
-  --color-bias: #8f4145;
-  --color-bias-soft: #f3e0e1;
-
-  --color-error: #b3261e;
-  --color-error-soft: #f7e2e0;
-
-  --color-structural: #8a95a3;
-  --color-structural-soft: #eef1f3;
-
-  --color-focus-ring: #2f6b66;
+  color-scheme: light;
+  --color-paper: var(--p-paper-50);
+  --color-paper-raised: var(--p-paper-0);
+  --color-paper-sunken: var(--p-paper-100);
+  --color-ink: var(--p-paper-950);
+  --color-ink-soft: var(--p-paper-700);
+  --color-ink-faint: var(--p-paper-600);
+  --color-border: var(--p-paper-200);
+  --color-border-strong: var(--p-paper-300);
+  --color-border-control: var(--p-paper-450);
+  --color-signal: var(--p-teal-700);
+  --color-signal-ink: var(--p-teal-800);
+  --color-signal-soft: var(--p-teal-50);
+  --color-uncertainty: var(--p-amber-700);
+  --color-uncertainty-soft: var(--p-amber-50);
+  --color-bias: var(--p-rose-700);
+  --color-bias-soft: var(--p-rose-50);
+  --color-error: var(--p-red-700);
+  --color-error-soft: var(--p-red-50);
+  --color-structural: var(--p-paper-500);
+  --color-structural-soft: var(--p-paper-100);
+  --color-focus: var(--p-paper-950);
+  --color-select: var(--p-paper-800);
+  --color-select-soft: var(--p-paper-150);
+  --color-hover: var(--p-paper-100);
+  --prov-live: var(--p-paper-950);
+  --prov-fixture: var(--p-paper-700);
+  --prov-none: var(--p-paper-600);
+  --state-included: var(--p-paper-950);
+  --state-excluded: var(--p-paper-600);
+  --state-undefined: var(--p-paper-600);
+  --life-implemented: var(--p-paper-950);
+  --life-superseded: var(--p-paper-600);
+  --life-stub: var(--p-paper-600);
   --shadow-overlay: 0 1px 2px rgba(20, 24, 26, 0.08), 0 12px 32px -12px rgba(20, 24, 26, 0.22);
 }
 
 :root[data-theme='dark'] {
-  --color-paper: #14171a;
-  --color-paper-raised: #1b1f22;
-  --color-paper-sunken: #101315;
-  --color-ink: #edefee;
-  --color-ink-soft: #a7afae;
-  --color-ink-faint: #858e90;
-  --color-border: #2b3033;
-  --color-border-strong: #3b4245;
-
-  --color-signal: #6fbdb3;
-  --color-signal-ink: #bfe6df;
-  --color-signal-soft: #1e2e2c;
-
-  --color-uncertainty: #d4a94e;
-  --color-uncertainty-soft: #332a17;
-
-  --color-bias: #d08287;
-  --color-bias-soft: #33191b;
-
-  --color-error: #e5847f;
-  --color-error-soft: #3a201f;
-
-  --color-structural: #5b6570;
-  --color-structural-soft: #1c2124;
-
-  --color-focus-ring: #6fbdb3;
+  color-scheme: dark;
+  --color-paper: var(--p-ink-925);
+  --color-paper-raised: var(--p-ink-900);
+  --color-paper-sunken: var(--p-ink-950);
+  --color-ink: var(--p-ink-50);
+  --color-ink-soft: var(--p-ink-300);
+  --color-ink-faint: var(--p-ink-400);
+  --color-border: var(--p-ink-750);
+  --color-border-strong: var(--p-ink-700);
+  --color-border-control: var(--p-ink-550);
+  --color-signal: var(--p-teal-300);
+  --color-signal-ink: var(--p-teal-100);
+  --color-signal-soft: var(--p-teal-900);
+  --color-uncertainty: var(--p-amber-400);
+  --color-uncertainty-soft: var(--p-amber-900);
+  --color-bias: var(--p-rose-300);
+  --color-bias-soft: var(--p-rose-900);
+  --color-error: var(--p-red-300);
+  --color-error-soft: var(--p-red-900);
+  --color-structural: var(--p-ink-500);
+  --color-structural-soft: var(--p-ink-850);
+  --color-focus: var(--p-ink-0);
+  --color-select: var(--p-ink-200);
+  --color-select-soft: var(--p-ink-800);
+  --color-hover: var(--p-ink-850);
+  --prov-live: var(--p-ink-50);
+  --prov-fixture: var(--p-ink-300);
+  --prov-none: var(--p-ink-400);
+  --state-included: var(--p-ink-50);
+  --state-excluded: var(--p-ink-400);
+  --state-undefined: var(--p-ink-400);
+  --life-implemented: var(--p-ink-50);
+  --life-superseded: var(--p-ink-400);
+  --life-stub: var(--p-ink-400);
   --shadow-overlay: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px -12px rgba(0, 0, 0, 0.6);
 }

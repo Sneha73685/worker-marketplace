@@ -1,0 +1,102 @@
+.figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.svg {
+  display: block;
+  /* drawn at 1:1 so 12px labels stay 12px; the wrapper scrolls instead */
+  max-width: none;
+  border-radius: var(--radius-sm);
+}
+
+.svg:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.axisTitle {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--color-ink);
+}
+
+.axis {
+  stroke: var(--color-structural);
+  stroke-width: 1;
+}
+
+.boundary {
+  stroke: var(--color-structural);
+  stroke-width: 1;
+}
+
+.boundaryLabel {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink-soft);
+}
+
+.worker {
+  cursor: pointer;
+}
+
+.hit {
+  stroke: transparent;
+  stroke-width: 10;
+}
+
+.slope {
+  stroke: var(--color-structural);
+  stroke-width: 1;
+  opacity: 0.7;
+  transition:
+    stroke var(--dur-1) var(--ease-out),
+    opacity var(--dur-1) var(--ease-out);
+}
+
+.dotA {
+  fill: var(--color-signal);
+}
+
+.dotB {
+  fill: var(--color-ink-soft);
+}
+
+.label {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink-soft);
+}
+
+.worker:hover .slope {
+  opacity: 1;
+  stroke: var(--color-ink-soft);
+}
+
+.worker[data-selected='true'] .slope {
+  stroke: var(--color-select);
+  stroke-width: 2;
+  opacity: 1;
+}
+
+.worker[data-selected='true'] .label {
+  fill: var(--color-ink);
+  font-weight: 600;
+}
+
+.caption {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+  max-width: 80ch;
+}

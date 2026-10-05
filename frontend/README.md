@@ -1,32 +1,94 @@
-# React + TypeScript + Vite
+# The Signal Deck — Worker Marketplace research console
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+A read-only research instrument over the Worker Marketplace pipeline. It
+renders data; it never computes a new model, metric or result.
 
-Currently, two official plugins are available:
-
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
-
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+```bash
+npm install
+npm run dev        # http://localhost:5173
+npm run build      # tsc -b && vite build
+npm run lint       # oxlint
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+Live stages read the demo backend (`python -m demo.app` from the repo root,
+port 8000). Its base URL comes from `VITE_DEMO_API_BASE` in `.env`
+(override per machine in `.env.local`). With the backend down, live panels
+show a local error with Retry; every other control keeps working.
+
+## Structure: the canonical research chain
+
+| # | Stage | Route | Data | Primary instrument |
+|---|---|---|---|---|
+| 00 | Brief | `/brief` | live + README (static) | chain index, primary recommender, lineage, research record |
+| 01 | World | `/world` | live `/api/world`, `/api/workers` | world identity, worker table |
+| 02 | Candidates | `/candidates` | live `/api/tasks`, `/api/ranking/<id>` | W(q) size distribution, pool × feature matrix |
+| 03 | Ranking | `/ranking` | live (+ B0/B1 fixture tab) | M10HistoryLGBMRanker vs B0 ladders, rank shift |
+| 04 | Exposure | `/exposure` | fixture, B0/B1 | model ranking vs logged exposure, 2×2 partition |
+| 05 | Behavior | `/behavior` | fixture, B0/B1 | funnel with step drop-off, worker journey |
+| 06 | Evaluation | `/evaluation` | fixture, B0/B1 | support strip, IPS/SNIPS/DR on one scale |
+| 07 | Inference | `/inference` | fixture, B0/B1 | paired bootstrap distribution of Δ |
+| 08 | Experiments | `/experiments` | fixture, B0/B1 | seed-first run log, seed → metric small multiples |
+
+Pre-redesign URLs (`/overview`, `/ranking-lab`, `/exposure-observatory`,
+`/behavior-lab`, `/policy-evaluation`, `/statistical-inference`,
+`/experiment-lab`) redirect, keeping their query string.
+
+The frozen backend serves no exposure, behavior, evaluation or experiment
+data, so those stages stay B0/B1 fixtures and each states once:
+*“Primary recommender M10HistoryLGBMRanker is not evaluated on this
+fixture. Comparison shown: B0 vs B1.”*
+
+## Source layout
+
+```
+src/app/          App, router (stage routes + legacy redirects), stages.ts (the chain), theme
+src/shell/        AppShell, PipelineRail, TopBar (<900px), StageFrame, Workbench, StageStepper
+src/state/        useStageParams (typed URL state), StageContext (carried task/worker only)
+src/ui/           primitives: Panel, Inspector, DataTable, Tabs, SegmentedControl, EntityPicker,
+                  SelectableList, KeyValueList, Readout, StateTag, Provenance, Disclosure, Term, …
+src/instruments/  hand-rolled SVG/CSS instruments (no chart library) — see its README
+src/stages/       one folder per stage
+src/lib/api/      THE data boundary — see its README
+src/lib/hooks/    useResource, useMediaQuery, useOverflowFocusable
+src/lib/format/   number / id / feature formatting
+src/lib/derive/   quantile, min/median/max, lookups, terminal stage, nearest fixture task
+src/styles/       tokens.css (3-tier design tokens), global.css, breakpoints.ts
+```
+
+## Interaction contract
+
+- **URL is state.** Task, worker, model, estimator, view and similar
+  selections are search params: they survive reload, back/forward and
+  sharing. Worker-level selections replace history; task/model/view push.
+- **Context follows the reviewer.** A task picked on one stage opens the
+  next stage on it. A live task on a fixture stage is never silently
+  swapped: the mismatch is stated and the nearest fixture task offered.
+- **Stages remember their state.** Rail, top-bar and stepper links return
+  to each stage's last query string (display, view, estimator, order,
+  filters …). If the carried task changed meanwhile and the stage accepts
+  that source (`carries` in `app/stages.ts`), only `task` is replaced and
+  `worker` cleared. A carried fixture task never switches Ranking into its
+  B0/B1 fixture view — that view is only ever an explicit choice.
+- **Select here, read there.** Selection updates the sticky Inspector
+  beside the instrument (≥1200px), a push drawer that narrows the
+  instrument instead of covering it (900–1199px), inline (600–899px) or a
+  bottom sheet capped at 55% of the viewport (<600px).
+- **Keyboard first.** Collections are one tab stop with arrow keys
+  (APG listbox/radio/tabs/combobox); Enter selects, Escape clears/closes.
+- **Failure is local.** A failed live request degrades one panel with the
+  backend's message and Retry; controls never unmount.
+- **Motion is continuity only** (connector draw, inspector swap, drawer),
+  120/200/280ms, collapsed under `prefers-reduced-motion`.
+
+## Visual doctrine
+
+Dark-first with full light parity; IBM Plex Sans (UI), JetBrains Mono
+(every number, ID, seed, feature name), Source Serif 4 roman (research
+questions only); hairlines, 2–3px radii, 8px rhythm; no gradients, glass
+or decorative charts; nothing below 12px. Semantic accents each carry one
+meaning — signal (model / target policy), uncertainty (propensity, CI,
+bootstrap), bias (exposure divergence) — plus structural and error.
+Interaction (focus/selection/hover) uses its own neutral tokens.
+Provenance (LIVE / FIXTURE / UNAVAILABLE), inclusion and lifecycle are
+carried by shape + text first. Uppercase mono is reserved for provenance
+keys.

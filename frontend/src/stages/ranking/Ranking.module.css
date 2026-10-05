@@ -1,0 +1,40 @@
+.note {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+}
+
+.fixtureBadge {
+  margin-bottom: var(--space-3);
+}
+
+.cellNote {
+  display: block;
+  font-family: var(--font-sans);
+  font-size: var(--type-micro-size);
+  color: var(--color-ink-faint);
+  white-space: normal;
+}
+
+.sumLabel {
+  padding: var(--space-2) var(--space-3);
+  text-align: left;
+  font-weight: 600;
+  border-top: var(--border-width) solid var(--color-border-strong);
+}
+
+.sumValue {
+  padding: var(--space-2) var(--space-3);
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  border-top: var(--border-width) solid var(--color-border-strong);
+}
+
+.wideComposition {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-6);
+  align-items: start;
+}

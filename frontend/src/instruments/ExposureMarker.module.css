@@ -1,0 +1,33 @@
+.marker {
+  flex: none;
+  fill: currentColor;
+  stroke: currentColor;
+}
+
+.marker[data-state='model_shown_and_exposed'] {
+  color: var(--color-signal);
+}
+
+.marker[data-state='model_shown_not_exposed'],
+.marker[data-state='exposed_outside_model_shown'] {
+  color: var(--color-bias);
+}
+
+.marker[data-state='neither'] {
+  color: var(--color-structural);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}

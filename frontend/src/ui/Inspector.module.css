@@ -1,0 +1,184 @@
+.inspector {
+  min-width: 0;
+}
+
+.frame,
+.empty {
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-paper-raised);
+}
+
+.empty {
+  border-style: dashed;
+  background: transparent;
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.emptyText {
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  color: var(--color-ink-soft);
+}
+
+.header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.kicker {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  color: var(--color-ink-soft);
+}
+
+.title {
+  font-family: var(--font-mono);
+  font-size: var(--type-prose-size);
+  line-height: 24px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.subtitle {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+}
+
+.close {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: var(--target-min);
+  height: var(--target-min);
+  border: var(--border-width) solid var(--color-border-control);
+  border-radius: var(--radius-sm);
+  color: var(--color-ink-soft);
+}
+
+.close:hover {
+  color: var(--color-ink);
+  background: var(--color-hover);
+}
+
+.body {
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  container-type: inline-size;
+  animation: swap var(--dur-2) var(--ease-out);
+}
+
+@keyframes swap {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.sectionTitle {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+/* desktop+: a sticky column beside the instrument */
+@media (min-width: 1200px) {
+  .inspector {
+    position: sticky;
+    top: calc(var(--topbar-h, 0px) + var(--context-h) + var(--space-4));
+    align-self: start;
+    max-height: calc(100dvh - var(--topbar-h, 0px) - var(--context-h) - var(--space-6));
+    overflow-y: auto;
+  }
+}
+
+/* laptop: a push drawer — while something is selected the workbench
+   gains a second column (see Workbench.module.css) and the instrument
+   narrows; nothing is overlaid or hidden. Closed = no column at all. */
+@media (min-width: 900px) and (max-width: 1199px) {
+  .inspector[data-open='false'] {
+    display: none;
+  }
+
+  .inspector[data-open='true'] {
+    position: sticky;
+    top: calc(var(--topbar-h, 0px) + var(--context-h) + var(--space-4));
+    align-self: start;
+    max-height: calc(100dvh - var(--context-h) - var(--space-6));
+    overflow-y: auto;
+    animation: drawer-in var(--dur-3) var(--ease-out);
+  }
+}
+
+/* phone: bottom sheet while something is selected */
+@media (max-width: 599px) {
+  .inspector[data-open='false'] {
+    display: none;
+  }
+
+  .inspector[data-open='true'] {
+    position: fixed;
+    z-index: 60;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    max-height: 55dvh; /* keep the list being selected from in view */
+    overflow-y: auto;
+    padding: var(--space-2);
+    padding-bottom: calc(var(--space-2) + env(safe-area-inset-bottom, 0px));
+    background: var(--color-paper);
+    border-top: var(--border-width) solid var(--color-border-strong);
+    box-shadow: var(--shadow-overlay);
+    animation: sheet-in var(--dur-3) var(--ease-out);
+  }
+}
+
+@keyframes drawer-in {
+  from {
+    transform: translateX(16px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+@keyframes sheet-in {
+  from {
+    transform: translateY(24px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}

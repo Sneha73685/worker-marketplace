@@ -1,64 +1,46 @@
-export {
-  getWorldProvenance,
-  getWorldSummary,
-  getResearchFocusStatement,
-  getModelRoster,
-  getRankingModelOptions,
-  getPipelineStatus,
-  getResearchFlowStages,
-  getZones,
-  getCategories,
-  getRecentTasks,
-  getSampleWorkers,
-} from './overview'
+/**
+ * The ONLY import path from stages/ui into data (see README.md here).
+ * Every loader returns a Resource<T> (live or fixture) so stages render
+ * one loading / ready / error path. Raw fixture getters stay internal to
+ * their modules and fixtures.ts.
+ */
 
-export { B1_WEIGHTS, getRankingTaskList, getRankingTask, getLiveRankingTaskList, getLiveRankingTask } from './ranking'
+// envelope + transport
+export type { Resource, ResourceMeta, ResourceStatus, DataSourceKind, Loader } from './resource'
+export { DEMO_API_BASE } from './resource'
 
-export {
-  getExposurePolicyConfig,
-  getExposureTask,
-  getPooledExposureMetrics,
-  computeExposureDiagnostics,
-  exposureState,
-  EXPOSURE_STATE_LABEL,
-} from './exposure'
+// live — demo/app.py
+export { loadHealth, loadLiveWorld, loadLiveWorkers, loadLiveTasks } from './live'
+export { loadLiveRankingTask, loadFixtureRankingTaskList, loadFixtureRankingTask, B1_WEIGHTS } from './ranking'
 
+// fixture stages
 export {
-  getBehaviorTask,
-  getPooledBehaviorMetrics,
-  computeFunnelDiagnostics,
-  computeRatingDistribution,
-} from './behavior'
+  loadExposureTask,
+  loadPooledExposure,
+  loadBehaviorTask,
+  loadPooledBehavior,
+  loadPolicyEvaluation,
+  loadInference,
+  loadExperimentLab,
+  loadZoneReference,
+  loadTaxonomy,
+  loadModelLineage,
+  loadResearchRecord,
+} from './fixtures'
+export type { InferenceBundle, ResearchRecordEntry } from './fixtures'
 
-export {
-  DEFAULT_PROPENSITY_FLOOR,
-  DEFAULT_INVERSE_PROPENSITY_CEILING,
-  REWARD_KIND_LABEL,
-  computeIPS,
-  computeSNIPS,
-  computeDR,
-  getPolicyEvaluationResult,
-  ipsTaskContribution,
-} from './policyEvaluation'
+// pure derivations over already-loaded fixture records (no new computation)
+export { computeExposureDiagnostics, exposureState, EXPOSURE_STATE_LABEL } from './exposure'
+export { computeFunnelDiagnostics, computeRatingDistribution } from './behavior'
+export { REWARD_KIND_LABEL } from './policyEvaluation'
+export { SIGNIFICANCE_LOGGING_POLICY_ID, SIGNIFICANCE_REWARD_KIND } from './significance'
 
-export {
-  SIGNIFICANCE_LOGGING_POLICY_ID,
-  SIGNIFICANCE_REWARD_KIND,
-  getPolicyComparison,
-  getIpsTaskRows,
-  getDrTaskRows,
-  getSnipsTaskRows,
-  getPolicySupportContext,
-} from './significance'
-export type { PolicySupportContext } from './significance'
+// static facts
+export { EXPERIMENT_SCOPE_NOTES } from '../mock-data/experimentLab'
+export { PRIMARY_MODEL, M10_HISTORY_FEATURES, RANKING_MODEL_OPTIONS } from '../mock-data/models'
 
-export {
-  getExperimentLabResult,
-  getExperimentConfiguration,
-  getExperimentRuns,
-  getRun,
-  getCandidatePoolAggregate,
-  getMeanTestScoreAggregate,
-  getRunsBySeed,
-} from './experimentLab'
-export type { AggregateStat } from './experimentLab'
+import { RANKING_MODEL_OPTIONS } from '../mock-data/models'
+/** The B0/B1 options every fixture-stage model control renders. */
+export function getRankingModelOptions() {
+  return RANKING_MODEL_OPTIONS
+}

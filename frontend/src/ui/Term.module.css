@@ -1,0 +1,43 @@
+.wrap {
+  position: relative;
+  display: inline;
+}
+
+.term {
+  display: inline;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-decoration: underline dotted var(--color-ink-faint);
+  text-underline-offset: 3px;
+  cursor: help;
+}
+
+.term:hover {
+  text-decoration-color: var(--color-ink);
+}
+
+.popover {
+  position: absolute;
+  z-index: 40;
+  left: 0;
+  top: calc(100% + 6px);
+  width: min(320px, 80vw);
+  padding: var(--space-3);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-paper-raised);
+  box-shadow: var(--shadow-overlay);
+  font-family: var(--font-sans);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 400;
+  color: var(--color-ink-soft);
+  text-align: left;
+  white-space: normal;
+}
+
+.popTerm {
+  font-family: var(--font-mono);
+  color: var(--color-ink);
+}

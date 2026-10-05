@@ -1,0 +1,76 @@
+.figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.scroll {
+  overflow-x: auto;
+}
+
+.svg {
+  display: block;
+  max-width: none;
+}
+
+.svg:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.axis {
+  stroke: var(--color-structural);
+}
+
+.bin {
+  cursor: pointer;
+}
+
+.hit {
+  fill: transparent;
+}
+
+.bar {
+  fill: var(--color-ink-soft);
+  opacity: 0.55;
+}
+
+.bin:hover .bar {
+  opacity: 0.85;
+}
+
+.bin[data-filter='true'] .bar {
+  fill: var(--color-select);
+  opacity: 1;
+}
+
+.bin[data-marked='true'] .bar {
+  stroke: var(--color-ink);
+  stroke-width: 1.5;
+  opacity: 1;
+}
+
+.svg:focus-visible .bin[data-cursor='true'] .hit {
+  fill: var(--color-hover);
+}
+
+.count {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink-soft);
+}
+
+.tick {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink-faint);
+}
+
+.caption {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+  max-width: 80ch;
+}

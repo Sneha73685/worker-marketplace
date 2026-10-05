@@ -1,28 +1,46 @@
-import { Navigate, Route, Routes } from 'react-router-dom'
-import { Layout } from './Layout'
-import { OverviewPage } from '../pages/overview/OverviewPage'
-import { WorldPage } from '../pages/world/WorldPage'
-import { RankingLabPage } from '../pages/ranking-lab/RankingLabPage'
-import { ExposureObservatoryPage } from '../pages/exposure-observatory/ExposureObservatoryPage'
-import { BehaviorLabPage } from '../pages/behavior-lab/BehaviorLabPage'
-import { PolicyEvaluationPage } from '../pages/policy-evaluation/PolicyEvaluationPage'
-import { StatisticalInferencePage } from '../pages/statistical-inference/StatisticalInferencePage'
-import { ExperimentLabPage } from '../pages/experiment-lab/ExperimentLabPage'
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
+import { AppShell } from '../shell/AppShell'
+import { ALL_STAGES } from './stages'
+import { BriefStage } from '../stages/brief/BriefStage'
+import { WorldStage } from '../stages/world/WorldStage'
+import { RankingStage } from '../stages/ranking/RankingStage'
+import { CandidatesStage } from '../stages/candidates/CandidatesStage'
+import { ExposureStage } from '../stages/exposure/ExposureStage'
+import { BehaviorStage } from '../stages/behavior/BehaviorStage'
+import { EvaluationStage } from '../stages/evaluation/EvaluationStage'
+import { InferenceStage } from '../stages/inference/InferenceStage'
+import { ExperimentsStage } from '../stages/experiments/ExperimentsStage'
+
+/** Redirect that keeps the query string, so old shared links keep their selections. */
+function LegacyRedirect({ to }: { to: string }) {
+  const { search } = useLocation()
+  return <Navigate to={`${to}${search}`} replace />
+}
+
+const STAGE_ELEMENT: Record<string, React.ReactElement> = {
+  brief: <BriefStage />,
+  world: <WorldStage />,
+  candidates: <CandidatesStage />,
+  ranking: <RankingStage />,
+  exposure: <ExposureStage />,
+  behavior: <BehaviorStage />,
+  evaluation: <EvaluationStage />,
+  inference: <InferenceStage />,
+  experiments: <ExperimentsStage />,
+}
 
 export function AppRouter() {
   return (
     <Routes>
-      <Route element={<Layout />}>
-        <Route index element={<Navigate to="/overview" replace />} />
-        <Route path="overview" element={<OverviewPage />} />
-        <Route path="world" element={<WorldPage />} />
-        <Route path="ranking-lab" element={<RankingLabPage />} />
-        <Route path="exposure-observatory" element={<ExposureObservatoryPage />} />
-        <Route path="behavior-lab" element={<BehaviorLabPage />} />
-        <Route path="policy-evaluation" element={<PolicyEvaluationPage />} />
-        <Route path="statistical-inference" element={<StatisticalInferencePage />} />
-        <Route path="experiment-lab" element={<ExperimentLabPage />} />
-        <Route path="*" element={<Navigate to="/overview" replace />} />
+      <Route element={<AppShell />}>
+        <Route index element={<Navigate to="/brief" replace />} />
+        {ALL_STAGES.map((stage) => (
+          <Route key={stage.id} path={stage.path.slice(1)} element={STAGE_ELEMENT[stage.id]} />
+        ))}
+        {ALL_STAGES.flatMap((stage) =>
+          stage.legacyPaths.map((legacy) => <Route key={legacy} path={legacy.slice(1)} element={<LegacyRedirect to={stage.path} />} />),
+        )}
+        <Route path="*" element={<Navigate to="/brief" replace />} />
       </Route>
     </Routes>
   )

@@ -42,19 +42,22 @@ import type { ExperimentConfiguration, ExperimentLabResult, ExperimentRun, Sensi
  *     configs × the seed list) is NOT executed anywhere in this
  *     repository.
  *   - `experiments.run_ablation` — "Implementation deferred to milestone
- *     M9." No function body exists. The two named ablations (M3-no-text,
- *     M3-no-price) additionally depend on M3 (LightGBM), which is itself
- *     not built (see lib/mock-data/models.ts's own `status: 'not_built'`
- *     for m2/m3/m4).
+ *     M9." No function body exists. Its two named ablations (M3-no-text,
+ *     M3-no-price) are defined against M3, which the README lists among
+ *     the superseded research-ladder stubs (models/m3_lightgbm.py is a
+ *     deferred stub). The project's LightGBM work instead became
+ *     M10HistoryLGBMRanker — not part of this fixture.
+ *   - `experiments.run_multi` IS implemented (README: the cartesian
+ *     multi-seed harness that produced the M8–M24 `runs/` artifacts). This
+ *     fixture still models one `run_single`-shaped experiment over B0/B1;
+ *     it is not a reproduction of any executed M8–M24 run.
  *   - No aggregate/validation metric function exists anywhere in this
  *     codebase — `evaluate_funnel_validation`/`evaluate_oracle_test`,
  *     named in run_sweep.py's/run_ablation.py's own docstrings as what M9
  *     will call, are not defined anywhere (grepped the full repository).
- *   - There is no persisted run harness (`runs/<run_id>/...`) — the
- *     resolved-config docstring itself says persistence "belongs to a
- *     later milestone." No run ever has a genuine "failed" status this
- *     milestone, because nothing exists yet that could produce or record
- *     one.
+ *   - The executed M8–M24 milestones persist their artifacts under
+ *     `runs/` (README), but none of them is served by the demo backend,
+ *     so none is shown here as a run row.
  *   - `models.b0_nearest.B0Nearest.fit`/`models.b1_weighted.B1Weighted.fit`
  *     are both, VERBATIM in their own docstrings, "True no-op": neither
  *     model reads `model_seed` for anything. `model_seed` is a required,
@@ -211,3 +214,22 @@ export const EXPERIMENT_LAB_RESULT: ExperimentLabResult = {
   valTaskCount: VAL_TASK_COUNT,
   testTaskCount: TEST_TASK_COUNT,
 }
+
+/**
+ * Scope notes the Experiments stage renders verbatim — corrected against
+ * the README in the redesign's Phase 1 (the earlier copy still said M3
+ * was "not built" and that model_seed would matter "once M3 exists").
+ */
+export const EXPERIMENT_SCOPE_NOTES = {
+  modelSeed:
+    'model_seed has no effect on B0/B1 output: both fit() implementations are documented no-ops with weights fixed by config. ' +
+    'This fixture covers B0/B1 only — the primary recommender M10HistoryLGBMRanker (which does thread model_seed into LightGBM’s random_state) is not part of it.',
+  sweep:
+    'experiments/run_sweep.py is a stub (“Implementation deferred to milestone M9”). The planned OFAT sweep would vary one sensitivity parameter at a time, holding the other six at baseline. No sweep has been executed; none is shown.',
+  ablation:
+    'experiments/run_ablation.py is a stub (“Implementation deferred to milestone M9”). Its two planned ablations (M3-no-text, M3-no-price) are defined against M3, a superseded research-ladder stub. No ablation has been executed; none is shown.',
+  illustrative:
+    'Per-run candidate counts, mean test pool sizes and mean test scores are illustrative magnitudes built from the real formulas (60/20/20 task split; identical pool sizes for B0/B1 runs sharing a world seed). World ids and split task counts are exact — produced by the real compute_world_id and compute_split_assignment.',
+  executedRecord:
+    'The executed M8–M24 milestones (README) persist their artifacts under runs/ and are not served by the demo backend. They are summarized as a static, README-derived research record on the Brief — never shown here as run rows.',
+} as const

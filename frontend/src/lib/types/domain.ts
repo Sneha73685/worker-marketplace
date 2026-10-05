@@ -66,53 +66,59 @@ export type FunnelDepth = 0 | 1 | 2 | 3 | 4
 
 export type BookingOutcome = 'completed' | 'not_completed' | null
 
-export interface Interaction {
-  interactionId: string
-  taskId: string
-  workerId: string
-  rankPosition: number
-  funnelDepth: FunnelDepth
-  bookingOutcome: BookingOutcome
-  policyId: string
-}
-
-export type ModelStatus = 'implemented' | 'not_built'
+/**
+ * Lifecycle of a repository artifact (model, script, pipeline stage), as
+ * the README describes it:
+ *   implemented — real code, exercised by the project's tests/runs
+ *   superseded  — a deferred stub kept as a placeholder for a research-ladder
+ *                 step the project's actual progression replaced
+ *   stub        — a deferred stub for work the README lists as future work
+ */
+export type Lifecycle = 'implemented' | 'superseded' | 'stub'
 
 export interface ModelInfo {
   modelId: string
   name: string
   shortLabel: string
-  featureCount: number
+  /** Omitted where the repository doesn't fix one number (a model family). */
+  featureCount?: number
   featureSummary: string
-  status: ModelStatus
+  lifecycle: Lifecycle
+  /** 'primary' = the selected demo recommender; 'baseline' = scored alongside it. */
+  role?: 'primary' | 'baseline'
+  sourceRef: string
 }
 
-export type PipelineStageStatus = 'implemented' | 'not_built'
-
-export interface PipelineStage {
-  id: string
-  label: string
-  status: PipelineStageStatus
-  note?: string
-}
+/** Which data path backs a stage or a panel. */
+export type StageSource = 'live' | 'fixture' | 'mixed'
 
 /**
- * One node in the causal research flow (World → Ranking → Exposure →
- * Behavior → Outcome → Evaluation → Inference) shown on Overview. Distinct
- * from PipelineStage: PipelineStage tracks code-module completion for
- * StatusList; ResearchFlowStage narrates the causal story and links each
- * stage to the screen that will eventually let you inspect it — `href` is
- * omitted for a stage with no screen of its own (e.g. Outcome, which lives
- * inside Behavior Lab rather than getting a route).
+ * One stage of the canonical research chain
+ * (World → Candidates → Ranking → Exposure → Behavior → Evaluation →
+ * Inference → Experiments), plus the Brief that indexes it.
  */
-export interface ResearchFlowStage {
+export interface StageInfo {
   id: string
+  index: string
   label: string
-  detail: string
-  /** The real backend module(s) behind this stage — grounding, not marketing. */
+  path: string
+  /** The one research question this stage answers. */
+  question: string
+  /** One line: the stage's primary instrument. */
+  instrument: string
+  source: StageSource
+  /** Real backend module(s) behind the stage — grounding, not marketing. */
   backendRef: string
-  status: PipelineStageStatus
-  href?: string
+  /** Pre-redesign URLs that must keep working. */
+  legacyPaths: string[]
+  /**
+   * Which carried tasks may override this stage's remembered `task` param
+   * when the reviewer returns to it. 'always' = any time; 'live-view' /
+   * 'fixture-view' = only while the stage's remembered `view` matches
+   * (Ranking: a fixture task never pushes Ranking into fixture mode).
+   * Omitted = the stage does not take the carried task.
+   */
+  carries?: { live?: 'always' | 'live-view'; fixture?: 'always' | 'fixture-view' }
 }
 
 /**
@@ -169,6 +175,11 @@ export interface RankingCandidate {
    * relabeled as its output. */
   primary: ModelRankResult | null
   primaryModelId: 'm10_history_lgbm' | null
+  /** Live only: demo/app.py's `shown` — inside M10's top-N shown ranking
+   * (evaluation.harness.rank_candidates). `null` for fixture candidates. */
+  shown: boolean | null
+  /** Live only: the worker's observable row as returned with the ranking. */
+  worker: LiveWorker | null
 }
 
 /** A task plus its full candidate pool, each candidate already scored and
@@ -180,9 +191,15 @@ export interface RankingTask {
   urgency: Urgency
   budget: number | null
   candidates: RankingCandidate[]
-  /** 'mock' for the six authored fixtures; 'live' for a task fetched from
-   * the real demo backend (demo/app.py). Drives the Mock-data badge. */
-  source: 'mock' | 'live'
+  /** 'fixture' for the six authored fixtures; 'live' for a task fetched
+   * from the real demo backend (demo/app.py). */
+  source: 'fixture' | 'live'
+  /** Live only: the exposure top-N the backend ranked with (`top_n`). */
+  topN: number | null
+  /** Live only: the observable task row (free text, customer, posted_at). */
+  liveTask: LiveTask | null
+  worldId: string | null
+  featureSet: string | null
 }
 
 /** Lightweight listing for the task selector — no candidates, no scores. */
@@ -193,7 +210,7 @@ export interface RankingTaskSummary {
   urgency: Urgency
   budget: number | null
   candidateCount: number
-  source: 'mock' | 'live'
+  source: 'fixture' | 'live'
 }
 
 /**
@@ -716,15 +733,47 @@ export interface ExperimentLabResult {
   testTaskCount: number
 }
 
-/** Data-source label — never anything other than 'mock' until UI-4/M11 wires a real API. */
-export type DataSource = 'mock'
-
-export interface WorldProvenance {
+/** GET /api/world — the live demo world's identity (demo/app.py). */
+export interface LiveWorld {
   worldId: string
   worldSeed: number
-  configHash: string
-  policyId: string
-  split: string
-  dataSource: DataSource
-  status: string
+  nWorkers: number
+  nCustomers: number
+  nTasks: number
+  windowDays: number
+  detourFactor: number
+  exposureTopN: number
+  baselinePolicyEpsilon: number
+  capacityEnabled: boolean
+  modelType: string
+  featureSet: string
+  featureNames: string[]
+}
+
+/** GET /api/workers — one observable worker row (demo/app.py WORKER_FIELDS). */
+export interface LiveWorker {
+  workerId: string
+  zoneId: string
+  serviceRadiusKm: number
+  declaredCategory: CategoryId | null
+  declaredSubskillTags: string[]
+  yearsExperience: number
+  declaredPrice: number | null
+  verificationFlag: boolean
+  bioText: string
+  joinedAt: string
+}
+
+/** GET /api/tasks — one observable task row plus its W(q) size (demo/app.py TASK_FIELDS). */
+export interface LiveTask {
+  taskId: string
+  customerId: string
+  zoneId: string
+  declaredCategory: CategoryId | null
+  freeText: string
+  urgency: Urgency
+  urgencyLevel: number
+  budget: number | null
+  postedAt: string
+  candidatePoolSize: number
 }

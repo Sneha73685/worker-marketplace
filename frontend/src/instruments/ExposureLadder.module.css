@@ -1,0 +1,130 @@
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.pair {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-7);
+  align-items: start;
+}
+
+.column {
+  min-width: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-paper);
+  overflow: hidden;
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-3);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.title {
+  font-size: var(--type-body-size);
+  font-weight: 600;
+}
+
+.sub {
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  color: var(--color-ink-soft);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 14px 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+}
+
+.rank,
+.worker {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  font-variant-numeric: tabular-nums;
+}
+
+.rank {
+  color: var(--color-ink-soft);
+}
+
+.worker {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aside {
+  font-size: var(--type-micro-size);
+  color: var(--color-ink-soft);
+  white-space: nowrap;
+}
+
+.prop {
+  font-family: var(--font-mono);
+  color: var(--color-uncertainty);
+}
+
+.boundary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px var(--space-3);
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  color: var(--color-ink-soft);
+}
+
+.boundary::before,
+.boundary::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--color-structural);
+}
+
+.empty {
+  padding: var(--space-4);
+  color: var(--color-ink-soft);
+}
+
+.connector {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.line {
+  stroke: var(--color-select);
+  stroke-width: 1.5;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: draw var(--dur-2) var(--ease-out) forwards;
+}
+
+@keyframes draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@container (max-width: 640px) {
+  .pair {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+  }
+}

@@ -122,6 +122,8 @@ function buildTask(raw: RawTask): RankingTask {
       b1,
       primary: null,
       primaryModelId: null,
+      shown: null,
+      worker: null,
     }
   })
 
@@ -132,7 +134,11 @@ function buildTask(raw: RawTask): RankingTask {
     urgency: raw.urgency,
     budget: raw.budget,
     candidates,
-    source: 'mock',
+    source: 'fixture',
+    topN: null,
+    liveTask: null,
+    worldId: null,
+    featureSet: null,
   }
 }
 

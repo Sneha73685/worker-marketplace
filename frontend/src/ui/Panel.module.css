@@ -1,0 +1,74 @@
+.panel {
+  min-width: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-paper);
+}
+
+.panel[data-emphasis='primary'] {
+  border-color: var(--color-border-strong);
+  background: var(--color-paper-raised);
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.titles {
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--type-prose-size);
+  line-height: 24px;
+  font-weight: 600;
+}
+
+.description {
+  margin-top: 2px;
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+  max-width: 80ch;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.body {
+  padding: var(--space-4);
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.body[data-flush='true'] {
+  padding: 0;
+}
+
+/* the table frame's own border would double the panel edge */
+.body[data-flush='true'] > * {
+  border: 0;
+  border-radius: 0;
+}
+
+@media (max-width: 599px) {
+  .header,
+  .body:not([data-flush='true']) {
+    padding-left: var(--space-3);
+    padding-right: var(--space-3);
+  }
+}

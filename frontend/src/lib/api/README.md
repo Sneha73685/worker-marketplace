@@ -1,16 +1,47 @@
 # `lib/api`
 
-This is the **only** boundary between UI code (`pages/`, `components/`) and
-data. Pages and components must call functions exported from here — they
-must never import files under `lib/mock-data/` directly.
+The **only** boundary between UI code (`stages/`, `ui/`, `instruments/`,
+`shell/`) and data. UI code imports from `lib/api` (the index) only —
+never from `lib/mock-data/` and never from a sibling module here.
 
-Today every function in this folder is mock-backed and synchronous: it
-returns data held in memory, shaped like the canonical schemas in
-`canonical-architecture.md` §5. There is no network call anywhere in this
-folder.
+## One envelope for live and fixture data
 
-When a real backend exists (`demo/app.py`, milestone M11), the functions
-in this folder — and only these functions — will change to call it. Their
-call sites in `pages/` and `components/` should not need to change shape
-beyond awaiting a promise. Until then, nothing here talks to a server, a
-file on disk, or any Python module.
+Every loader returns a `Resource<T>`:
+
+```ts
+{ data, source: 'live' | 'fixture' | 'unavailable', meta: { worldId?, seed?, endpoint?, note? }, status, error? }
+```
+
+- **Fixture loaders** (`fixtures.ts`, `loadFixtureRanking*`) resolve
+  synchronously and label where the fixture was authored.
+- **Live loaders** (`live.ts`, `loadLiveRankingTask`) call `demo/app.py`
+  through `resource.ts`'s `liveGet`. A failure becomes a failed Resource
+  carrying the backend's own message; **fixture data is never substituted
+  for live data.** Successful live reads are cached for the session (the
+  backend is read-only over one fixed world); failures are never cached.
+- `lib/hooks/useResource` renders both through one path, with
+  cancellation (AbortController per run) and `retry()`.
+
+## Live routes used (no others exist, none are added)
+
+| Route | Loader |
+|---|---|
+| `GET /health` | `loadHealth` |
+| `GET /api/world` | `loadLiveWorld` |
+| `GET /api/workers` | `loadLiveWorkers` |
+| `GET /api/tasks` | `loadLiveTasks` |
+| `GET /api/ranking/<task_id>` | `loadLiveRankingTask` |
+
+The base URL is `import.meta.env.VITE_DEMO_API_BASE` (see `frontend/.env`);
+it is never hard-coded in a module.
+
+## Fixtures
+
+`lib/mock-data/` holds the authored B0/B1 fixtures (each file's docstring
+states exactly what is real and what is illustrative), static copies of
+committed config (`zones.ts` ← `config/zones.yaml`, `taxonomy.ts`), the
+model lineage (`models.ts`, from the README) and the static,
+README-derived research record (`researchRecord.ts`). Pure derivations
+exported here (`computeExposureDiagnostics`, `computeFunnelDiagnostics`,
+…) only aggregate already-loaded records; they never re-derive a
+propensity or re-run a policy.

@@ -1,0 +1,68 @@
+.wrap {
+  overflow-x: auto;
+}
+
+.table {
+  width: 100%;
+  min-width: 560px;
+  border-collapse: collapse;
+  font-size: var(--type-body-size);
+}
+
+.caption {
+  caption-side: bottom;
+  text-align: left;
+  padding-top: var(--space-3);
+  font-size: var(--type-label-size);
+  color: var(--color-ink-soft);
+}
+
+.table th,
+.table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: var(--border-width) solid var(--color-border);
+  text-align: left;
+}
+
+.table thead th {
+  font-size: var(--type-label-size);
+  font-weight: 600;
+  color: var(--color-ink-soft);
+}
+
+.stage {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.barCol {
+  width: 40%;
+}
+
+.track {
+  display: block;
+  height: 14px;
+  background: var(--color-structural-soft);
+}
+
+.bar {
+  display: block;
+  height: 100%;
+  /* observed behavior under the logging policy — not a model: no signal color */
+  background: var(--color-ink-soft);
+}
+
+.num {
+  text-align: right !important;
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.num[data-largest='true'] {
+  color: var(--color-ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

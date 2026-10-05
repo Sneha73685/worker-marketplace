@@ -1,0 +1,68 @@
+.work {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+  align-items: start;
+}
+
+@media (min-width: 1200px) {
+  .work[data-has-inspector='true'] {
+    grid-template-columns: minmax(0, 1fr) var(--inspector-w);
+  }
+}
+
+@media (min-width: 1200px) {
+  .work[data-collapse-empty='true']:has(> aside[data-open='false']) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .work[data-collapse-empty='true'] > aside[data-open='false'] {
+    display: none;
+  }
+}
+
+/* laptop: the inspector pushes (never covers) the instrument while open */
+@media (min-width: 900px) and (max-width: 1199px) {
+  .work[data-has-inspector='true']:has(> aside[data-open='true']) {
+    grid-template-columns: minmax(0, 1fr) min(320px, 34vw);
+    gap: var(--space-4);
+  }
+}
+
+.instrument {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-width: 0;
+  max-width: var(--instrument-max);
+}
+
+.evidence {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--space-5);
+  align-items: start;
+}
+
+.evidence > * {
+  grid-column: span 12;
+  min-width: 0;
+}
+
+@media (min-width: 1200px) {
+  .span[data-cols='4'] {
+    grid-column: span 4;
+  }
+  .span[data-cols='5'] {
+    grid-column: span 5;
+  }
+  .span[data-cols='6'] {
+    grid-column: span 6;
+  }
+  .span[data-cols='7'] {
+    grid-column: span 7;
+  }
+  .span[data-cols='8'] {
+    grid-column: span 8;
+  }
+}

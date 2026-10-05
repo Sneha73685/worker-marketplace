@@ -1,0 +1,190 @@
+.frame {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-paper);
+  overflow: hidden;
+}
+
+.scroll {
+  overflow: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+}
+
+.caption {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-paper-raised);
+  border-bottom: var(--border-width) solid var(--color-border-strong);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 600;
+  color: var(--color-ink-soft);
+  text-align: left;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.th[data-align='num'],
+.td[data-align='num'] {
+  text-align: right;
+}
+
+.sortButton {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 24px;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+}
+
+/* Wrapping headers: the sort glyph sits under the name, costing no width. */
+.th[data-wrap='true'] .sortButton {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  text-align: right;
+}
+
+.th[data-align='num'] .sortButton {
+  flex-direction: row-reverse;
+}
+
+.sortButton:hover {
+  color: var(--color-ink);
+}
+
+.sortGlyph .up,
+.sortGlyph .down {
+  fill: var(--color-ink-faint);
+  opacity: 0.45;
+}
+
+.sortGlyph[data-dir='ascending'] .up,
+.sortGlyph[data-dir='descending'] .down {
+  fill: var(--color-ink);
+  opacity: 1;
+}
+
+.td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: var(--border-width) solid var(--color-border);
+  vertical-align: top;
+  font-weight: 400;
+  text-align: left;
+  color: var(--color-ink);
+}
+
+.td[data-mono='true'] {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.td[data-entity='true'] {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  white-space: nowrap;
+}
+
+.tr:last-child .td {
+  border-bottom: none;
+}
+
+.table[data-selectable='true'] .tr {
+  cursor: pointer;
+}
+
+.table[data-selectable='true'] .tr:hover .td {
+  background: var(--color-hover);
+}
+
+.tr[data-selected='true'] .td {
+  background: var(--color-select-soft);
+}
+
+.tr[data-selected='true'] .td:first-child {
+  box-shadow: inset 2px 0 0 var(--color-select);
+}
+
+.tr:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.tr[data-state='excluded'] .td,
+.tr[data-state='undefined'] .td {
+  color: var(--color-ink-soft);
+}
+
+.empty {
+  padding: var(--space-5) var(--space-3);
+  color: var(--color-ink-soft);
+}
+
+/* The entity column stays in view while a wide table scrolls sideways — at every width. */
+.th[data-entity='true'],
+.td[data-entity='true'] {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--color-paper);
+  box-shadow: 1px 0 0 var(--color-border);
+}
+
+.th[data-entity='true'] {
+  z-index: 3;
+  background: var(--color-paper-raised);
+}
+
+.table[data-selectable='true'] .tr:hover .td[data-entity='true'] {
+  background: var(--color-hover);
+}
+
+.tr[data-selected='true'] .td[data-entity='true'] {
+  background: var(--color-select-soft);
+}
+
+.th[data-wrap='true'] {
+  white-space: normal;
+  overflow-wrap: normal;
+  line-height: 16px;
+}
+
+.table[data-density='compact'] .td {
+  padding: var(--space-2);
+}
+
+.table[data-density='compact'] .th {
+  padding: var(--space-2) var(--space-1);
+}
+
+/* Selectable rows reach the row height token (44px on coarse pointers). */
+.table[data-selectable='true'] .td {
+  height: var(--row-h);
+}

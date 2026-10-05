@@ -16,8 +16,8 @@ body {
   background: var(--color-paper);
   color: var(--color-ink);
   font-family: var(--font-sans);
-  font-size: var(--text-md);
-  line-height: 1.55;
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -81,9 +81,10 @@ table {
   font-family: var(--font-mono);
 }
 
-/* Visible, consistent focus treatment everywhere — never removed, only ever restyled. */
+/* Visible, consistent focus treatment everywhere — never removed, only
+   ever restyled. Neutral --color-focus, never the signal accent. */
 :focus-visible {
-  outline: 2px solid var(--color-focus-ring);
+  outline: 2px solid var(--color-focus);
   outline-offset: 2px;
   border-radius: var(--radius-sm);
 }
@@ -98,9 +99,9 @@ table {
   border: var(--border-width) solid var(--color-border-strong);
   border-radius: var(--radius-sm);
   padding: var(--space-2) var(--space-3);
-  font-size: var(--text-sm);
+  font-size: var(--type-label-size);
   font-weight: 600;
-  transition: top var(--motion-duration-fast) var(--motion-ease);
+  transition: top var(--dur-1) var(--ease-out);
 }
 
 .skip-link:focus-visible {
@@ -120,8 +121,22 @@ table {
 }
 
 ::selection {
-  background: var(--color-signal-soft);
-  color: var(--color-signal-ink);
+  background: var(--color-select-soft);
+  color: var(--color-ink);
+}
+
+/* Uppercase mono is reserved for provenance keys (WORLD, SEED, SOURCE). */
+.prov-key {
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -133,4 +148,18 @@ table {
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+.context-link {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--color-ink-faint);
+  text-underline-offset: 3px;
+  white-space: nowrap;
+}
+
+.context-link:hover {
+  text-decoration-color: var(--color-ink);
 }

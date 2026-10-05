@@ -1,0 +1,61 @@
+.split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+}
+
+.runs {
+  min-width: 0;
+}
+
+/* ≥1200px: run log (7) beside the seed trace (5); the note spans both */
+@media (min-width: 1200px) {
+  .split {
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+    align-items: start;
+  }
+
+  .illustrative {
+    grid-column: 1 / -1;
+  }
+}
+
+.illustrative,
+.note {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+  max-width: 80ch;
+}
+
+.illustrative {
+  padding: var(--space-2) var(--space-3);
+  border-left: 2px solid var(--color-border-strong);
+}
+
+.manifest {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.lifecycle {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.lifecycle li {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  color: var(--color-ink-soft);
+}
+
+.lifecycle code {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  color: var(--color-ink);
+}

@@ -1,0 +1,100 @@
+.marker {
+  flex: none;
+  display: inline-block;
+  vertical-align: -1px;
+}
+
+.marker[data-kind='live'] {
+  color: var(--prov-live);
+}
+
+.marker[data-kind='fixture'] {
+  color: var(--prov-fixture);
+}
+
+.marker[data-kind='connecting'] {
+  color: var(--prov-none);
+}
+
+.marker[data-kind='unavailable'] {
+  color: var(--prov-none);
+}
+
+.chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-4);
+  padding: var(--space-1) var(--space-3);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-paper-sunken);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.chip[data-kind='live'] {
+  border-color: var(--prov-live);
+}
+
+.chip[data-kind='fixture'] {
+  border-style: dashed;
+}
+
+.chip[data-kind='connecting'] {
+  border-style: solid;
+  border-color: var(--color-border);
+}
+
+.chip[data-kind='connecting'] .kind {
+  color: var(--color-ink-soft);
+}
+
+.chip[data-kind='unavailable'] {
+  border-style: dotted;
+}
+
+.kind {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+.field {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.key {
+  color: var(--color-ink-faint);
+}
+
+.value {
+  font-family: var(--font-mono);
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.note {
+  font-family: var(--font-sans);
+  font-size: var(--type-micro-size);
+  color: var(--color-ink-soft);
+}
+
+.scope {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+  min-width: 0;
+  flex: 1 1 340px;
+}

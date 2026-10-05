@@ -1,0 +1,81 @@
+.figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.scroll {
+  overflow-x: auto;
+}
+
+.svg {
+  display: block;
+  max-width: none;
+}
+
+.grid {
+  stroke: var(--color-border);
+}
+
+.bar {
+  fill: var(--color-uncertainty);
+  fill-opacity: 0.55;
+}
+
+.base,
+.axis {
+  stroke: var(--color-structural);
+}
+
+.zero {
+  stroke: var(--color-ink-soft);
+  stroke-width: 1.5;
+}
+
+.zeroLabel {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink-soft);
+}
+
+.ci {
+  stroke: var(--color-uncertainty);
+  stroke-width: 2;
+}
+
+.ciLabel {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-uncertainty);
+}
+
+.point {
+  fill: var(--color-signal);
+  stroke: var(--color-paper-raised);
+  stroke-width: 2;
+}
+
+.tick {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  fill: var(--color-ink-faint);
+}
+
+.caption {
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  color: var(--color-ink);
+  max-width: 80ch;
+}
+
+.key,
+.nan {
+  color: var(--color-ink-soft);
+  font-size: var(--type-label-size);
+}
+
+.empty {
+  color: var(--color-ink-soft);
+}

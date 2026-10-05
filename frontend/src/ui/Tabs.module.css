@@ -1,0 +1,68 @@
+.tablist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0;
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.tab {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-height: var(--target-min);
+  padding: var(--space-2) var(--space-4);
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  color: var(--color-ink-soft);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  text-align: left;
+  transition:
+    color var(--dur-1) var(--ease-out),
+    border-color var(--dur-1) var(--ease-out),
+    background-color var(--dur-1) var(--ease-out);
+}
+
+.tab:hover {
+  color: var(--color-ink);
+  background: var(--color-hover);
+}
+
+.tab[aria-selected='true'] {
+  color: var(--color-ink);
+  border-bottom-color: var(--color-select);
+}
+
+.tablist[data-variant='cards'] {
+  border-bottom: none;
+  gap: var(--space-2);
+}
+
+.tablist[data-variant='cards'] .tab {
+  flex: 1 1 160px;
+  margin: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-3) var(--space-4);
+}
+
+.tablist[data-variant='cards'] .tab[aria-selected='true'] {
+  border-color: var(--color-select);
+  background: var(--color-select-soft);
+}
+
+.label {
+  white-space: nowrap;
+}
+
+.detail {
+  width: 100%;
+  font-weight: 400;
+  color: var(--color-ink-soft);
+}
+
+.panel:focus-visible {
+  outline-offset: 4px;
+}

@@ -1,0 +1,36 @@
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--target-min);
+  padding: 0 var(--space-3);
+  border: var(--border-width) solid var(--color-border-control);
+  border-radius: var(--radius-sm);
+  font-size: var(--type-label-size);
+  color: var(--color-ink-soft);
+}
+
+.toggle:hover {
+  color: var(--color-ink);
+  background: var(--color-hover);
+}
+
+.glyph {
+  flex: none;
+}
+
+@media (min-width: 900px) and (max-width: 1199px) {
+  .toggle {
+    width: 100%;
+    justify-content: center;
+    padding: 0;
+  }
+
+  .text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+  }
+}

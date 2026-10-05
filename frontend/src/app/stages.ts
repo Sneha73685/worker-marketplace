@@ -1,0 +1,132 @@
+import type { StageInfo } from '../lib/types'
+
+/**
+ * The single source of truth for the canonical research chain —
+ * World → Candidates → Ranking → Exposure → Behavior → Evaluation →
+ * Inference → Experiments — plus the Brief that indexes it. Rail, stepper,
+ * Brief's chain index and the router all read this list, so they can never
+ * drift apart (replaces app/navigation.ts and RESEARCH_FLOW_STAGES).
+ *
+ * `source` states what backs the stage TODAY: 'live' = demo/app.py routes;
+ * 'fixture' = authored fixtures behind lib/api (the backend is frozen and
+ * serves no exposure/behavior/evaluation/experiment data).
+ */
+export const BRIEF: StageInfo = {
+  id: 'brief',
+  index: '00',
+  label: 'Brief',
+  path: '/brief',
+  question: 'How does ranking based only on observable information reshape worker exposure when customer behavior is stochastic?',
+  instrument: 'The research chain as an index, with the primary recommender and the live world identity.',
+  source: 'mixed',
+  backendRef: 'README.md, GET /api/world',
+  legacyPaths: ['/overview'],
+}
+
+export const STAGES: StageInfo[] = [
+  {
+    id: 'world',
+    index: '01',
+    label: 'World',
+    path: '/world',
+    question: 'What does the live synthetic marketplace actually contain?',
+    instrument: 'World identity and the full observable worker population.',
+    source: 'live',
+    backendRef: 'GET /api/world, GET /api/workers',
+    legacyPaths: [],
+  },
+  {
+    id: 'candidates',
+    index: '02',
+    label: 'Candidates',
+    path: '/candidates',
+    question: 'Which workers are eligible for each task, using observable data only?',
+    instrument: 'Distribution of W(q) sizes across tasks, then one task’s eligible pool and its feature matrix.',
+    source: 'live',
+    backendRef: 'simulator/candidate_filter.py via GET /api/tasks, GET /api/ranking/<task_id>',
+    legacyPaths: [],
+    carries: { live: 'always' },
+  },
+  {
+    id: 'ranking',
+    index: '03',
+    label: 'Ranking',
+    path: '/ranking',
+    question: 'How does the primary recommender order a task’s pool, compared with the nearest-first baseline?',
+    instrument: 'M10HistoryLGBMRanker and B0 ladders with the top-N boundary, plus a rank-shift view of the whole pool.',
+    source: 'live',
+    backendRef: 'models/m10_history_lgbm_ranker.py, models/b0_nearest.py via GET /api/ranking/<task_id>',
+    legacyPaths: ['/ranking-lab'],
+    carries: { live: 'live-view', fixture: 'fixture-view' },
+  },
+  {
+    id: 'exposure',
+    index: '04',
+    label: 'Exposure',
+    path: '/exposure',
+    question: 'How did actual marketplace exposure diverge from what the model would have shown?',
+    instrument: 'Model ranking beside logged exposure, the shown × exposed partition, and logged propensities.',
+    source: 'fixture',
+    backendRef: 'simulator/exposure_policy.py, evaluation/exposure_metrics.py',
+    legacyPaths: ['/exposure-observatory'],
+    carries: { fixture: 'always' },
+  },
+  {
+    id: 'behavior',
+    index: '05',
+    label: 'Behavior',
+    path: '/behavior',
+    question: 'What happened after the marketplace exposed a worker?',
+    instrument: 'The observed funnel with step drop-off, and one exposed worker’s journey.',
+    source: 'fixture',
+    backendRef: 'simulator/behavior_model.py, evaluation/funnel_metrics.py',
+    legacyPaths: ['/behavior-lab'],
+    carries: { fixture: 'always' },
+  },
+  {
+    id: 'evaluation',
+    index: '06',
+    label: 'Evaluation',
+    path: '/evaluation',
+    question: 'Given behavior logged under the exposure policy, what can we estimate about a different target policy’s value?',
+    instrument: 'Support first, then IPS, SNIPS and DR on one shared estimate scale.',
+    source: 'fixture',
+    backendRef: 'evaluation/ips.py, evaluation/dr.py, evaluation/policy_evaluation.py',
+    legacyPaths: ['/policy-evaluation'],
+  },
+  {
+    id: 'inference',
+    index: '07',
+    label: 'Inference',
+    path: '/inference',
+    question: 'When two ranking policies appear to differ in estimated value, how stable is that difference?',
+    instrument: 'Paired task-level bootstrap distribution of Δ with its confidence interval.',
+    source: 'fixture',
+    backendRef: 'evaluation/significance.py',
+    legacyPaths: ['/statistical-inference'],
+  },
+  {
+    id: 'experiments',
+    index: '08',
+    label: 'Experiments',
+    path: '/experiments',
+    question: 'Do results hold across repeated runs, and can each run be reproduced exactly?',
+    instrument: 'Seed-first run log beside the seed → metric trace, with a reproducibility sheet per run.',
+    source: 'fixture',
+    backendRef: 'experiments/run_single.py, simulator/config_loader.py',
+    legacyPaths: ['/experiment-lab'],
+  },
+]
+
+export const ALL_STAGES: StageInfo[] = [BRIEF, ...STAGES]
+
+export function stageById(id: string): StageInfo {
+  const stage = ALL_STAGES.find((s) => s.id === id)
+  if (!stage) throw new Error(`Unknown stage ${id}`)
+  return stage
+}
+
+export function neighbours(id: string): { prev: StageInfo | null; next: StageInfo | null } {
+  const i = ALL_STAGES.findIndex((s) => s.id === id)
+  return { prev: i > 0 ? ALL_STAGES[i - 1] : null, next: i >= 0 && i < ALL_STAGES.length - 1 ? ALL_STAGES[i + 1] : null }
+}
