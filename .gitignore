@@ -43,3 +43,5 @@ config/model/*
 !config/model/b1_weights.yaml
 config/experiment/*
 !config/experiment/.gitkeep
+
+.claude/
