@@ -25,7 +25,7 @@ show a local error with Retry; every other control keeps working.
 | 03 | Ranking | `/ranking` | live (+ B0/B1 fixture tab) | M10HistoryLGBMRanker vs B0 ladders, rank shift |
 | 04 | Exposure | `/exposure` | live `/api/exposure/<id>` (+ B0/B1 fixture tab) | M10/B0 would-show ranking vs actual logged exposure, 2×2 partition |
 | 05 | Behavior | `/behavior` | live `/api/exposure/<id>` (+ B0/B1 fixture tab) | observed funnel with step drop-off, worker journey |
-| 06 | Evaluation | `/evaluation` | fixture, B0/B1 | support strip, IPS/SNIPS/DR on one scale |
+| 06 | Evaluation | `/evaluation` | live `/api/evaluation` (+ B0/B1 fixture tab) | M10/B0 rank-1 support, IPS/SNIPS on one scale (DR not computed live) |
 | 07 | Inference | `/inference` | fixture, B0/B1 | paired bootstrap distribution of Δ |
 | 08 | Experiments | `/experiments` | fixture, B0/B1 | seed-first run log, seed → metric small multiples |
 
@@ -36,9 +36,11 @@ Pre-redesign URLs (`/overview`, `/ranking-lab`, `/exposure-observatory`,
 Exposure and Behavior read the live world's actual logged baseline_v1
 exposure and observed outcomes (live tab, the default; the source tab is
 the `source` URL param), with the six-task B0/B1 fixture as an explicit
-secondary tab. The backend serves no evaluation, inference or experiment
-data, so those stages (and the fixture tabs) stay B0/B1 fixtures and each
-states once:
+secondary tab. Evaluation's live tab reads `/api/evaluation`: M10 and B0
+evaluated by the Python evaluator as deterministic rank-1 target policies
+(`model_top1_at_rank1`, IPS/SNIPS) over the live world's test split. The
+backend serves no inference or experiment data, so those stages (and the
+fixture tabs) stay B0/B1 fixtures and each states once:
 *“Primary recommender M10HistoryLGBMRanker is not evaluated on this
 fixture. Comparison shown: B0 vs B1.”*
 

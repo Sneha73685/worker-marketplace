@@ -822,3 +822,70 @@ export interface LiveExposureRecord {
   /** Ordered by M10 rank. */
   candidates: LiveExposureCandidate[]
 }
+
+// ---------------------------------------------------------------------------
+// Live Evaluation — GET /api/evaluation (demo/app.py). Every number is the
+// Python evaluator's own value (evaluation.policy_evaluation.evaluate_policy),
+// mapped field-for-field; the UI never recomputes one. A NaN from the
+// evaluator arrives as null and is mapped back to NaN, never 0.
+// ---------------------------------------------------------------------------
+
+export type LiveEvaluationModelId = 'm10' | 'b0'
+
+/** One test task's TaskIPSEstimate under one target policy, plus where
+ * baseline_v1 actually logged the model's top-1 pick
+ * (CandidateEvaluationRow.exposure_rank; null = not exposed). */
+export interface LiveEvaluationTask extends TaskIPSEstimate {
+  targetExposureRank: number | null
+}
+
+/** The pooled ExposureMetrics the evaluator computes alongside IPS/SNIPS:
+ * model-shown × exposed overlap and the logged propensity distribution of
+ * every exposed candidate (not just target actions). */
+export interface LiveExposureOverlap {
+  candidateCount: number
+  modelShownCount: number
+  exposedCount: number
+  modelShownAndExposedCount: number
+  exposedButNotModelShownCount: number
+  modelShownButUnexposedCount: number
+  propensityMin: number
+  propensityMax: number
+  propensityMean: number
+  propensityEffectiveSampleSize: number
+}
+
+export interface LiveEvaluationPolicy {
+  modelId: LiveEvaluationModelId
+  modelType: string
+  ips: IPSEstimate
+  snips: SNIPSEstimate
+  exposureOverlap: LiveExposureOverlap
+  tasks: LiveEvaluationTask[]
+}
+
+/** evaluation.funnel_metrics' pooled observed funnel — CANDIDATE-level
+ * (per exposed candidate), a different unit from IPS/SNIPS. */
+export interface LiveObservedFunnel {
+  taskCount: number
+  exposedCount: number
+  bookedCount: number
+  completedCount: number
+  completedRatingCount: number
+  bookingRateOverExposed: number
+  completionRateOverExposed: number
+  meanRating: number
+}
+
+export interface LiveEvaluation {
+  worldId: string
+  worldSeed: number
+  split: 'test'
+  population: { splitTaskCount: number; evaluatedTaskCount: number; emptyPoolTaskIds: string[] }
+  loggingPolicy: { policyId: string; epsilon: number; topN: number }
+  targetPolicy: { definition: 'model_top1_at_rank1'; modelRank: number; targetRank: number }
+  rewardKind: RewardKind
+  policies: Record<LiveEvaluationModelId, LiveEvaluationPolicy>
+  observedFunnel: LiveObservedFunnel
+  dr: { available: false; reason: string }
+}

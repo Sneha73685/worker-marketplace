@@ -22,7 +22,7 @@ Every loader returns a `Resource<T>`:
 - `lib/hooks/useResource` renders both through one path, with
   cancellation (AbortController per run) and `retry()`.
 
-## Live routes used (no others exist, none are added)
+## Live routes used (no others exist)
 
 | Route | Loader |
 |---|---|
@@ -32,6 +32,7 @@ Every loader returns a `Resource<T>`:
 | `GET /api/tasks` | `loadLiveTasks` |
 | `GET /api/ranking/<task_id>` | `loadLiveRankingTask` |
 | `GET /api/exposure/<task_id>` | `loadLiveExposureTask` (+ `liveExposureTask` / `liveBehaviorTask` reshape it into the Exposure/Behavior shapes) |
+| `GET /api/evaluation?reward=…` | `loadLiveEvaluation` (field mapping only — every IPS/SNIPS value is the Python evaluator's; no estimator arithmetic here) |
 
 The base URL is `import.meta.env.VITE_DEMO_API_BASE` (see `frontend/.env`);
 it is never hard-coded in a module.

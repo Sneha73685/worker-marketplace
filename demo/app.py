@@ -54,6 +54,15 @@ M8+ evaluation uses, observable inputs plus the world's own exposure RNG
 namespace) and verified equal to `interactions.parquet` before any request
 is served. It is never derived from M10's or B0's ranking.
 
+LIVE EVALUATION: `GET /api/evaluation?reward=booking|completion|rating`
+evaluates M10 and B0 as deterministic rank-1 target policies
+(`evaluation.ips.model_top1_at_rank1`) over the TEST split only, by calling
+`evaluation.policy_evaluation.evaluate_policy` (IPS + SNIPS, no reward model)
+on an `EvaluationInput` built from the same `_rank_task` rankings, the same
+reconstructed exposure, and the persisted interactions. It is computed lazily
+per reward kind and cached in `_EVALUATION` -- never inside `_build_context`.
+DR is deliberately not computed (see `DR_UNAVAILABLE_REASON`).
+
 READ-ONLY, OBSERVABLE-ONLY: every response below is built from
 `ObservableWorld`'s five observable tables (via `experiments.run_single.
 acquire_world`) plus each candidate's already-computed `FEATURE_SETS
@@ -69,6 +78,7 @@ this world's cache is always a hit under the current commit.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -77,10 +87,12 @@ import numpy as np
 import pandas as pd
 from flask import Flask, jsonify, request
 
-from evaluation.harness import RankingResult, rank_candidates
+from evaluation.harness import RankingResult, TaskRanking, build_evaluation_input, rank_candidates
+from evaluation.ips import RewardKind, model_top1_at_rank1
+from evaluation.policy_evaluation import evaluate_policy
 from experiments.m15_capacity_evaluation import CANONICAL_SEEDS, control_world_config
 from experiments.reward_training_data import build_reward_training_frame
-from experiments.run_multi import compute_world_actual_exposure
+from experiments.run_multi import _interactions_by_task, compute_world_actual_exposure
 from experiments.run_single import (
     ObservableWorld,
     acquire_world,
@@ -152,6 +164,12 @@ class DemoContext:
 
 
 _CONTEXT: DemoContext | None = None
+
+# reward_kind value -> serialized /api/evaluation body. Filled lazily, one
+# reward kind at a time, on that kind's first request -- never inside
+# `_build_context`, so an evaluation failure cannot take down /api/ranking or
+# /api/exposure. Cleared by `reset_context`.
+_EVALUATION: dict = {}
 
 
 def _verify_exposure_matches_interactions(actual_exposure: dict, interactions: pd.DataFrame) -> None:
@@ -238,6 +256,7 @@ def reset_context() -> None:
     called by any route."""
     global _CONTEXT
     _CONTEXT = None
+    _EVALUATION.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -413,9 +432,11 @@ def get_workers():
 @dataclass(frozen=True)
 class TaskRankings:
     """One task's W(q) feature frame scored and ranked by M10 and by B0 --
-    the single ranking path both /api/ranking and /api/exposure read from.
-    `*_shown` is each model's own top-N `shown_ranking` (what the model
-    WOULD show), never the logged exposure."""
+    the single ranking path /api/ranking, /api/exposure and /api/evaluation
+    all read from. `*_shown` is each model's own top-N `shown_ranking` (what
+    the model WOULD show), never the logged exposure. `*_task_ranking` is
+    `rank_candidates`' own `TaskRanking` for the task (None for an empty
+    W(q)), the object `build_evaluation_input` consumes."""
 
     feature_frame: pd.DataFrame
     top_n: int
@@ -423,6 +444,15 @@ class TaskRankings:
     primary_shown: set
     baseline_ranks: dict
     baseline_shown: set
+    primary_task_ranking: TaskRanking | None = None
+    baseline_task_ranking: TaskRanking | None = None
+
+
+def _single_task_ranking(ranking_result: RankingResult, task_id: str) -> TaskRanking:
+    for task_ranking in ranking_result.task_rankings:
+        if task_ranking.task_id == task_id:
+            return task_ranking
+    raise RuntimeError(f"rank_candidates produced no TaskRanking for non-empty task {task_id!r}")
 
 
 def _rank_task(context: DemoContext, task: pd.Series) -> TaskRankings:
@@ -451,6 +481,8 @@ def _rank_task(context: DemoContext, task: pd.Series) -> TaskRankings:
         primary_shown=_shown_worker_ids(primary_ranking, task_id),
         baseline_ranks=_rank_lookup(baseline_ranking, task_id),
         baseline_shown=_shown_worker_ids(baseline_ranking, task_id),
+        primary_task_ranking=_single_task_ranking(primary_ranking, task_id),
+        baseline_task_ranking=_single_task_ranking(baseline_ranking, task_id),
     )
 
 
@@ -589,6 +621,180 @@ def get_exposure(task_id: str):
         "task": _row_to_json(task[list(TASK_FIELDS)]),
         "candidates": candidates,
     })
+
+
+# ---------------------------------------------------------------------------
+# Live Evaluation -- GET /api/evaluation. Orchestration only: every number in
+# the response is copied from `evaluation.policy_evaluation.evaluate_policy`'s
+# own result objects; nothing here computes an estimate, a weight, a support
+# decision or a reward.
+# ---------------------------------------------------------------------------
+
+EVALUATION_SPLIT = "test"
+EVALUATION_TARGET_POLICY = "model_top1_at_rank1"
+REWARD_KINDS = {kind.value: kind for kind in RewardKind}
+
+DR_UNAVAILABLE_REASON = (
+    "Not computed for live evaluation. The existing DR outcome model (models/reward_booking.py, "
+    "a booking classifier over B1 features fit on exposure-selected train-split outcomes) is rank-blind: "
+    "it predicts booking for a worker exposed at whatever rank baseline_v1 chose, not booking at logged "
+    "rank 1, which is this estimand. DR's propensity-weighted residual correction is also unclipped. "
+    "So it is not used for this rank-1 estimand."
+)
+
+
+def _dataclass_json(value: Any, *, exclude: tuple = ()) -> Any:
+    """A frozen evaluator result (dataclass, possibly nested) as JSON-safe
+    plain values -- every field copied verbatim except the named `exclude`
+    fields at the top level. NaN/inf become null (`_json_safe_value`)."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            f.name: _dataclass_json(getattr(value, f.name))
+            for f in dataclasses.fields(value) if f.name not in exclude
+        }
+    return _json_safe_value(value)
+
+
+def _ips_json(ips) -> dict:
+    return _dataclass_json(ips, exclude=("task_estimates", "reward_kind"))
+
+
+def _task_records_json(evaluation_input, ips) -> list:
+    """One record per evaluated task: the `TaskIPSEstimate` fields plus the
+    target worker's own `CandidateEvaluationRow.exposure_rank` (where
+    baseline_v1 actually logged the model's pick; null if not exposed)."""
+    records = []
+    for task_record, task_estimate in zip(evaluation_input.task_records, ips.task_estimates):
+        if task_record.task_id != task_estimate.task_id:
+            raise RuntimeError("evaluation task_estimates are not aligned with evaluation_input.task_records")
+        action = task_estimate.target_action
+        target_row = (
+            next(c for c in task_record.candidates if c.worker_id == action.worker_id) if action is not None else None
+        )
+        records.append({
+            "task_id": task_estimate.task_id,
+            "target_worker_id": action.worker_id if action is not None else None,
+            "target_rank": action.target_rank if action is not None else None,
+            "target_exposure_rank": target_row.exposure_rank if target_row is not None else None,
+            "supported": task_estimate.supported,
+            "propensity": _json_safe_value(task_estimate.propensity),
+            "weight": _json_safe_value(task_estimate.weight),
+            "reward": _json_safe_value(task_estimate.reward),
+            "weighted_reward": _json_safe_value(task_estimate.weighted_reward),
+            "included_in_denominator": task_estimate.included_in_denominator,
+        })
+    return records
+
+
+def _exposure_overlap_json(exposure_metrics) -> dict:
+    # task_metrics is omitted: per-task entries carry the internal policy_id,
+    # and the pooled counts/rates/propensity diagnostics are the overlap view.
+    return _dataclass_json(exposure_metrics, exclude=("task_metrics",))
+
+
+def _observed_funnel_json(results: dict) -> dict:
+    """The observed funnel is model-independent (same W(q), same logged
+    exposure, same outcomes) except `model_shown_count`, which belongs to
+    each policy's `exposure_overlap`. Checked rather than assumed."""
+    bodies = []
+    for result in results.values():
+        funnel = result.observed_funnel
+        counts = _dataclass_json(funnel.counts, exclude=("model_shown_count",))
+        bodies.append({"task_count": funnel.task_count, "counts": counts, "rates": _dataclass_json(funnel.rates)})
+    if any(body != bodies[0] for body in bodies[1:]):
+        raise RuntimeError("observed funnel differs between target policies over the same logged data")
+    return bodies[0]
+
+
+def _build_live_evaluation(context: DemoContext, reward_kind: RewardKind) -> dict:
+    split_tasks = tasks_for_split(context.world, EVALUATION_SPLIT)
+    split_task_ids = list(split_tasks["task_id"])
+
+    # The exact ranking path /api/ranking and /api/exposure use, task by task.
+    task_rankings = {"m10": [], "b0": []}
+    empty_pool_task_ids = []
+    for _, task in split_tasks.iterrows():
+        rankings = _rank_task(context, task)
+        if rankings.primary_task_ranking is None:
+            empty_pool_task_ids.append(task["task_id"])
+            continue
+        task_rankings["m10"].append(rankings.primary_task_ranking)
+        task_rankings["b0"].append(rankings.baseline_task_ranking)
+
+    exposures = {task_id: context.actual_exposure[task_id] for task_id in split_task_ids}
+    # Reused (though underscore-private) rather than rebuilt from
+    # interaction_by_pair: it normalizes pandas' NaN booking_outcome back to
+    # None and groups rows into the {task_id: [interaction dict]} shape
+    # build_evaluation_input / the funnel validation expect.
+    interactions_by_task = _interactions_by_task(context.world.interactions, set(split_task_ids))
+
+    top_n = context.world_config["exposure_top_n"]
+    model_types = {"m10": DEMO_MODEL_TYPE, "b0": "b0"}
+    results, policies = {}, {}
+    for name, rankings in task_rankings.items():
+        ranking_result = RankingResult(
+            top_n=top_n, task_rankings=tuple(sorted(rankings, key=lambda r: r.task_id)),
+        )
+        evaluation_input = build_evaluation_input(ranking_result, exposures, interactions_by_task)
+        result = evaluate_policy(
+            evaluation_input,
+            target_policy=model_top1_at_rank1,
+            target_policy_name=name,
+            reward_kind=reward_kind,
+            reward_model=None,
+        )
+        results[name] = result
+        policies[name] = {
+            "model_type": model_types[name],
+            "target_policy_name": result.target_policy_name,
+            "task_count": result.task_count,
+            "ips": _ips_json(result.ips),
+            "snips": _ips_json(result.snips),
+            "exposure_overlap": _exposure_overlap_json(result.exposure_metrics),
+            "tasks": _task_records_json(evaluation_input, result.ips),
+        }
+
+    logging_policy_ids = sorted(set().union(*(r.logging_policy_ids for r in results.values())))
+    if len(logging_policy_ids) != 1:
+        raise RuntimeError(f"expected one logging policy over the evaluation split, found {logging_policy_ids}")
+
+    return {
+        "world_id": context.world.world_id,
+        "world_seed": DEMO_WORLD_SEED,
+        "split": EVALUATION_SPLIT,
+        "population": {
+            "split_task_count": len(split_task_ids),
+            "evaluated_task_count": len(split_task_ids) - len(empty_pool_task_ids),
+            "empty_pool_task_ids": empty_pool_task_ids,
+        },
+        "logging_policy": {
+            "logging_policy_id": logging_policy_ids[0],
+            "epsilon": context.world_config["baseline_policy_epsilon"],
+            "top_n": top_n,
+        },
+        "target_policy": {"definition": EVALUATION_TARGET_POLICY, "model_rank": 1, "target_rank": 1},
+        "reward_kind": reward_kind.value,
+        "policies": policies,
+        "observed_funnel": _observed_funnel_json(results),
+        "dr": {"available": False, "reason": DR_UNAVAILABLE_REASON},
+    }
+
+
+@app.get("/api/evaluation")
+def get_evaluation():
+    """Live policy evaluation of M10 and B0 as deterministic rank-1 target
+    policies (`model_top1_at_rank1`) over the TEST split's logged baseline_v1
+    data: IPS and SNIPS via `evaluate_policy`, unchanged. DR is not computed
+    (see DR_UNAVAILABLE_REASON). Computed on first request per reward kind,
+    then served from `_EVALUATION`."""
+    reward = request.args.get("reward", RewardKind.BOOKING.value)
+    if reward not in REWARD_KINDS:
+        raise MalformedRequest(f"reward, if given, must be one of {sorted(REWARD_KINDS)}, got {reward!r}")
+
+    context = get_context()
+    if reward not in _EVALUATION:
+        _EVALUATION[reward] = _build_live_evaluation(context, REWARD_KINDS[reward])
+    return jsonify(_EVALUATION[reward])
 
 
 if __name__ == "__main__":

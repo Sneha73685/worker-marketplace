@@ -8,9 +8,10 @@ import type { StageInfo } from '../lib/types'
  * drift apart (replaces app/navigation.ts and RESEARCH_FLOW_STAGES).
  *
  * `source` states what backs the stage TODAY: 'live' = demo/app.py routes
- * (Ranking, Exposure and Behavior also keep an explicit B0/B1 fixture tab);
+ * (Ranking, Exposure, Behavior and Evaluation also keep an explicit B0/B1
+ * fixture tab);
  * 'fixture' = authored fixtures behind lib/api (the backend serves no
- * evaluation/inference/experiment data).
+ * inference/experiment data).
  */
 export const BRIEF: StageInfo = {
   id: 'brief',
@@ -90,10 +91,11 @@ export const STAGES: StageInfo[] = [
     label: 'Evaluation',
     path: '/evaluation',
     question: 'Given behavior logged under the exposure policy, what can we estimate about a different target policy’s value?',
-    instrument: 'Support first, then IPS, SNIPS and DR on one shared estimate scale.',
-    source: 'fixture',
-    backendRef: 'evaluation/ips.py, evaluation/dr.py, evaluation/policy_evaluation.py',
+    instrument: 'Support for M10 and B0 first, then IPS and SNIPS on one shared estimate scale (DR is not computed live).',
+    source: 'live',
+    backendRef: 'evaluation/policy_evaluation.py (IPS/SNIPS, test split) via GET /api/evaluation; B0/B1 fixture tab',
     legacyPaths: ['/policy-evaluation'],
+    carries: { live: 'follow', fixture: 'follow', viewParam: 'source' },
   },
   {
     id: 'inference',

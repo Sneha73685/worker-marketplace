@@ -14,6 +14,7 @@ export { loadHealth, loadLiveWorld, loadLiveWorkers, loadLiveTasks } from './liv
 export { loadLiveRankingTask, loadFixtureRankingTaskList, loadFixtureRankingTask, B1_WEIGHTS } from './ranking'
 export { loadLiveExposureTask, liveExposureTask, liveBehaviorTask, LIVE_EXPOSURE_MODEL_OPTIONS } from './liveExposure'
 export type { LiveExposureModelId } from './liveExposure'
+export { loadLiveEvaluation, LIVE_EVALUATION_MODEL_OPTIONS } from './liveEvaluation'
 
 // fixture stages
 export {
