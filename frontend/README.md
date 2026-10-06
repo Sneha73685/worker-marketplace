@@ -26,7 +26,7 @@ show a local error with Retry; every other control keeps working.
 | 04 | Exposure | `/exposure` | live `/api/exposure/<id>` (+ B0/B1 fixture tab) | M10/B0 would-show ranking vs actual logged exposure, 2×2 partition |
 | 05 | Behavior | `/behavior` | live `/api/exposure/<id>` (+ B0/B1 fixture tab) | observed funnel with step drop-off, worker journey |
 | 06 | Evaluation | `/evaluation` | live `/api/evaluation` (+ B0/B1 fixture tab) | M10/B0 rank-1 support, IPS/SNIPS on one scale (DR not computed live) |
-| 07 | Inference | `/inference` | fixture, B0/B1 | paired bootstrap distribution of Δ |
+| 07 | Inference | `/inference` | live `/api/inference` (+ B0/B1 fixture tab) | M10/B0 support, paired bootstrap Δ = M10 − B0 with interval (live: no histogram; DR not compared) |
 | 08 | Experiments | `/experiments` | fixture, B0/B1 | seed-first run log, seed → metric small multiples |
 
 Pre-redesign URLs (`/overview`, `/ranking-lab`, `/exposure-observatory`,
@@ -38,8 +38,11 @@ exposure and observed outcomes (live tab, the default; the source tab is
 the `source` URL param), with the six-task B0/B1 fixture as an explicit
 secondary tab. Evaluation's live tab reads `/api/evaluation`: M10 and B0
 evaluated by the Python evaluator as deterministic rank-1 target policies
-(`model_top1_at_rank1`, IPS/SNIPS) over the live world's test split. The
-backend serves no inference or experiment data, so those stages (and the
+(`model_top1_at_rank1`, IPS/SNIPS) over the live world's test split.
+Inference's live tab reads `/api/inference`: the paired task-level bootstrap
+comparison M10 − B0 from `evaluation/significance.py`, shown as an estimate,
+interval and standard error with no histogram (the bootstrap resamples are
+not exposed). The backend serves no experiment data, so that stage (and the
 fixture tabs) stay B0/B1 fixtures and each states once:
 *“Primary recommender M10HistoryLGBMRanker is not evaluated on this
 fixture. Comparison shown: B0 vs B1.”*

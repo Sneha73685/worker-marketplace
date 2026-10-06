@@ -33,6 +33,7 @@ Every loader returns a `Resource<T>`:
 | `GET /api/ranking/<task_id>` | `loadLiveRankingTask` |
 | `GET /api/exposure/<task_id>` | `loadLiveExposureTask` (+ `liveExposureTask` / `liveBehaviorTask` reshape it into the Exposure/Behavior shapes) |
 | `GET /api/evaluation?reward=…` | `loadLiveEvaluation` (field mapping only — every IPS/SNIPS value is the Python evaluator's; no estimator arithmetic here) |
+| `GET /api/inference?reward=…` | `loadLiveInference` (field mapping only — every Δ, interval, SE and pairing value is evaluation/significance.py's; no bootstrap arithmetic or negation here). Both live readers share `liveShape.ts`'s validators |
 
 The base URL is `import.meta.env.VITE_DEMO_API_BASE` (see `frontend/.env`);
 it is never hard-coded in a module.

@@ -63,6 +63,12 @@ reconstructed exposure, and the persisted interactions. It is computed lazily
 per reward kind and cached in `_EVALUATION` -- never inside `_build_context`.
 DR is deliberately not computed (see `DR_UNAVAILABLE_REASON`).
 
+LIVE INFERENCE: `GET /api/inference?reward=…` pairs the same two results by
+task and calls `evaluation.significance.compare_ips` / `compare_snips`
+unchanged (their defaults: 2000 paired task resamples, seed 0, 95%), oriented
+M10 - B0. Bootstrap replicates are not exposed (SignificanceEstimate does not
+carry them), and DR is not compared. Cached separately in `_INFERENCE`.
+
 READ-ONLY, OBSERVABLE-ONLY: every response below is built from
 `ObservableWorld`'s five observable tables (via `experiments.run_single.
 acquire_world`) plus each candidate's already-computed `FEATURE_SETS
@@ -88,8 +94,9 @@ import pandas as pd
 from flask import Flask, jsonify, request
 
 from evaluation.harness import RankingResult, TaskRanking, build_evaluation_input, rank_candidates
-from evaluation.ips import RewardKind, model_top1_at_rank1
+from evaluation.ips import RewardKind, ips_task_contribution, model_top1_at_rank1, snips_task_terms
 from evaluation.policy_evaluation import evaluate_policy
+from evaluation.significance import _align_task_estimates, compare_ips, compare_snips
 from experiments.m15_capacity_evaluation import CANONICAL_SEEDS, control_world_config
 from experiments.reward_training_data import build_reward_training_frame
 from experiments.run_multi import _interactions_by_task, compute_world_actual_exposure
@@ -170,6 +177,10 @@ _CONTEXT: DemoContext | None = None
 # `_build_context`, so an evaluation failure cannot take down /api/ranking or
 # /api/exposure. Cleared by `reset_context`.
 _EVALUATION: dict = {}
+
+# reward_kind value -> serialized /api/inference body. Same lazy, per-reward,
+# never-cache-a-failure discipline as _EVALUATION; cleared by `reset_context`.
+_INFERENCE: dict = {}
 
 
 def _verify_exposure_matches_interactions(actual_exposure: dict, interactions: pd.DataFrame) -> None:
@@ -257,6 +268,7 @@ def reset_context() -> None:
     global _CONTEXT
     _CONTEXT = None
     _EVALUATION.clear()
+    _INFERENCE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -706,7 +718,20 @@ def _observed_funnel_json(results: dict) -> dict:
     return bodies[0]
 
 
-def _build_live_evaluation(context: DemoContext, reward_kind: RewardKind) -> dict:
+@dataclass(frozen=True)
+class LivePolicyResults:
+    """The test split's M10 and B0 `evaluate_policy` results for one reward
+    kind -- the single construction /api/evaluation and /api/inference both
+    read from. `inputs`/`results` are keyed "m10"/"b0"."""
+
+    split_task_ids: list
+    empty_pool_task_ids: list
+    inputs: dict
+    results: dict
+    logging_policy_id: str
+
+
+def _live_policy_results(context: DemoContext, reward_kind: RewardKind) -> LivePolicyResults:
     split_tasks = tasks_for_split(context.world, EVALUATION_SPLIT)
     split_task_ids = list(split_tasks["task_id"])
 
@@ -729,55 +754,174 @@ def _build_live_evaluation(context: DemoContext, reward_kind: RewardKind) -> dic
     interactions_by_task = _interactions_by_task(context.world.interactions, set(split_task_ids))
 
     top_n = context.world_config["exposure_top_n"]
-    model_types = {"m10": DEMO_MODEL_TYPE, "b0": "b0"}
-    results, policies = {}, {}
+    inputs, results = {}, {}
     for name, rankings in task_rankings.items():
         ranking_result = RankingResult(
             top_n=top_n, task_rankings=tuple(sorted(rankings, key=lambda r: r.task_id)),
         )
-        evaluation_input = build_evaluation_input(ranking_result, exposures, interactions_by_task)
-        result = evaluate_policy(
-            evaluation_input,
+        inputs[name] = build_evaluation_input(ranking_result, exposures, interactions_by_task)
+        results[name] = evaluate_policy(
+            inputs[name],
             target_policy=model_top1_at_rank1,
             target_policy_name=name,
             reward_kind=reward_kind,
             reward_model=None,
         )
-        results[name] = result
-        policies[name] = {
+
+    logging_policy_ids = sorted(set().union(*(r.logging_policy_ids for r in results.values())))
+    if len(logging_policy_ids) != 1:
+        raise RuntimeError(f"expected one logging policy over the evaluation split, found {logging_policy_ids}")
+
+    return LivePolicyResults(
+        split_task_ids=split_task_ids,
+        empty_pool_task_ids=empty_pool_task_ids,
+        inputs=inputs,
+        results=results,
+        logging_policy_id=logging_policy_ids[0],
+    )
+
+
+def _live_scope_json(context: DemoContext, live: LivePolicyResults) -> dict:
+    """The identity/scope fields /api/evaluation and /api/inference share."""
+    return {
+        "world_id": context.world.world_id,
+        "world_seed": DEMO_WORLD_SEED,
+        "split": EVALUATION_SPLIT,
+        "population": {
+            "split_task_count": len(live.split_task_ids),
+            "evaluated_task_count": len(live.split_task_ids) - len(live.empty_pool_task_ids),
+            "empty_pool_task_ids": live.empty_pool_task_ids,
+        },
+        "logging_policy": {
+            "logging_policy_id": live.logging_policy_id,
+            "epsilon": context.world_config["baseline_policy_epsilon"],
+            "top_n": context.world_config["exposure_top_n"],
+        },
+        "target_policy": {"definition": EVALUATION_TARGET_POLICY, "model_rank": 1, "target_rank": 1},
+    }
+
+
+def _build_live_evaluation(context: DemoContext, reward_kind: RewardKind) -> dict:
+    live = _live_policy_results(context, reward_kind)
+    model_types = {"m10": DEMO_MODEL_TYPE, "b0": "b0"}
+    policies = {
+        name: {
             "model_type": model_types[name],
             "target_policy_name": result.target_policy_name,
             "task_count": result.task_count,
             "ips": _ips_json(result.ips),
             "snips": _ips_json(result.snips),
             "exposure_overlap": _exposure_overlap_json(result.exposure_metrics),
-            "tasks": _task_records_json(evaluation_input, result.ips),
+            "tasks": _task_records_json(live.inputs[name], result.ips),
         }
-
-    logging_policy_ids = sorted(set().union(*(r.logging_policy_ids for r in results.values())))
-    if len(logging_policy_ids) != 1:
-        raise RuntimeError(f"expected one logging policy over the evaluation split, found {logging_policy_ids}")
-
+        for name, result in live.results.items()
+    }
     return {
-        "world_id": context.world.world_id,
-        "world_seed": DEMO_WORLD_SEED,
-        "split": EVALUATION_SPLIT,
-        "population": {
-            "split_task_count": len(split_task_ids),
-            "evaluated_task_count": len(split_task_ids) - len(empty_pool_task_ids),
-            "empty_pool_task_ids": empty_pool_task_ids,
-        },
-        "logging_policy": {
-            "logging_policy_id": logging_policy_ids[0],
-            "epsilon": context.world_config["baseline_policy_epsilon"],
-            "top_n": top_n,
-        },
-        "target_policy": {"definition": EVALUATION_TARGET_POLICY, "model_rank": 1, "target_rank": 1},
+        **_live_scope_json(context, live),
         "reward_kind": reward_kind.value,
         "policies": policies,
-        "observed_funnel": _observed_funnel_json(results),
+        "observed_funnel": _observed_funnel_json(live.results),
         "dr": {"available": False, "reason": DR_UNAVAILABLE_REASON},
     }
+
+
+INFERENCE_POLICY_A, INFERENCE_POLICY_B = "m10", "b0"
+
+
+def _ips_pair_rows(aligned: list) -> list:
+    """Per-task IPS pairing rows from `significance._align_task_estimates`'
+    own alignment and `ips_task_contribution` -- a task is included exactly
+    when both sides' contribution is defined (compare_ips' rule)."""
+    rows = []
+    for task_id, task_a, task_b in aligned:
+        a, b = ips_task_contribution(task_a), ips_task_contribution(task_b)
+        included = a is not None and b is not None
+        rows.append({
+            "task_id": task_id,
+            "a_contribution": _json_safe_value(a),
+            "b_contribution": _json_safe_value(b),
+            "difference": _json_safe_value(a - b) if included else None,
+            "included": included,
+            "a_supported": task_a.supported,
+            "b_supported": task_b.supported,
+            "a_reward_undefined": task_a.supported and task_a.reward is None,
+            "b_reward_undefined": task_b.supported and task_b.reward is None,
+        })
+    return rows
+
+
+def _snips_pair_rows(aligned: list) -> list:
+    """Per-task SNIPS (numerator, weight) pairs from `snips_task_terms` --
+    included exactly when both sides' terms are defined (compare_snips'
+    rule). No per-task SNIPS ratio exists, so none is emitted."""
+    rows = []
+    for task_id, task_a, task_b in aligned:
+        a, b = snips_task_terms(task_a), snips_task_terms(task_b)
+        included = a is not None and b is not None
+        rows.append({
+            "task_id": task_id,
+            "a_numerator": _json_safe_value(a[0]) if a is not None else None,
+            "a_weight": _json_safe_value(a[1]) if a is not None else None,
+            "b_numerator": _json_safe_value(b[0]) if b is not None else None,
+            "b_weight": _json_safe_value(b[1]) if b is not None else None,
+            "included": included,
+            "a_supported": task_a.supported,
+            "b_supported": task_b.supported,
+        })
+    return rows
+
+
+def _support_json(ips) -> dict:
+    return {
+        field: _json_safe_value(getattr(ips, field))
+        for field in (
+            "evaluated_count", "supported_count", "unsupported_count", "reward_undefined_count",
+            "effective_sample_size", "maximum_weight",
+        )
+    }
+
+
+def _build_live_inference(context: DemoContext, reward_kind: RewardKind) -> dict:
+    live = _live_policy_results(context, reward_kind)
+    result_a, result_b = live.results[INFERENCE_POLICY_A], live.results[INFERENCE_POLICY_B]
+    names = {"policy_a_name": INFERENCE_POLICY_A, "policy_b_name": INFERENCE_POLICY_B}
+    ips = compare_ips(result_a.ips, result_b.ips, **names)
+    snips = compare_snips(result_a.snips, result_b.snips, **names)
+    return {
+        **_live_scope_json(context, live),
+        "reward_kind": reward_kind.value,
+        "comparison": {"policy_a": INFERENCE_POLICY_A, "policy_b": INFERENCE_POLICY_B},
+        "support": {name: _support_json(result.ips) for name, result in live.results.items()},
+        "metrics": {
+            "ips": {
+                "significance": _dataclass_json(ips.significance),
+                "tasks": _ips_pair_rows(_align_task_estimates(result_a.ips.task_estimates, result_b.ips.task_estimates)),
+            },
+            "snips": {
+                "significance": _dataclass_json(snips.significance),
+                "tasks": _snips_pair_rows(_align_task_estimates(result_a.snips.task_estimates, result_b.snips.task_estimates)),
+            },
+        },
+        "dr": {"available": False, "reason": DR_UNAVAILABLE_REASON},
+        "replicates_available": False,
+    }
+
+
+@app.get("/api/inference")
+def get_inference():
+    """Paired, task-level bootstrap comparison M10 - B0 of the live rank-1
+    evaluation (test split), via `compare_ips` / `compare_snips` unchanged.
+    No histogram data: bootstrap replicates are not exposed. DR is not
+    compared. Computed on first request per reward kind, then served from
+    `_INFERENCE`."""
+    reward = request.args.get("reward", RewardKind.BOOKING.value)
+    if reward not in REWARD_KINDS:
+        raise MalformedRequest(f"reward, if given, must be one of {sorted(REWARD_KINDS)}, got {reward!r}")
+
+    context = get_context()
+    if reward not in _INFERENCE:
+        _INFERENCE[reward] = _build_live_inference(context, REWARD_KINDS[reward])
+    return jsonify(_INFERENCE[reward])
 
 
 @app.get("/api/evaluation")

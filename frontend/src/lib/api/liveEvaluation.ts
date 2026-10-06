@@ -1,5 +1,7 @@
 import { cachedLive, liveLoad } from './resource'
 import type { Resource } from './resource'
+import { mapLiveScope, shapeReader } from './liveShape'
+import type { Raw } from './liveShape'
 import type {
   IPSEstimate,
   LiveEvaluation,
@@ -30,53 +32,7 @@ export const LIVE_EVALUATION_MODEL_OPTIONS: { value: LiveEvaluationModelId; labe
   { value: 'b0', label: 'B0 — Nearest' },
 ]
 
-type Raw = Record<string, unknown>
-
-function fail(path: string, expected: string): never {
-  throw new Error(`GET /api/evaluation returned an unexpected shape: ${path} is not ${expected}.`)
-}
-
-function obj(raw: unknown, path: string): Raw {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) fail(path, 'an object')
-  return raw as Raw
-}
-
-function arr(raw: unknown, path: string): unknown[] {
-  if (!Array.isArray(raw)) fail(path, 'an array')
-  return raw
-}
-
-function str(raw: Raw, key: string, path: string): string {
-  if (typeof raw[key] !== 'string') fail(`${path}.${key}`, 'a string')
-  return raw[key] as string
-}
-
-function bool(raw: Raw, key: string, path: string): boolean {
-  if (typeof raw[key] !== 'boolean') fail(`${path}.${key}`, 'a boolean')
-  return raw[key] as boolean
-}
-
-/** A number the evaluator always defines (counts, sizes). */
-function int(raw: Raw, key: string, path: string): number {
-  if (typeof raw[key] !== 'number') fail(`${path}.${key}`, 'a number')
-  return raw[key] as number
-}
-
-/** A float the evaluator may leave undefined (NaN, served as null). */
-function num(raw: Raw, key: string, path: string): number {
-  const v = raw[key]
-  if (v === null) return Number.NaN
-  if (typeof v !== 'number') fail(`${path}.${key}`, 'a number or null')
-  return v
-}
-
-/** A per-task field that is genuinely absent (null), kept as null. */
-function opt(raw: Raw, key: string, path: string): number | null {
-  const v = raw[key]
-  if (v === null) return null
-  if (typeof v !== 'number') fail(`${path}.${key}`, 'a number or null')
-  return v
-}
+const { fail, obj, arr, str, bool, int, num, opt } = shapeReader('GET /api/evaluation')
 
 function mapTask(raw: unknown, path: string, policyId: string): LiveEvaluationTask {
   const t = obj(raw, path)
@@ -159,38 +115,17 @@ function mapFunnel(raw: unknown): LiveObservedFunnel {
 
 export function mapLiveEvaluation(raw: unknown, requested: RewardKind): LiveEvaluation {
   const r = obj(raw, 'response')
-  if (r.split !== 'test') fail('split', '"test"')
-  if (r.reward_kind !== requested) fail('reward_kind', `"${requested}"`)
-  const population = obj(r.population, 'population')
-  const logging = obj(r.logging_policy, 'logging_policy')
-  const target = obj(r.target_policy, 'target_policy')
-  if (target.definition !== 'model_top1_at_rank1') fail('target_policy.definition', '"model_top1_at_rank1"')
-  const dr = obj(r.dr, 'dr')
-  if (dr.available !== false) fail('dr.available', 'false (live DR is not computed)')
+  const scope = mapLiveScope(r, requested, { fail, obj, arr, str, bool, int, num, opt })
   const policies = obj(r.policies, 'policies')
-  const loggingPolicyId = str(logging, 'logging_policy_id', 'logging_policy')
+  const loggingPolicyId = scope.loggingPolicy.policyId
 
   return {
-    worldId: str(r, 'world_id', 'response'),
-    worldSeed: int(r, 'world_seed', 'response'),
-    split: 'test',
-    population: {
-      splitTaskCount: int(population, 'split_task_count', 'population'),
-      evaluatedTaskCount: int(population, 'evaluated_task_count', 'population'),
-      emptyPoolTaskIds: arr(population.empty_pool_task_ids, 'population.empty_pool_task_ids').map((id, i) => {
-        if (typeof id !== 'string') fail(`population.empty_pool_task_ids[${i}]`, 'a string')
-        return id
-      }),
-    },
-    loggingPolicy: { policyId: loggingPolicyId, epsilon: int(logging, 'epsilon', 'logging_policy'), topN: int(logging, 'top_n', 'logging_policy') },
-    targetPolicy: { definition: 'model_top1_at_rank1', modelRank: int(target, 'model_rank', 'target_policy'), targetRank: int(target, 'target_rank', 'target_policy') },
-    rewardKind: requested,
+    ...scope,
     policies: {
       m10: mapPolicy(policies.m10, 'm10', requested, loggingPolicyId),
       b0: mapPolicy(policies.b0, 'b0', requested, loggingPolicyId),
     },
     observedFunnel: mapFunnel(r.observed_funnel),
-    dr: { available: false, reason: str(dr, 'reason', 'dr') },
   }
 }
 

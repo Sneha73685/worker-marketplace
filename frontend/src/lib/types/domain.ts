@@ -889,3 +889,37 @@ export interface LiveEvaluation {
   observedFunnel: LiveObservedFunnel
   dr: { available: false; reason: string }
 }
+
+// ---------------------------------------------------------------------------
+// Live Inference — GET /api/inference (demo/app.py). The paired comparison
+// M10 − B0 computed by evaluation.significance.compare_ips / compare_snips,
+// mapped field-for-field into the existing comparison types. No bootstrap
+// replicates exist on this path (SignificanceEstimate does not carry them).
+// ---------------------------------------------------------------------------
+
+/** One target policy's own logged support, copied from its IPSEstimate. */
+export interface LiveInferenceSupport {
+  evaluatedCount: number
+  supportedCount: number
+  unsupportedCount: number
+  rewardUndefinedCount: number
+  effectiveSampleSize: number
+  maximumWeight: number
+}
+
+export interface LiveInference {
+  worldId: string
+  worldSeed: number
+  split: 'test'
+  population: { splitTaskCount: number; evaluatedTaskCount: number; emptyPoolTaskIds: string[] }
+  loggingPolicy: { policyId: string; epsilon: number; topN: number }
+  targetPolicy: { definition: 'model_top1_at_rank1'; modelRank: number; targetRank: number }
+  rewardKind: RewardKind
+  /** Always M10 − B0: policy A is M10, policy B is B0. */
+  comparison: { policyA: 'm10'; policyB: 'b0' }
+  support: Record<LiveEvaluationModelId, LiveInferenceSupport>
+  ips: { significance: SignificanceEstimate; tasks: TaskComparisonRow[] }
+  snips: { significance: SignificanceEstimate; tasks: SnipsTaskComparisonRow[] }
+  dr: { available: false; reason: string }
+  replicatesAvailable: false
+}

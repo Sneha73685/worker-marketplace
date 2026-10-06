@@ -8,10 +8,10 @@ import type { StageInfo } from '../lib/types'
  * drift apart (replaces app/navigation.ts and RESEARCH_FLOW_STAGES).
  *
  * `source` states what backs the stage TODAY: 'live' = demo/app.py routes
- * (Ranking, Exposure, Behavior and Evaluation also keep an explicit B0/B1
- * fixture tab);
+ * (Ranking, Exposure, Behavior, Evaluation and Inference also keep an
+ * explicit B0/B1 fixture tab);
  * 'fixture' = authored fixtures behind lib/api (the backend serves no
- * inference/experiment data).
+ * experiment data).
  */
 export const BRIEF: StageInfo = {
   id: 'brief',
@@ -103,10 +103,11 @@ export const STAGES: StageInfo[] = [
     label: 'Inference',
     path: '/inference',
     question: 'When two ranking policies appear to differ in estimated value, how stable is that difference?',
-    instrument: 'Paired task-level bootstrap distribution of Δ with its confidence interval.',
-    source: 'fixture',
-    backendRef: 'evaluation/significance.py',
+    instrument: 'Support behind M10 and B0, then the paired task-level bootstrap Δ = M10 − B0 with its interval (live: no histogram; fixture: bootstrap distribution).',
+    source: 'live',
+    backendRef: 'evaluation/significance.py (compare_ips/compare_snips, test split) via GET /api/inference; B0/B1 fixture tab',
     legacyPaths: ['/statistical-inference'],
+    carries: { live: 'follow', fixture: 'follow', viewParam: 'source' },
   },
   {
     id: 'experiments',
