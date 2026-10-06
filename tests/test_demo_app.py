@@ -393,3 +393,195 @@ def test_demo_world_directory_contents_unchanged_by_requests(client, a_task_with
 
     after = (_snapshot(cache_dir), _snapshot(observable_dir), _snapshot(ground_truth_dir))
     assert before == after, "demo requests must never modify world cache/observable/ground-truth files"
+
+
+# ---------------------------------------------------------------------------
+# 16. Split visibility (tasks + ranking)
+# ---------------------------------------------------------------------------
+
+SPLIT_NAMES = {"train", "val", "test"}
+
+
+def test_tasks_endpoint_reports_each_tasks_split(client, _context):
+    expected = dict(zip(_context.world.split_assignment["task_id"], _context.world.split_assignment["split_name"]))
+    tasks = client.get("/api/tasks").get_json()["tasks"]
+    for task in tasks:
+        assert task["split_name"] in SPLIT_NAMES
+        assert task["split_name"] == expected[task["task_id"]]
+
+
+def test_ranking_endpoint_reports_split(client, _context, a_task_with_candidates, an_empty_pool_task):
+    expected = dict(zip(_context.world.split_assignment["task_id"], _context.world.split_assignment["split_name"]))
+    for task_id in (a_task_with_candidates, an_empty_pool_task):
+        body = client.get(f"/api/ranking/{task_id}").get_json()
+        assert body["split_name"] == expected[task_id]
+
+
+# ---------------------------------------------------------------------------
+# 17. Live logged exposure + observed behavior (/api/exposure/<task_id>)
+# ---------------------------------------------------------------------------
+
+# Logged, OBSERVABLE interaction columns (data/observable/interactions.parquet)
+# that /api/exposure exists to serve. features/boundary.py forbids them as
+# FEATURE columns (they are outcome labels); they are not hidden state. Every
+# other HIDDEN_MARKERS name stays forbidden in this response.
+OBSERVED_INTERACTION_FIELDS = {"funnel_depth", "booking_outcome", "rating", "policy_id"}
+
+EXPOSURE_CANDIDATE_KEYS = {
+    "worker_id", "m10_rank", "m10_score", "m10_shown", "b0_rank", "b0_score", "b0_shown",
+    "exposed", "exposure_rank", "propensity", "funnel_depth", "booking_outcome", "rating",
+}
+
+
+def _tasks(client):
+    return client.get("/api/tasks").get_json()["tasks"]
+
+
+@pytest.fixture(scope="session")
+def an_empty_pool_task(client):
+    return next(t["task_id"] for t in _tasks(client) if t["candidate_pool_size"] == 0)
+
+
+@pytest.fixture(scope="session")
+def a_non_binding_task(client, _context):
+    """0 < |W(q)| <= top_n: the model's top-N contains the whole pool."""
+    top_n = _context.world_config["exposure_top_n"]
+    return next(t["task_id"] for t in _tasks(client) if 0 < t["candidate_pool_size"] <= top_n)
+
+
+def test_exposure_endpoint_response_shape(client, _context, a_task_with_candidates):
+    response = client.get(f"/api/exposure/{a_task_with_candidates}")
+    assert response.status_code == 200
+    body = response.get_json()
+    for key in ("task_id", "world_id", "split_name", "policy", "candidate_pool_size", "top_n_binds", "task", "candidates"):
+        assert key in body
+    assert body["task_id"] == a_task_with_candidates
+    assert body["world_id"] == _context.world.world_id
+    assert body["split_name"] in SPLIT_NAMES
+    assert body["task"]["task_id"] == a_task_with_candidates
+    for candidate in body["candidates"]:
+        assert set(candidate) == EXPOSURE_CANDIDATE_KEYS
+        if not candidate["exposed"]:
+            assert candidate["exposure_rank"] is None and candidate["propensity"] is None
+            assert candidate["funnel_depth"] is None and candidate["booking_outcome"] is None and candidate["rating"] is None
+
+
+def test_exposure_policy_metadata_matches_world_config(client, _context, a_task_with_candidates):
+    policy = client.get(f"/api/exposure/{a_task_with_candidates}").get_json()["policy"]
+    assert policy == {
+        "policy_id": "baseline_v1",
+        "epsilon": _context.world_config["baseline_policy_epsilon"],
+        "top_n": _context.world_config["exposure_top_n"],
+    }
+
+
+def test_exposure_pool_size_and_top_n_binds(client, _context, a_task_with_candidates, a_non_binding_task):
+    top_n = _context.world_config["exposure_top_n"]
+    for task_id, binds in ((a_task_with_candidates, True), (a_non_binding_task, False)):
+        body = client.get(f"/api/exposure/{task_id}").get_json()
+        ranking = client.get(f"/api/ranking/{task_id}").get_json()
+        assert body["candidate_pool_size"] == len(body["candidates"]) == ranking["candidate_pool_size"]
+        assert {c["worker_id"] for c in body["candidates"]} == {c["worker_id"] for c in ranking["candidates"]}
+        assert body["top_n_binds"] is binds
+        assert body["top_n_binds"] == (body["candidate_pool_size"] > top_n)
+
+
+def test_exposed_rows_match_persisted_interactions_exactly(client, _context):
+    """Across EVERY task: the exposed rows the endpoint serves are exactly
+    interactions.parquet -- same (task, worker), exposure_rank ==
+    rank_position, and the same observed funnel_depth/booking_outcome/rating."""
+    import math
+
+    def _norm(value):
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            return None
+        return value.item() if hasattr(value, "item") else value
+
+    persisted = {
+        (r["task_id"], r["worker_id"]): (int(r["rank_position"]), int(r["funnel_depth"]), _norm(r["booking_outcome"]), _norm(r["rating"]))
+        for r in _context.world.interactions.to_dict("records")
+    }
+    served = {}
+    for task in _tasks(client):
+        body = client.get(f"/api/exposure/{task['task_id']}").get_json()
+        for c in body["candidates"]:
+            if c["exposed"]:
+                served[(task["task_id"], c["worker_id"])] = (c["exposure_rank"], c["funnel_depth"], c["booking_outcome"], c["rating"])
+    assert served == persisted
+
+
+def test_exposure_propensity_matches_compute_rank_propensity(client, _context, a_task_with_candidates, a_non_binding_task):
+    from simulator.candidate_filter import compute_candidate_pool
+    from simulator.exposure_policy import compute_rank_propensity, deterministic_heuristic_ranking
+
+    epsilon = _context.world_config["baseline_policy_epsilon"]
+    for task_id in (a_task_with_candidates, a_non_binding_task):
+        task = _context.world.tasks.loc[_context.world.tasks["task_id"] == task_id].iloc[0]
+        pool = compute_candidate_pool(task, _context.world.workers, _context.taxonomy, _context.zone_centroid_map, _context.detour_factor)
+        heuristic = deterministic_heuristic_ranking(task, pool, _context.taxonomy, _context.zone_centroid_map, _context.detour_factor)
+        heuristic_rank = dict(zip(heuristic["worker_id"], heuristic["heuristic_rank"]))
+
+        body = client.get(f"/api/exposure/{task_id}").get_json()
+        exposed = [c for c in body["candidates"] if c["exposed"]]
+        assert exposed
+        for c in exposed:
+            expected = compute_rank_propensity(c["exposure_rank"], int(heuristic_rank[c["worker_id"]]), epsilon, len(pool))
+            assert c["propensity"] == pytest.approx(expected, abs=1e-12)
+
+
+def test_exposure_model_ranks_match_ranking_endpoint(client, _context, a_task_with_candidates, a_non_binding_task):
+    top_n = _context.world_config["exposure_top_n"]
+    for task_id in (a_task_with_candidates, a_non_binding_task):
+        ranking = {c["worker_id"]: c for c in client.get(f"/api/ranking/{task_id}").get_json()["candidates"]}
+        for c in client.get(f"/api/exposure/{task_id}").get_json()["candidates"]:
+            r = ranking[c["worker_id"]]
+            assert (c["m10_rank"], c["m10_score"], c["m10_shown"]) == (r["rank"], r["score"], r["shown"])
+            assert (c["b0_rank"], c["b0_score"]) == (r["baseline_b0_rank"], r["baseline_b0_score"])
+            assert c["b0_shown"] == (c["b0_rank"] <= top_n)
+
+
+def test_exposure_is_not_derived_from_the_model_ranking(client, a_task_with_candidates):
+    """Where the top-N binds, M10's would-show list and the logged exposure
+    must be allowed to disagree -- and in the demo world's largest pool they
+    do (a worker M10 would show was not exposed, or vice versa)."""
+    candidates = client.get(f"/api/exposure/{a_task_with_candidates}").get_json()["candidates"]
+    disagreements = [c for c in candidates if c["m10_shown"] != c["exposed"]]
+    assert disagreements, "logged exposure must not simply mirror M10's top-N"
+
+
+def test_exposure_empty_pool(client, _context, an_empty_pool_task):
+    response = client.get(f"/api/exposure/{an_empty_pool_task}")
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["candidate_pool_size"] == 0
+    assert body["candidates"] == []
+    assert body["top_n_binds"] is False
+    assert body["policy"]["top_n"] == _context.world_config["exposure_top_n"]
+
+
+def test_exposure_unknown_task_returns_404(client):
+    response = client.get("/api/exposure/definitely_not_a_real_task_id")
+    assert response.status_code == 404
+    assert response.get_json()["error"] == "task_not_found"
+
+
+def test_exposure_response_exposes_no_hidden_fields(client, a_task_with_candidates):
+    keys = _flatten_keys(client.get(f"/api/exposure/{a_task_with_candidates}").get_json())
+    leaked = keys & (HIDDEN_MARKERS - OBSERVED_INTERACTION_FIELDS)
+    assert not leaked, f"exposure response exposed forbidden/hidden field name(s): {leaked}"
+
+
+def test_exposure_is_reconstructed_once_per_context(_context):
+    assert set(_context.actual_exposure) == set(_context.world.tasks["task_id"])
+
+
+def test_exposure_requests_do_not_modify_world_files(client, a_task_with_candidates):
+    world_id = client.get("/api/world").get_json()["world_id"]
+    dirs = [REPO_ROOT / "data" / sub / world_id for sub in ("cache/worlds", "observable", "ground_truth")]
+
+    def _snapshot():
+        return [{p.name: p.stat().st_mtime for p in d.iterdir()} if d.exists() else {} for d in dirs]
+
+    before = _snapshot()
+    client.get(f"/api/exposure/{a_task_with_candidates}")
+    assert _snapshot() == before

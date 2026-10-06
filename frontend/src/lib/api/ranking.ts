@@ -2,7 +2,7 @@ import { B1_WEIGHTS, MOCK_RANKING_TASKS } from '../mock-data/ranking'
 import { cachedLive, fixtureResource, liveLoad } from './resource'
 import type { Resource } from './resource'
 import { mapLiveTask, mapLiveWorker } from './live'
-import type { RawTask, RawWorker } from './live'
+import type { RawNestedTask, RawWorker } from './live'
 import type { ModelRankResult, ObservableFeatures, RankingCandidate, RankingTask, RankingTaskSummary } from '../types'
 
 /**
@@ -74,11 +74,12 @@ interface LiveCandidate {
 interface LiveRankingResponse {
   task_id: string
   world_id: string
+  split_name: string | null
   model_type: string
   feature_set: string
   top_n: number
   candidate_pool_size: number
-  task: Omit<RawTask, 'candidate_pool_size'>
+  task: RawNestedTask
   candidates: LiveCandidate[]
 }
 
@@ -111,7 +112,7 @@ function mapLiveRanking(body: LiveRankingResponse): RankingTask {
       worker,
     }
   })
-  const liveTask = mapLiveTask(body.task, body.candidate_pool_size)
+  const liveTask = mapLiveTask(body.task, body.candidate_pool_size, body.split_name)
   return {
     taskId: body.task_id,
     zoneId: liveTask.zoneId,

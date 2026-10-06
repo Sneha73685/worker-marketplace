@@ -31,6 +31,7 @@ Every loader returns a `Resource<T>`:
 | `GET /api/workers` | `loadLiveWorkers` |
 | `GET /api/tasks` | `loadLiveTasks` |
 | `GET /api/ranking/<task_id>` | `loadLiveRankingTask` |
+| `GET /api/exposure/<task_id>` | `loadLiveExposureTask` (+ `liveExposureTask` / `liveBehaviorTask` reshape it into the Exposure/Behavior shapes) |
 
 The base URL is `import.meta.env.VITE_DEMO_API_BASE` (see `frontend/.env`);
 it is never hard-coded in a module.

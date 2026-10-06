@@ -13,10 +13,12 @@ export interface FixtureTaskState {
 }
 
 /**
- * Task context for the B0/B1 fixture stages (Exposure, Behavior).
- * URL first; otherwise the carried task. A carried task that is not one of
- * the six fixture tasks is written to the URL as-is and reported as a
- * mismatch with the nearest valid fixture choice — never silently swapped.
+ * Task context for the B0/B1 fixture tabs of Exposure and Behavior.
+ * URL first; otherwise the carried task if it is one of the six fixture
+ * tasks, else the first fixture task (the live tab owns live tasks, so
+ * choosing the fixture tab opens a fixture task rather than a mismatch).
+ * A URL task that is not one of the six is reported as a mismatch with the
+ * nearest valid fixture choice — never silently swapped.
  */
 export function useFixtureTask(urlTask: string | null, setTask: (taskId: string, replace: boolean) => void): FixtureTaskState {
   const carried = useStageContext()
@@ -25,8 +27,9 @@ export function useFixtureTask(urlTask: string | null, setTask: (taskId: string,
 
   useEffect(() => {
     if (urlTask) return
-    if (carried.task) setTask(carried.task.taskId, true)
-    else if (tasks[0]) setTask(tasks[0].taskId, true)
+    const carriedFixture = carried.task?.source === 'fixture' ? tasks.find((t) => t.taskId === carried.task!.taskId) : undefined
+    const next = carriedFixture ?? tasks[0]
+    if (next) setTask(next.taskId, true)
   }, [urlTask, carried.task, tasks, setTask])
 
   useEffect(() => {

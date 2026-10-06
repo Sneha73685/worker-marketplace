@@ -23,6 +23,7 @@ import type { Category, Zone } from '../../lib/types'
 import { isLiveRanked } from '../../lib/derive/ranking'
 import type { LiveRankedCandidate } from '../../lib/derive/ranking'
 import { FeatureVector } from '../shared/FeatureVector'
+import { topNNote } from '../shared/topNNote'
 import type { RankingDisplay } from './RankingStage'
 import styles from './Ranking.module.css'
 
@@ -53,7 +54,6 @@ export function LiveRanking({ taskId, listStatus, listError, onRetryList, select
   const candidates = (task?.candidates ?? []).filter(isLiveRanked)
   const selected = candidates.find((c) => c.workerId === selectedWorkerId) ?? null
   const topN = task?.topN ?? null
-  const shownCount = candidates.filter((c) => c.shown).length
 
   let body
   if (!taskId) {
@@ -142,7 +142,8 @@ export function LiveRanking({ taskId, listStatus, listError, onRetryList, select
           description={
             topN !== null ? (
               <>
-                Both models rank the same observable pool. The rule after rank {topN} is the <Term term="top-N" /> boundary the backend ranked with; {shownCount} workers are in M10’s shown ranking.
+                Both models rank the same observable pool. Each model’s <Term term="top-N" /> ({topN}) is what it would show — a counterfactual ranking, not the logged exposure (see Exposure).
+                {topNNote(candidates.length, topN) ? <> {topNNote(candidates.length, topN)}</> : null}
               </>
             ) : (
               'Both models rank the same observable pool.'
@@ -196,7 +197,7 @@ function LiveRankTable({ candidates, topN, selectedWorkerId, onSelect }: { candi
     { key: 'b0Rank', header: 'B0 rank', align: 'num', render: (c) => pad(c.b0.rank), sortValue: (c) => c.b0.rank },
     { key: 'b0Score', header: 'B0 score', align: 'num', render: (c) => fixed(c.b0.score), sortValue: (c) => c.b0.score },
     { key: 'shift', header: 'B0 − M10 rank', align: 'num', render: (c) => signed(c.b0.rank - c.primary.rank, 0), sortValue: (c) => c.b0.rank - c.primary.rank },
-    { key: 'shown', header: topN !== null ? `In M10 top ${topN}` : 'Shown', render: (c) => (c.shown ? 'yes' : 'no'), sortValue: (c) => (c.shown ? 1 : 0) },
+    { key: 'shown', header: topN !== null ? `M10 would show (top ${topN})` : 'M10 would show', render: (c) => (c.shown ? 'yes' : 'no'), sortValue: (c) => (c.shown ? 1 : 0) },
   ]
   return (
     <DataTable
@@ -222,7 +223,7 @@ function LiveWorkerDetail({ candidate, topN }: { candidate: LiveRankedCandidate;
   return (
     <>
       <ReadoutRow label="Ranks and scores">
-        <Readout label="M10 rank" value={pad(m10.rank)} tone="signal" detail={candidate.shown ? `inside top ${topN ?? 'N'} (shown)` : `outside top ${topN ?? 'N'}`} />
+        <Readout label="M10 rank" value={pad(m10.rank)} tone="signal" detail={candidate.shown ? `inside top ${topN ?? 'N'} (would show)` : `outside top ${topN ?? 'N'}`} />
         <Readout label="B0 rank" value={pad(candidate.b0.rank)} detail={shift === 0 ? 'same position as M10' : `B0 places it ${Math.abs(shift)} ${shift > 0 ? 'lower' : 'higher'} than M10`} />
         <Readout label="M10 score" value={fixed(m10.score)} detail="raw P(booking = 1)" />
         <Readout label="B0 score" value={fixed(candidate.b0.score)} detail="−distance_ratio" />

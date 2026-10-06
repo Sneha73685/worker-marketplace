@@ -1,4 +1,5 @@
 import { categoryLabel, zoneName } from '../../lib/derive'
+import { splitLabel } from '../../lib/format'
 import type { Category, LiveTask, RankingTaskSummary, Zone } from '../../lib/types'
 import type { PickerOption } from '../../ui/EntityPicker'
 
@@ -10,9 +11,9 @@ export function liveTaskOption(t: LiveTask, zones: Zone[], categories: Category[
   return {
     id: t.taskId,
     label: t.taskId,
-    meta: taskMeta(t, zones, categories),
+    meta: `${taskMeta(t, zones, categories)} · ${splitLabel(t.split)}`,
     aside: t.candidatePoolSize === 0 ? 'empty pool' : `${t.candidatePoolSize} candidates`,
-    keywords: `${t.declaredCategory ?? ''} ${t.zoneId}`,
+    keywords: `${t.declaredCategory ?? ''} ${t.zoneId} ${t.split ?? ''}`,
   }
 }
 

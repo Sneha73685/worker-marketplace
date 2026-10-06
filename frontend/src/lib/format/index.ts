@@ -33,6 +33,11 @@ export function dateTime(iso: string): string {
     : d.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
+/** A task's split as a reader-facing word (train / validation / test). */
+export function splitLabel(split: 'train' | 'val' | 'test' | null | undefined): string {
+  return split === 'val' ? 'validation' : (split ?? 'unknown split')
+}
+
 export function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`
 }

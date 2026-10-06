@@ -7,9 +7,10 @@ import type { StageInfo } from '../lib/types'
  * Brief's chain index and the router all read this list, so they can never
  * drift apart (replaces app/navigation.ts and RESEARCH_FLOW_STAGES).
  *
- * `source` states what backs the stage TODAY: 'live' = demo/app.py routes;
- * 'fixture' = authored fixtures behind lib/api (the backend is frozen and
- * serves no exposure/behavior/evaluation/experiment data).
+ * `source` states what backs the stage TODAY: 'live' = demo/app.py routes
+ * (Ranking, Exposure and Behavior also keep an explicit B0/B1 fixture tab);
+ * 'fixture' = authored fixtures behind lib/api (the backend serves no
+ * evaluation/inference/experiment data).
  */
 export const BRIEF: StageInfo = {
   id: 'brief',
@@ -65,11 +66,11 @@ export const STAGES: StageInfo[] = [
     label: 'Exposure',
     path: '/exposure',
     question: 'How did actual marketplace exposure diverge from what the model would have shown?',
-    instrument: 'Model ranking beside logged exposure, the shown × exposed partition, and logged propensities.',
-    source: 'fixture',
-    backendRef: 'simulator/exposure_policy.py, evaluation/exposure_metrics.py',
+    instrument: 'M10’s (or B0’s) would-show ranking beside the actual logged baseline_v1 exposure, the shown × exposed partition, and logged propensities.',
+    source: 'live',
+    backendRef: 'experiments/run_multi.py (logged baseline_v1 exposure) via GET /api/exposure/<task_id>; B0/B1 fixture tab',
     legacyPaths: ['/exposure-observatory'],
-    carries: { fixture: 'always' },
+    carries: { live: 'follow', fixture: 'follow', viewParam: 'source' },
   },
   {
     id: 'behavior',
@@ -78,10 +79,10 @@ export const STAGES: StageInfo[] = [
     path: '/behavior',
     question: 'What happened after the marketplace exposed a worker?',
     instrument: 'The observed funnel with step drop-off, and one exposed worker’s journey.',
-    source: 'fixture',
-    backendRef: 'simulator/behavior_model.py, evaluation/funnel_metrics.py',
+    source: 'live',
+    backendRef: 'interactions.parquet (observed outcomes) via GET /api/exposure/<task_id>; B0/B1 fixture tab',
     legacyPaths: ['/behavior-lab'],
-    carries: { fixture: 'always' },
+    carries: { live: 'follow', fixture: 'follow', viewParam: 'source' },
   },
   {
     id: 'evaluation',

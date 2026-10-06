@@ -12,6 +12,7 @@ import { useStageParams, optionalEnumParam, enumParam, stringParam } from '../..
 import { useStageContext } from '../../state/StageContext'
 import { fixtureTaskOption, liveTaskOption } from '../shared/taskOptions'
 import { liveProvenance } from '../../lib/derive/provenance'
+import { splitLabel } from '../../lib/format'
 import { useReference } from '../shared/useReference'
 import { LiveRanking } from './LiveRanking'
 import { FixtureRanking } from './FixtureRanking'
@@ -173,6 +174,7 @@ export function RankingStage() {
             {view === 'live' && selectedLive ? (
               <>
                 <ContextFact label="W(q)" value={selectedLive.candidatePoolSize} />
+                <ContextFact label="Split" value={splitLabel(selectedLive.split)} />
                 <ContextFact label="Urgency" value={`${selectedLive.urgency} (${selectedLive.urgencyLevel})`} />
               </>
             ) : null}

@@ -46,6 +46,14 @@ does for `model_type="m10_history_lgbm"`. No hyperparameter, feature, or
 scoring-convention decision is made here that `models/
 m10_history_lgbm_ranker.py` does not already make.
 
+LOGGED EXPOSURE: `GET /api/exposure/<task_id>` serves the world's own
+historical baseline_v1 exposure and the persisted observed outcomes. The
+exposure is reconstructed ONCE per context by `experiments.run_multi.
+compute_world_actual_exposure` (reused verbatim -- the same function every
+M8+ evaluation uses, observable inputs plus the world's own exposure RNG
+namespace) and verified equal to `interactions.parquet` before any request
+is served. It is never derived from M10's or B0's ranking.
+
 READ-ONLY, OBSERVABLE-ONLY: every response below is built from
 `ObservableWorld`'s five observable tables (via `experiments.run_single.
 acquire_world`) plus each candidate's already-computed `FEATURE_SETS
@@ -72,6 +80,7 @@ from flask import Flask, jsonify, request
 from evaluation.harness import RankingResult, rank_candidates
 from experiments.m15_capacity_evaluation import CANONICAL_SEEDS, control_world_config
 from experiments.reward_training_data import build_reward_training_frame
+from experiments.run_multi import compute_world_actual_exposure
 from experiments.run_single import (
     ObservableWorld,
     acquire_world,
@@ -131,9 +140,41 @@ class DemoContext:
     feature_names: tuple
     ranker: M10HistoryLGBMRanker
     baseline_ranker: B0Nearest
+    # task_id -> ActualExposure: the world's historical baseline_v1 exposure,
+    # reconstructed once by `experiments.run_multi.compute_world_actual_exposure`
+    # (never per request, never from a model's ranking) and checked against
+    # the persisted interactions in `_build_context`.
+    actual_exposure: dict
+    # (task_id, worker_id) -> that pair's persisted interactions.parquet row.
+    interaction_by_pair: dict
+    # task_id -> split_name, from the world's own split_assignment.
+    split_by_task: dict
 
 
 _CONTEXT: DemoContext | None = None
+
+
+def _verify_exposure_matches_interactions(actual_exposure: dict, interactions: pd.DataFrame) -> None:
+    """The reconstruction is only usable if it IS the logged event: every
+    (task_id, worker_id, rank_position) it produces must be exactly one
+    persisted interaction row, and vice versa (the same invariant
+    tests/test_run_multi.py checks on its own small world). Any mismatch
+    makes the demo unavailable rather than serving propensities paired with
+    the wrong outcomes."""
+    reconstructed = {
+        (task_id, worker_id, int(rank))
+        for task_id, exposure in actual_exposure.items()
+        for worker_id, rank in zip(exposure.exposure_records["worker_id"], exposure.exposure_records["rank_position"])
+    }
+    persisted = {
+        (task_id, worker_id, int(rank))
+        for task_id, worker_id, rank in zip(interactions["task_id"], interactions["worker_id"], interactions["rank_position"])
+    }
+    if reconstructed != persisted:
+        raise RuntimeError(
+            f"reconstructed exposure does not match persisted interactions "
+            f"({len(reconstructed - persisted)} reconstructed-only, {len(persisted - reconstructed)} persisted-only)"
+        )
 
 
 def _build_context() -> DemoContext:
@@ -156,6 +197,9 @@ def _build_context() -> DemoContext:
     ranker = M10HistoryLGBMRanker()
     ranker.fit(train_frame, groups, DEMO_MODEL_SEED)
 
+    actual_exposure = compute_world_actual_exposure(world, DEMO_WORLD_SEED, taxonomy, zones, world_config)
+    _verify_exposure_matches_interactions(actual_exposure, world.interactions)
+
     return DemoContext(
         world=world,
         world_config=world_config,
@@ -168,6 +212,11 @@ def _build_context() -> DemoContext:
         feature_names=tuple(FEATURE_SETS[feature_set]),
         ranker=ranker,
         baseline_ranker=B0Nearest(),
+        actual_exposure=actual_exposure,
+        interaction_by_pair={
+            (row["task_id"], row["worker_id"]): row for row in world.interactions.to_dict("records")
+        },
+        split_by_task=dict(zip(world.split_assignment["task_id"], world.split_assignment["split_name"])),
     )
 
 
@@ -348,6 +397,7 @@ def get_tasks():
     for _, task in tasks.iterrows():
         record = _row_to_json(task[list(TASK_FIELDS)])
         record["candidate_pool_size"] = _candidate_pool_size(context, task)
+        record["split_name"] = context.split_by_task.get(task["task_id"])
         records.append(record)
     return jsonify({"world_id": context.world.world_id, "count": len(records), "tasks": records})
 
@@ -360,6 +410,50 @@ def get_workers():
     return jsonify({"world_id": context.world.world_id, "count": len(records), "workers": records})
 
 
+@dataclass(frozen=True)
+class TaskRankings:
+    """One task's W(q) feature frame scored and ranked by M10 and by B0 --
+    the single ranking path both /api/ranking and /api/exposure read from.
+    `*_shown` is each model's own top-N `shown_ranking` (what the model
+    WOULD show), never the logged exposure."""
+
+    feature_frame: pd.DataFrame
+    top_n: int
+    primary_ranks: dict
+    primary_shown: set
+    baseline_ranks: dict
+    baseline_shown: set
+
+
+def _rank_task(context: DemoContext, task: pd.Series) -> TaskRankings:
+    feature_frame = build_task_feature_frame(
+        task, context.feature_set, context.world, context.taxonomy, context.zones,
+        context.zone_centroid_map, context.detour_factor, context.fitted_price_state,
+    )
+    top_n = context.world_config["exposure_top_n"]
+    if feature_frame.empty:
+        return TaskRankings(feature_frame, top_n, {}, set(), {}, set())
+
+    task_id = task["task_id"]
+
+    primary_frame = feature_frame[["task_id", "worker_id"]].copy()
+    primary_frame["score"] = np.asarray(context.ranker.score(feature_frame), dtype=float)
+    primary_ranking = rank_candidates(primary_frame, top_n)
+
+    baseline_frame = feature_frame[["task_id", "worker_id"]].copy()
+    baseline_frame["score"] = np.asarray(context.baseline_ranker.score(feature_frame), dtype=float)
+    baseline_ranking = rank_candidates(baseline_frame, top_n)
+
+    return TaskRankings(
+        feature_frame=feature_frame,
+        top_n=top_n,
+        primary_ranks=_rank_lookup(primary_ranking, task_id),
+        primary_shown=_shown_worker_ids(primary_ranking, task_id),
+        baseline_ranks=_rank_lookup(baseline_ranking, task_id),
+        baseline_shown=_shown_worker_ids(baseline_ranking, task_id),
+    )
+
+
 @app.get("/api/ranking/<task_id>")
 def get_ranking(task_id: str):
     if not task_id or not task_id.strip():
@@ -367,19 +461,17 @@ def get_ranking(task_id: str):
 
     context = get_context()
     task = _task_row(context, task_id)
-
-    feature_frame = build_task_feature_frame(
-        task, context.feature_set, context.world, context.taxonomy, context.zones,
-        context.zone_centroid_map, context.detour_factor, context.fitted_price_state,
-    )
-
-    top_n = context.world_config["exposure_top_n"]
+    rankings = _rank_task(context, task)
+    feature_frame = rankings.feature_frame
+    top_n = rankings.top_n
     task_json = _row_to_json(task[list(TASK_FIELDS)])
+    split_name = context.split_by_task.get(task_id)
 
     if feature_frame.empty:
         return jsonify({
             "task_id": task_id,
             "world_id": context.world.world_id,
+            "split_name": split_name,
             "model_type": DEMO_MODEL_TYPE,
             "feature_set": context.feature_set,
             "top_n": top_n,
@@ -388,34 +480,20 @@ def get_ranking(task_id: str):
             "candidates": [],
         })
 
-    primary_scores = context.ranker.score(feature_frame)
-    baseline_scores = context.baseline_ranker.score(feature_frame)
-
-    primary_frame = feature_frame[["task_id", "worker_id"]].copy()
-    primary_frame["score"] = np.asarray(primary_scores, dtype=float)
-    primary_ranking = rank_candidates(primary_frame, top_n)
-    primary_ranks = _rank_lookup(primary_ranking, task_id)
-    shown_worker_ids = _shown_worker_ids(primary_ranking, task_id)
-
-    baseline_frame = feature_frame[["task_id", "worker_id"]].copy()
-    baseline_frame["score"] = np.asarray(baseline_scores, dtype=float)
-    baseline_ranking = rank_candidates(baseline_frame, top_n)
-    baseline_ranks = _rank_lookup(baseline_ranking, task_id)
-
     workers_by_id = context.world.workers.set_index("worker_id")
 
     candidates = []
     for _, row in feature_frame.iterrows():
         worker_id = row["worker_id"]
-        primary = primary_ranks[worker_id]
-        baseline = baseline_ranks[worker_id]
+        primary = rankings.primary_ranks[worker_id]
+        baseline = rankings.baseline_ranks[worker_id]
         worker_row = workers_by_id.loc[worker_id]
 
         candidates.append({
             "worker_id": worker_id,
             "rank": primary.rank,
             "score": float(primary.score),
-            "shown": worker_id in shown_worker_ids,
+            "shown": worker_id in rankings.primary_shown,
             "baseline_b0_rank": baseline.rank,
             "baseline_b0_score": float(baseline.score),
             "features": {name: _json_safe_value(row[name]) for name in context.feature_names},
@@ -427,12 +505,88 @@ def get_ranking(task_id: str):
     return jsonify({
         "task_id": task_id,
         "world_id": context.world.world_id,
+        "split_name": split_name,
         "model_type": DEMO_MODEL_TYPE,
         "baseline_model_type": "b0",
         "feature_set": context.feature_set,
         "top_n": top_n,
         "candidate_pool_size": len(feature_frame),
         "task": task_json,
+        "candidates": candidates,
+    })
+
+
+def _observed_interaction(record: dict | None) -> dict:
+    """A persisted interactions.parquet row's three observed outcome fields,
+    JSON-safe; all three null when no row exists for the pair."""
+    if record is None:
+        return {"funnel_depth": None, "booking_outcome": None, "rating": None}
+    return {
+        "funnel_depth": _json_safe_value(record["funnel_depth"]),
+        "booking_outcome": _json_safe_value(record["booking_outcome"]),
+        "rating": _json_safe_value(record["rating"]),
+    }
+
+
+@app.get("/api/exposure/<task_id>")
+def get_exposure(task_id: str):
+    """One task's ACTUAL logged baseline_v1 exposure and observed outcomes,
+    beside the M10 and B0 rankings of the same W(q). `exposed`/
+    `exposure_rank`/`propensity` come only from the reconstructed
+    ActualExposure (verified equal to interactions.parquet at context build)
+    -- never from either model's ranking; `m10_shown`/`b0_shown` are what
+    each model WOULD show (its top-N), a counterfactual label."""
+    if not task_id or not task_id.strip():
+        raise MalformedRequest("task_id must be a non-empty string")
+
+    context = get_context()
+    task = _task_row(context, task_id)
+    rankings = _rank_task(context, task)
+    exposure = context.actual_exposure[task_id]
+    records = exposure.exposure_records
+
+    pool_worker_ids = [] if rankings.feature_frame.empty else list(rankings.feature_frame["worker_id"])
+    if not set(records["worker_id"]) <= set(pool_worker_ids):
+        raise RuntimeError(f"exposure for {task_id!r} names workers outside its candidate pool")
+
+    exposure_rank_by_worker = dict(zip(records["worker_id"], records["rank_position"]))
+    propensity_by_worker = dict(zip(records["worker_id"], records["propensity"]))
+
+    candidates = []
+    for worker_id in pool_worker_ids:
+        primary = rankings.primary_ranks[worker_id]
+        baseline = rankings.baseline_ranks[worker_id]
+        exposed = worker_id in exposure_rank_by_worker
+        candidates.append({
+            "worker_id": worker_id,
+            "m10_rank": primary.rank,
+            "m10_score": float(primary.score),
+            "m10_shown": worker_id in rankings.primary_shown,
+            "b0_rank": baseline.rank,
+            "b0_score": float(baseline.score),
+            "b0_shown": worker_id in rankings.baseline_shown,
+            "exposed": exposed,
+            "exposure_rank": int(exposure_rank_by_worker[worker_id]) if exposed else None,
+            "propensity": float(propensity_by_worker[worker_id]) if exposed else None,
+            **_observed_interaction(context.interaction_by_pair.get((task_id, worker_id)) if exposed else None),
+        })
+    candidates.sort(key=lambda c: c["m10_rank"])
+
+    top_n = rankings.top_n
+    return jsonify({
+        "task_id": task_id,
+        "world_id": context.world.world_id,
+        "split_name": context.split_by_task.get(task_id),
+        "model_type": DEMO_MODEL_TYPE,
+        "baseline_model_type": "b0",
+        "policy": {
+            "policy_id": exposure.policy_id,
+            "epsilon": context.world_config["baseline_policy_epsilon"],
+            "top_n": top_n,
+        },
+        "candidate_pool_size": len(candidates),
+        "top_n_binds": len(candidates) > top_n,
+        "task": _row_to_json(task[list(TASK_FIELDS)]),
         "candidates": candidates,
     })
 

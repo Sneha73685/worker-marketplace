@@ -23,8 +23,8 @@ show a local error with Retry; every other control keeps working.
 | 01 | World | `/world` | live `/api/world`, `/api/workers` | world identity, worker table |
 | 02 | Candidates | `/candidates` | live `/api/tasks`, `/api/ranking/<id>` | W(q) size distribution, pool × feature matrix |
 | 03 | Ranking | `/ranking` | live (+ B0/B1 fixture tab) | M10HistoryLGBMRanker vs B0 ladders, rank shift |
-| 04 | Exposure | `/exposure` | fixture, B0/B1 | model ranking vs logged exposure, 2×2 partition |
-| 05 | Behavior | `/behavior` | fixture, B0/B1 | funnel with step drop-off, worker journey |
+| 04 | Exposure | `/exposure` | live `/api/exposure/<id>` (+ B0/B1 fixture tab) | M10/B0 would-show ranking vs actual logged exposure, 2×2 partition |
+| 05 | Behavior | `/behavior` | live `/api/exposure/<id>` (+ B0/B1 fixture tab) | observed funnel with step drop-off, worker journey |
 | 06 | Evaluation | `/evaluation` | fixture, B0/B1 | support strip, IPS/SNIPS/DR on one scale |
 | 07 | Inference | `/inference` | fixture, B0/B1 | paired bootstrap distribution of Δ |
 | 08 | Experiments | `/experiments` | fixture, B0/B1 | seed-first run log, seed → metric small multiples |
@@ -33,8 +33,12 @@ Pre-redesign URLs (`/overview`, `/ranking-lab`, `/exposure-observatory`,
 `/behavior-lab`, `/policy-evaluation`, `/statistical-inference`,
 `/experiment-lab`) redirect, keeping their query string.
 
-The frozen backend serves no exposure, behavior, evaluation or experiment
-data, so those stages stay B0/B1 fixtures and each states once:
+Exposure and Behavior read the live world's actual logged baseline_v1
+exposure and observed outcomes (live tab, the default; the source tab is
+the `source` URL param), with the six-task B0/B1 fixture as an explicit
+secondary tab. The backend serves no evaluation, inference or experiment
+data, so those stages (and the fixture tabs) stay B0/B1 fixtures and each
+states once:
 *“Primary recommender M10HistoryLGBMRanker is not evaluated on this
 fixture. Comparison shown: B0 vs B1.”*
 
@@ -68,7 +72,11 @@ src/styles/       tokens.css (3-tier design tokens), global.css, breakpoints.ts
   filters …). If the carried task changed meanwhile and the stage accepts
   that source (`carries` in `app/stages.ts`), only `task` is replaced and
   `worker` cleared. A carried fixture task never switches Ranking into its
-  B0/B1 fixture view — that view is only ever an explicit choice.
+  B0/B1 fixture view — that view is only ever an explicit choice. Exposure
+  and Behavior follow the carried task's source instead: a live task carried
+  along the live chain reopens their Live tab even if Fixture was
+  remembered, and a fixture task chosen on a Fixture tab keeps the next one
+  on Fixture.
 - **Select here, read there.** Selection updates the sticky Inspector
   beside the instrument (≥1200px), a push drawer that narrows the
   instrument instead of covering it (900–1199px), inline (600–899px) or a

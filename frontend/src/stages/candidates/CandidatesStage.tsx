@@ -17,7 +17,7 @@ import { PoolSizeStrip } from '../../instruments/PoolSizeStrip'
 import { poolSizeCounts } from '../../instruments/helpers'
 import { useResource } from '../../lib/hooks/useResource'
 import { loadLiveRankingTask, loadLiveTasks, loadLiveWorld } from '../../lib/api'
-import { dateTime, fixed, rupees } from '../../lib/format'
+import { dateTime, fixed, rupees, splitLabel } from '../../lib/format'
 import { FEATURE_KEY_TO_NAME } from '../../lib/format/features'
 import type { FeatureKey } from '../../lib/format/features'
 import { formatFeatureValue } from '../../lib/format/features'
@@ -109,6 +109,7 @@ export function CandidatesStage() {
     { key: 'category', header: 'Declared category', render: (t) => categoryLabel(categories, t.declaredCategory) ?? <span className={styles.muted}>not declared</span>, sortValue: (t) => t.declaredCategory ?? '' },
     { key: 'zone', header: 'Zone', render: (t) => zoneName(zones, t.zoneId), sortValue: (t) => t.zoneId },
     { key: 'urgency', header: 'Urgency', render: (t) => t.urgency, sortValue: (t) => t.urgencyLevel },
+    { key: 'split', header: 'Split', render: (t) => splitLabel(t.split), sortValue: (t) => t.split ?? '' },
     { key: 'posted', header: 'Posted', mono: true, render: (t) => dateTime(t.postedAt), sortValue: (t) => t.postedAt },
   ]
 
@@ -176,6 +177,7 @@ export function CandidatesStage() {
           />
           <ContextGroup>
             {selectedTask ? <ContextFact label={<Term term="W(q)">|W(q)|</Term>} value={selectedTask.candidatePoolSize} /> : null}
+            {selectedTask ? <ContextFact label="Split" value={splitLabel(selectedTask.split)} /> : null}
             {params.task ? (
               <Link className="context-link" to={`/ranking?view=live&task=${encodeURIComponent(params.task)}${params.worker ? `&worker=${encodeURIComponent(params.worker)}` : ''}`}>
                 Rank this pool in Ranking →

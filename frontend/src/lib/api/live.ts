@@ -1,6 +1,6 @@
 import { cachedLive, liveLoad } from './resource'
 import type { Resource } from './resource'
-import type { CategoryId, LiveTask, LiveWorker, LiveWorld, Urgency } from '../types'
+import type { CategoryId, LiveTask, LiveWorker, LiveWorld, TaskSplit, Urgency } from '../types'
 
 /**
  * Live readers for demo/app.py's read-only routes that Ranking did not
@@ -103,9 +103,14 @@ interface RawTask {
   budget: number | null
   posted_at: string
   candidate_pool_size: number
+  split_name: string | null
 }
 
-export function mapLiveTask(t: Omit<RawTask, 'candidate_pool_size'> & { candidate_pool_size?: number }, poolSize?: number): LiveTask {
+/** A task row as nested inside /api/ranking and /api/exposure responses,
+ * which carry the pool size and split at the top level instead. */
+type RawNestedTask = Omit<RawTask, 'candidate_pool_size' | 'split_name'> & { candidate_pool_size?: number; split_name?: string | null }
+
+export function mapLiveTask(t: RawNestedTask, poolSize?: number, split?: string | null): LiveTask {
   return {
     taskId: t.task_id,
     customerId: t.customer_id,
@@ -117,10 +122,11 @@ export function mapLiveTask(t: Omit<RawTask, 'candidate_pool_size'> & { candidat
     budget: t.budget,
     postedAt: t.posted_at,
     candidatePoolSize: t.candidate_pool_size ?? poolSize ?? 0,
+    split: ((t.split_name ?? split) as TaskSplit | null | undefined) ?? null,
   }
 }
 
-export type { RawTask }
+export type { RawTask, RawNestedTask }
 
 /** GET /api/tasks — every task in the live demo world, posted_at order,
  * each with its real W(q) size (simulator.candidate_filter, observable-only). */

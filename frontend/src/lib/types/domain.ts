@@ -114,11 +114,16 @@ export interface StageInfo {
   /**
    * Which carried tasks may override this stage's remembered `task` param
    * when the reviewer returns to it. 'always' = any time; 'live-view' /
-   * 'fixture-view' = only while the stage's remembered `view` matches
-   * (Ranking: a fixture task never pushes Ranking into fixture mode).
+   * 'fixture-view' = only while the stage's remembered live/fixture param
+   * matches (Ranking: a fixture task never pushes Ranking into fixture
+   * mode). 'follow' = the carried task decides the live/fixture param
+   * (Exposure, Behavior: a live task carried along the live chain reopens
+   * the Live tab even if Fixture was remembered, and vice versa).
+   * `viewParam` names that param (default `view`; Exposure and Behavior use
+   * `source`, since their `view` is Per task / Pooled).
    * Omitted = the stage does not take the carried task.
    */
-  carries?: { live?: 'always' | 'live-view'; fixture?: 'always' | 'fixture-view' }
+  carries?: { live?: 'always' | 'live-view' | 'follow'; fixture?: 'always' | 'fixture-view' | 'follow'; viewParam?: string }
 }
 
 /**
@@ -151,6 +156,11 @@ export interface ObservableFeatures {
 }
 
 export type RankingModelId = 'b0' | 'b1'
+
+/** A model whose ranking an Exposure/Behavior view is read through: the
+ * fixture's B0/B1, or the live demo world's primary M10 (whose B0 is the
+ * live baseline). Exposure itself never depends on this choice. */
+export type ExposureModelId = RankingModelId | 'm10'
 
 /** One model's output for one candidate: its score and the rank that score produced. */
 export interface ModelRankResult {
@@ -251,7 +261,7 @@ export interface ExposureTask {
   declaredCategory: CategoryId | null
   urgency: Urgency
   budget: number | null
-  modelId: RankingModelId
+  modelId: ExposureModelId
   policy: ExposurePolicyConfig
   candidates: ExposureCandidate[]
 }
@@ -357,7 +367,7 @@ export interface BehaviorTask {
   declaredCategory: CategoryId | null
   urgency: Urgency
   budget: number | null
-  modelId: RankingModelId
+  modelId: ExposureModelId
   policy: ExposurePolicyConfig
   /** The exposed population only — Behavior Lab's population is
    * downstream of Exposure Observatory's, never a second exposure. */
@@ -776,4 +786,39 @@ export interface LiveTask {
   budget: number | null
   postedAt: string
   candidatePoolSize: number
+  /** The world's own split_assignment (train / val / test). M10 was fit on
+   * the train split's logged outcomes, so a train task is in-sample. */
+  split: TaskSplit | null
+}
+
+export type TaskSplit = 'train' | 'val' | 'test'
+
+/**
+ * One W(q) candidate from GET /api/exposure/<task_id>: both models' ranks
+ * (what each WOULD show — its top-N, a counterfactual), the ACTUAL logged
+ * baseline_v1 exposure, and the observed interaction. `exposureRank`,
+ * `propensity` and `interaction` are null exactly when not exposed.
+ */
+export interface LiveExposureCandidate {
+  workerId: string
+  m10: ModelRankResult & { shown: boolean }
+  b0: ModelRankResult & { shown: boolean }
+  exposed: boolean
+  exposureRank: number | null
+  propensity: number | null
+  interaction: ObservedInteraction | null
+}
+
+/** GET /api/exposure/<task_id> — one live task's logged exposure record. */
+export interface LiveExposureRecord {
+  taskId: string
+  worldId: string
+  split: TaskSplit | null
+  policy: ExposurePolicyConfig
+  candidatePoolSize: number
+  /** |W(q)| > top-N: the model's top-N list excludes part of the pool. */
+  topNBinds: boolean
+  task: LiveTask
+  /** Ordered by M10 rank. */
+  candidates: LiveExposureCandidate[]
 }

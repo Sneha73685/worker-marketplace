@@ -12,6 +12,8 @@ export { DEMO_API_BASE } from './resource'
 // live — demo/app.py
 export { loadHealth, loadLiveWorld, loadLiveWorkers, loadLiveTasks } from './live'
 export { loadLiveRankingTask, loadFixtureRankingTaskList, loadFixtureRankingTask, B1_WEIGHTS } from './ranking'
+export { loadLiveExposureTask, liveExposureTask, liveBehaviorTask, LIVE_EXPOSURE_MODEL_OPTIONS } from './liveExposure'
+export type { LiveExposureModelId } from './liveExposure'
 
 // fixture stages
 export {
