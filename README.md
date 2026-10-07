@@ -236,13 +236,19 @@ The demo is a thin, read-only presentation layer over the existing
 pipeline — it computes nothing that isn't already implemented and tested
 elsewhere in this repository.
 
-**Backend:**
+Run the backend and the frontend in two terminals, backend first.
+
+**Backend (Flask):**
 
 ```bash
+source .venv/bin/activate
 python -m demo.app
 ```
 
-Serves at `http://localhost:8000`. The backend loads one fixed,
+Serves at `http://localhost:8000`. `demo/app.py` is a Flask app run by
+Flask's own development server (`app.run(port=8000)`); it is not an ASGI
+app, so `uvicorn` is neither a dependency nor a valid way to start it. It
+needs no environment variables. The backend loads one fixed,
 already-cached demo world (`world_seed=301`, one of the project's own
 canonical seeds), fits `M10HistoryLGBMRanker` once at first request, and
 serves everything else read-only from that in-memory context. It never
@@ -258,7 +264,15 @@ GET /api/world
 GET /api/tasks
 GET /api/workers
 GET /api/ranking/<task_id>
+GET /api/exposure/<task_id>
+GET /api/evaluation?reward=booking|completion|rating
+GET /api/inference?reward=booking|completion|rating
 ```
+
+`/api/evaluation` evaluates M10 and B0 as deterministic rank-1 target
+policies with IPS and SNIPS over the test split; `/api/inference` is the
+paired task-level bootstrap comparison M10 − B0 of that evaluation. Neither
+computes DR.
 
 **Frontend (The Signal Deck):**
 
@@ -268,27 +282,34 @@ npm install
 npm run dev
 ```
 
-Serves at `http://localhost:5173`.
+Serves at `http://localhost:5173`, and reads the backend at the URL in
+`VITE_DEMO_API_BASE` (`frontend/.env`, default `http://localhost:8000`).
 
-`frontend/` is a React 19 + TypeScript + Vite research console — a visual
-instrument panel for inspecting the pipeline, not a second backend. The
-**Ranking Lab** screen is wired to the live backend above
-(`lib/api/ranking.ts`'s `getLiveRankingTaskList`/`getLiveRankingTask`,
-`GET /api/tasks` and `GET /api/ranking/<task_id>`): it displays real
-`M10HistoryLGBMRanker` scores and rankings, alongside the same real `B0`
-baseline computed over the identical feature frame.
+`frontend/` is a React 19 + TypeScript + Vite research workbench — a visual
+instrument panel for inspecting the pipeline, not a second backend. It is
+organized as the research chain, one route per stage; `/` redirects to
+`/brief`:
 
-The Signal Deck's other screens (World, Exposure Observatory, Behavior Lab,
-Policy Evaluation, Statistical Inference, Experiment Lab) remain
-fixture-backed — they read from `lib/mock-data/` via `lib/api/`, not from
-the live backend. Every fixture was authored to mirror the real backend
-semantics (several were verified against the real, unmodified
-`evaluation` functions during development), and screens showing fixture
-data mark it with a "Mock data" badge. This is the current, accurate state
-of the architecture, not a limitation to be silently worked around — the
-`lib/api/` boundary (`frontend/src/lib/api/README.md`) is the one place
-that changes when a screen is wired to a live endpoint, as Ranking Lab
-already was.
+| # | Stage | Route | Data |
+|---|---|---|---|
+| 00 | Brief | `/brief` | live `/api/world` + static README-derived lineage |
+| 01 | World | `/world` | live |
+| 02 | Candidates | `/candidates` | live |
+| 03 | Ranking | `/ranking` | live, with a B0/B1 Fixture tab |
+| 04 | Exposure | `/exposure` | live, with a B0/B1 Fixture tab |
+| 05 | Behavior | `/behavior` | live, with a B0/B1 Fixture tab |
+| 06 | Evaluation | `/evaluation` | live, with a B0/B1 Fixture tab |
+| 07 | Inference | `/inference` | live, with a B0/B1 Fixture tab |
+| 08 | Experiments | `/experiments` | fixture only |
+
+Live stages show the real `M10HistoryLGBMRanker` beside the real `B0`
+baseline from the backend above; Live is each stage's default tab. The
+Fixture tabs and the Experiments stage read authored B0/B1 fixtures through
+`frontend/src/lib/api/` instead — the backend serves no experiment data —
+and every panel states which source it shows (LIVE / FIXTURE). With the
+backend down, live panels show a local error with Retry rather than
+falling back to fixtures. `frontend/README.md` has the per-stage detail and
+the legacy-URL redirects.
 
 ## Testing
 
@@ -304,8 +325,7 @@ Validated state at the time of this release:
   intentionally export both a component and shared constants; not errors,
   not regressions introduced by this release.
 - **Live backend smoke test passing** — `demo/app.py` serving real
-  `/api/world`, `/api/tasks`, `/api/workers`, `/api/ranking/<task_id>`
-  responses against the frontend's live Ranking Lab wiring.
+  responses on every endpoint above to the frontend's live stages.
 
 These are the counts as of this release; treat them as the validation
 snapshot at release time, not a hard-coded invariant — they will change as
@@ -379,7 +399,7 @@ worker-marketplace/
 ├── runs/                       # persisted run artifacts from executed experiments
 ├── demo/                       # read-only Flask adapter over the pipeline (M11) — python -m demo.app
 ├── tests/                      # pytest suite (71 files, 1991 tests)
-└── frontend/                   # The Signal Deck — research console; Ranking Lab live, other screens fixture-backed
+└── frontend/                   # The Signal Deck — research workbench; stages 01–07 live, Experiments fixture-backed
 ```
 
 ## Design language, briefly
@@ -393,9 +413,8 @@ never reused decoratively — signal (model/target policy), uncertainty
 (confidence intervals/bootstrap/propensity), bias (exposure divergence/
 selection effects) — plus a structural color for axes/gridlines and an
 error color for actual errors only. The full design system lives in
-`frontend/src/styles/tokens.css` and the component READMEs under
-`frontend/src/components/`; this section is a pointer, not a
-specification.
+`frontend/src/styles/tokens.css` and `frontend/README.md`; this section is
+a pointer, not a specification.
 
 ## Project status
 
@@ -412,9 +431,10 @@ This is a completed implementation cycle, not an ongoing product build:
 - The worker-capacity investigation (M17–M23) and exposure-bias
   characterization (M24) are both complete and closed; no structural
   implementation blocker remains open from either.
-- The demo backend and The Signal Deck's Ranking Lab are wired together
-  and verified against a live data contract; the rest of the Signal Deck's
-  screens are honestly fixture-backed, not silently presented as live.
+- The demo backend and The Signal Deck's World, Candidates, Ranking,
+  Exposure, Behavior, Evaluation and Inference stages are wired together
+  and verified against a live data contract; Experiments and the explicit
+  Fixture tabs are honestly fixture-backed, not silently presented as live.
 - 1991/1991 Python tests and the 7/7 leakage suite pass, alongside a
   passing TypeScript/Vite frontend build.
 
