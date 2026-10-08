@@ -237,7 +237,7 @@
 .model {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: var(--space-2);
   padding: var(--space-3) var(--space-4);
   border: var(--border-width) solid var(--color-border);
   border-radius: var(--radius-md);
@@ -266,6 +266,13 @@
   color: var(--color-ink-soft);
 }
 
+.modelMeta {
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  color: var(--color-ink-faint);
+}
+
+.modelMeta strong,
 .modelText strong {
   font-weight: 600;
   color: var(--color-ink);
@@ -400,7 +407,10 @@
   color: var(--color-ink-faint);
 }
 
-.signals {
+/* "Why this recommendation?" — the boundary between the customer layer
+   above and the collapsed research layer (Model details) */
+.why {
+  margin-top: auto;
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -408,7 +418,85 @@
   border-top: var(--border-width) solid var(--color-border);
 }
 
+.whyTitle {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 600;
+}
+
+.whyText {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-soft);
+}
+
+/* collapsible research layer (Details.tsx) — same language as ui/Disclosure */
+.details {
+  min-width: 0;
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.detailsSummary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--target-min);
+  padding: var(--space-1) var(--space-3);
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 600;
+  border-radius: var(--radius-md);
+  transition: background-color var(--dur-1) var(--ease-out);
+}
+
+.detailsSummary::-webkit-details-marker {
+  display: none;
+}
+
+.detailsSummary:hover {
+  background: var(--color-hover);
+}
+
+.detailsChevron {
+  flex: none;
+  transition: transform var(--dur-1) var(--ease-out);
+}
+
+.details[open] > .detailsSummary .detailsChevron {
+  transform: rotate(90deg);
+}
+
+.details[open] > .detailsSummary {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  border-bottom: var(--border-width) solid var(--color-border);
+}
+
+.detailsBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  min-width: 0;
+}
+
+/* the nine-input list inside a card: feature names (up to
+   contact_booking_conversion) need more than KeyValueList's 40% key column */
+.inputs dl > div {
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+}
+
+.detailsNote {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--color-ink-faint);
+}
+
 .signalsTitle {
+  margin: 0;
   font-size: var(--type-label-size);
   line-height: var(--type-label-lh);
   font-weight: 600;
@@ -447,14 +535,11 @@
 }
 
 .cardFoot {
-  margin-top: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2) var(--space-4);
-  padding-top: var(--space-3);
-  border-top: var(--border-width) solid var(--color-border);
 }
 
 .scoreLine {
