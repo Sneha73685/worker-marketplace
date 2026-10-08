@@ -1,0 +1,37 @@
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-6);
+  padding-top: calc(var(--space-3) + env(safe-area-inset-top, 0px));
+  border-bottom: var(--border-width) solid var(--color-border);
+  background: var(--color-paper);
+}
+
+.brand {
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  font-weight: 600;
+  color: var(--color-ink);
+  text-decoration: none;
+}
+
+.toggle {
+  flex: none;
+}
+
+/* ThemeToggle goes icon-only and fills its slot at 900–1199px (its compact
+   rail layout) — size the slot to an icon button there. */
+@media (min-width: 900px) and (max-width: 1199px) {
+  .toggle {
+    width: 44px;
+  }
+}
+
+@media (max-width: 899px) {
+  .header {
+    padding-left: var(--space-4);
+    padding-right: var(--space-4);
+  }
+}

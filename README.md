@@ -292,17 +292,21 @@ Marketplace customer view and the Research Workbench. `/` redirects to
 
 **Marketplace (customer view) — `/marketplace`.** A read-only,
 customer-facing view of the synthetic marketplace, backed by the live demo
-backend only. A visitor picks one of the demo world's requests
-(`GET /api/tasks`) and sees the workers `M10HistoryLGBMRanker` puts in its
-top-N (`GET /api/ranking/<task_id>`), each card showing the worker's
-observable profile and the observable inputs M10 scored — restated from the
-served values, not explanations (M10 reports no per-feature contributions).
-It is explicitly a research demonstration, not a transactional marketplace:
-there is no booking, contact, payment or account flow, and nothing is
-fabricated (no names, photos or ratings). Each request links into the
-Workbench — Ranking, Exposure and Behavior on that request, Evaluation and
-Inference across the test split — using the Workbench's own task state. With
-the backend down it shows "Live marketplace unavailable" and no fixture.
+backend only, with its own header instead of the Workbench navigation. A
+customer describes the job they need done (service, area, optional budget);
+because the backend ranks only the simulated city's own requests
+(`GET /api/tasks`), the request is matched to the closest one, and the page
+says so. The workers `M10HistoryLGBMRanker` puts in that request's top-N
+(`GET /api/ranking/<task_id>`) appear as customer-readable worker cards:
+declared profile, served rating, price and plain "Why they fit" points drawn
+from observable worker facts — not model explanations (M10 reports no
+per-feature contributions). It is explicitly a research demonstration, not a
+transactional marketplace: "Request worker" sends nothing, there is no
+payment or account flow, and nothing is fabricated (no names or photos).
+Technical recommendation details stay in the Workbench, reached through each
+card's Inspect link and a small developer footer, using the Workbench's own
+task state. With the backend down it says the marketplace is offline and
+shows nothing in its place.
 
 **Research Workbench.** The research chain, one route per stage:
 

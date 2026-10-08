@@ -18,14 +18,20 @@ show a local error with Retry; every other control keeps working.
 ## Marketplace: the customer view
 
 `/marketplace` is a read-only, customer-facing view of the live demo world
-— not a stage of the chain (not in `app/stages.ts`'s `ALL_STAGES`). It reads
-`/api/tasks` and `/api/ranking/<id>` only, shows `M10HistoryLGBMRanker`'s
-top-N as worker cards with the observable inputs M10 scored (restated from
-served values, never explanations), and never falls back to fixtures. Task
-state is the chain's own: the `task` URL param, defaulted and carried by
-`useLiveTask`. Cards link to `/ranking?task=…&worker=…`; a bridge links to
+— not a stage of the chain (not in `app/stages.ts`'s `ALL_STAGES`), shown
+with `shell/CustomerHeader` instead of the pipeline rail. A customer's
+service request is matched to the closest simulated request
+(`marketplace/matchRequest.ts`; the page says so), and that request's live
+recommendations appear as customer-readable worker cards — profile, served
+rating, price, and "Why they fit" points from observable worker facts, not
+model explanations. It reads `/api/tasks` and `/api/ranking/<id>` only and
+never falls back to fixtures. Task state is the chain's own: the `task` URL
+param, carried by `useLiveTask` (the Marketplace never auto-picks a
+request). Technical details stay in the Workbench: each card's Inspect link
+opens `/ranking?task=…&worker=…`, and a small developer footer links to
 Candidates, Ranking, Exposure, Behavior (this request) and Evaluation,
-Inference (pooled). A research demonstration — no transactional actions.
+Inference (pooled). A research demonstration — "Request worker" sends
+nothing.
 
 ## Structure: the canonical research chain
 

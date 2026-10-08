@@ -87,8 +87,8 @@ export function BriefStage() {
           <aside className={styles.side} aria-label="Primary recommender">
             <Panel title="See it as a customer">
               <p className={styles.modelSummary}>
-                The Marketplace shows one live request the way a customer would meet it — the workers M10 recommends and the observable inputs it scored — and links
-                back into each stage of the chain.
+                The Marketplace is the customer view: a customer describes the job they need done, the request is matched to the closest simulated request, and the
+                live recommendations appear as worker cards. Each card links back here to inspect the recommendation.
               </p>
               <Link className="context-link" to={marketplaceHref}>
                 Open the Marketplace →

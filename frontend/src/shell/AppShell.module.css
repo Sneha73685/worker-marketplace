@@ -35,3 +35,9 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* customer Marketplace: no rail at any width (attribute selector out-ranks
+   the breakpoint rules above) */
+.shell[data-surface='customer'] {
+  grid-template-columns: minmax(0, 1fr);
+}

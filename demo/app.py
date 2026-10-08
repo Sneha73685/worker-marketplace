@@ -105,11 +105,13 @@ from experiments.run_single import (
     acquire_world,
     build_task_feature_frame,
     build_task_id_groups,
+    current_git_commit,
     feature_set_for_model_type,
     tasks_for_split,
     validate_groups_alignment,
 )
 from features.feature_sets import FEATURE_SETS, fit_price_fallback_state
+from marketplace.routes import install_recommender, marketplace_bp
 from models.b0_nearest import B0Nearest
 from models.m10_history_lgbm_ranker import M10HistoryLGBMRanker
 from simulator import candidate_filter
@@ -168,6 +170,11 @@ class DemoContext:
     interaction_by_pair: dict
     # task_id -> split_name, from the world's own split_assignment.
     split_by_task: dict
+    # The world's world_meta.json generation_code_commit: acquire_world only
+    # reuses a cached world whose recorded commit equals current_git_commit()
+    # and otherwise builds one recording that same value, so reading it
+    # right after acquire_world IS the world's recorded commit.
+    generation_code_commit: str | None
 
 
 _CONTEXT: DemoContext | None = None
@@ -212,6 +219,7 @@ def _build_context() -> DemoContext:
     zones = load_and_validate_zones(ZONES_PATH)
 
     world = acquire_world(DEMO_WORLD_SEED, world_config, taxonomy, zones)
+    generation_code_commit = current_git_commit()
     fitted_price_state = fit_price_fallback_state(world.tasks, world.split_assignment)
     feature_set = feature_set_for_model_type(DEMO_MODEL_TYPE)
     detour_factor = world_config["detour_factor"]
@@ -246,6 +254,16 @@ def _build_context() -> DemoContext:
             (row["task_id"], row["worker_id"]): row for row in world.interactions.to_dict("records")
         },
         split_by_task=dict(zip(world.split_assignment["task_id"], world.split_assignment["split_name"])),
+        generation_code_commit=generation_code_commit,
+    )
+
+
+def marketplace_model_version(context: DemoContext) -> str:
+    """Which trained model ranked a marketplace request: the M10 ranker is
+    refit deterministically (DEMO_MODEL_SEED) on this world at this commit."""
+    return (
+        f"{DEMO_MODEL_TYPE}/world={context.world.world_id}/seed={DEMO_MODEL_SEED}"
+        f"/commit={context.generation_code_commit}"
     )
 
 
@@ -259,6 +277,17 @@ def get_context() -> DemoContext:
             _CONTEXT = _build_context()
         except Exception as exc:  # noqa: BLE001 -- deliberately broad: any failure here is "world unavailable"
             raise DemoUnavailable(f"failed to build demo world/model: {exc}") from exc
+        # Hand the already-trained ranker to the marketplace -- it never
+        # builds or trains one itself, and never calls get_context().
+        install_recommender(
+            app,
+            ranker=_CONTEXT.ranker,
+            fitted_price_state=_CONTEXT.fitted_price_state,
+            detour_factor=_CONTEXT.detour_factor,
+            taxonomy=_CONTEXT.taxonomy,
+            zones=_CONTEXT.zones,
+            model_version=marketplace_model_version(_CONTEXT),
+        )
     return _CONTEXT
 
 
@@ -269,6 +298,7 @@ def reset_context() -> None:
     _CONTEXT = None
     _EVALUATION.clear()
     _INFERENCE.clear()
+    install_recommender(app)
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +373,9 @@ def _shown_worker_ids(ranking_result: RankingResult, task_id: str) -> set:
 # ---------------------------------------------------------------------------
 
 app = Flask(__name__)
+# The marketplace product layer (docs/marketplace.md) -- its own namespace,
+# /api/marketplace; every research route below stays GET-only.
+app.register_blueprint(marketplace_bp)
 
 
 @app.after_request
@@ -947,4 +980,13 @@ if __name__ == "__main__":
     # it ahead of any local server (observed directly during this
     # milestone's own smoke test). 8000 is free by default on every
     # platform this project targets.
+    #
+    # Build the research context (world + trained M10) once at startup, so
+    # the marketplace's recommender is ready and no request ever waits on --
+    # or triggers -- a world build. A failure leaves the server up: research
+    # routes answer 503 as before, recommendations answer 503.
+    try:
+        get_context()
+    except DemoUnavailable as exc:
+        print(f"research context unavailable at startup: {exc}")
     app.run(debug=False, port=8000)

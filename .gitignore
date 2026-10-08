@@ -45,3 +45,6 @@ config/experiment/*
 !config/experiment/.gitkeep
 
 .claude/
+
+# marketplace SQLite database (docs/marketplace.md) -- local product state, never committed
+instance/

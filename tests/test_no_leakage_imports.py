@@ -112,6 +112,47 @@ def test_demo_package_only_allows_candidate_filter():
     assert not violations, "\n".join(violations)
 
 
+# marketplace/ (the product layer, docs/marketplace.md) may use research code
+# ONLY in its recommender adapter, and there only these three audited,
+# observable-only components. Every other marketplace module imports none.
+MARKETPLACE_RESEARCH_PACKAGES = ("simulator", "features", "models", "evaluation", "experiments", "demo")
+MARKETPLACE_ADAPTER_ALLOWED = {"simulator.candidate_filter", "features.feature_sets", "evaluation.harness"}
+
+
+def _marketplace_violations(directory: Path) -> list:
+    violations = []
+    for py_file in sorted(directory.rglob("*.py")):
+        allowed = MARKETPLACE_ADAPTER_ALLOWED if py_file.name == "recommender.py" else set()
+        research = {m for m in _imported_modules(py_file) if m.split(".")[0] in MARKETPLACE_RESEARCH_PACKAGES}
+        # `from simulator import candidate_filter` also records bare "simulator";
+        # a parent package is not itself a use. `from evaluation.harness import
+        # rank_candidates` records names inside an allowed module.
+        hit = {
+            m for m in research
+            if not any(m == a or m.startswith(f"{a}.") or a.startswith(f"{m}.") for a in allowed)
+        }
+        if hit:
+            violations.append(f"{_display_path(py_file)} imports forbidden research module(s): {sorted(hit)}")
+    return violations
+
+
+def test_marketplace_imports_research_only_through_its_recommender_adapter():
+    violations = _marketplace_violations(REPO_ROOT / "marketplace")
+    assert not violations, "\n".join(violations)
+
+
+def test_marketplace_checker_detects_forbidden_imports(tmp_path):
+    (tmp_path / "recommender.py").write_text(
+        "from simulator import candidate_filter\nfrom simulator import hidden_state\nimport experiments.run_single\n"
+    )
+    (tmp_path / "routes.py").write_text("from features.feature_sets import FEATURE_SETS\n")
+    violations = "\n".join(_marketplace_violations(tmp_path))
+    assert "simulator.hidden_state" in violations
+    assert "experiments.run_single" in violations
+    assert "routes.py" in violations and "features.feature_sets" in violations
+    assert "simulator.candidate_filter" not in violations
+
+
 def test_evaluation_boundary_only_allows_replay():
     """
     evaluation/ (including funnel_metrics.py specifically) may import

@@ -1,216 +1,287 @@
-import { useCallback, useMemo } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { stageById } from '../app/stages'
-import { EntityPicker } from '../ui/EntityPicker'
-import type { PickerGroup, PickerOption } from '../ui/EntityPicker'
-import { SourceMarker } from '../ui/Provenance'
 import { EmptyState, ErrorState, LoadingState } from '../ui/StateViews'
 import { useResource } from '../lib/hooks/useResource'
 import type { ResourceState } from '../lib/hooks/useResource'
-import { loadLiveRankingTask, PRIMARY_MODEL } from '../lib/api'
+import { loadLiveRankingTask } from '../lib/api'
 import { categoryLabel, zoneName } from '../lib/derive'
-import { liveProvenance } from '../lib/derive/provenance'
 import { isLiveRanked } from '../lib/derive/ranking'
-import { plural, rupees, shortDate, shortHash, splitLabel } from '../lib/format'
+import { rupees } from '../lib/format'
 import type { Category, LiveTask, RankingTask, Zone } from '../lib/types'
 import { stringParam, useStageParams } from '../state/useStageParams'
 import { useLiveTask } from '../stages/shared/useLiveTask'
 import { useReference } from '../stages/shared/useReference'
+import { EMPTY_REQUEST, matchRequest, OTHER_CATEGORY, requestFromTask } from './matchRequest'
+import type { RequestMatch, ServiceRequest } from './matchRequest'
 import { WorkerCard } from './WorkerCard'
-import { Details } from './Details'
-import { KeyValueList } from '../ui/KeyValueList'
 import styles from './Marketplace.module.css'
 
 const PARAMS = { task: stringParam }
 
-const URGENCY_TEXT: Record<LiveTask['urgency'], string> = { urgent: 'Urgent', standard: 'Standard urgency', low: 'Low urgency' }
+/** A match plus the area the customer asked for (snapshotted at submit). */
+type ShownMatch = RequestMatch & { requestedZoneId: string }
 
-/** Research stages a single request can be followed into, in chain order. */
-const BRIDGE: Array<{ id: string; scope: 'request' | 'pooled' }> = [
-  { id: 'candidates', scope: 'request' },
-  { id: 'ranking', scope: 'request' },
-  { id: 'exposure', scope: 'request' },
-  { id: 'behavior', scope: 'request' },
-  { id: 'evaluation', scope: 'pooled' },
-  { id: 'inference', scope: 'pooled' },
+/** The Marketplace never picks a request on its own — the customer makes one
+ * (or opens one by link), so useLiveTask's defaulting is switched off. */
+const NO_DEFAULT_REQUEST = () => {}
+
+const EXAMPLE_COUNT = 3
+
+/** Research stages a request can be inspected in (developer footer). */
+const WORKBENCH_LINKS: Array<{ id: string; perRequest: boolean }> = [
+  { id: 'candidates', perRequest: true },
+  { id: 'ranking', perRequest: true },
+  { id: 'exposure', perRequest: true },
+  { id: 'behavior', perRequest: true },
+  { id: 'evaluation', perRequest: false },
+  { id: 'inference', perRequest: false },
 ]
 
-function requestTitle(t: LiveTask, categories: Category[]): string {
-  return categoryLabel(categories, t.declaredCategory) ?? 'Uncategorised request'
-}
-
-function requestOption(t: LiveTask, zones: Zone[], categories: Category[]): PickerOption {
-  return {
-    id: t.taskId,
-    label: `${requestTitle(t, categories)} · ${zoneName(zones, t.zoneId)}`,
-    meta: `${URGENCY_TEXT[t.urgency]} · ${t.budget === null ? 'no budget stated' : `${rupees(t.budget)} budget`} · ${t.taskId}`,
-    aside: t.candidatePoolSize === 0 ? 'no eligible workers' : `${t.candidatePoolSize} eligible`,
-    keywords: `${t.taskId} ${t.declaredCategory ?? ''} ${t.zoneId} ${t.freeText}`,
-  }
-}
-
 /**
- * The Marketplace — the customer's window into the same research system.
- * A visitor picks one of the live demo world's requests and sees the
- * workers M10HistoryLGBMRanker puts in its top-N, with the observable
- * inputs it scored, then follows that request into the research stages.
- *
- * Live only (GET /api/tasks, GET /api/ranking/<task_id>): with the backend
- * down it says so and shows nothing — no fixture is ever substituted. Task
- * state is the established one: the `task` URL param, defaulted and carried
- * by useLiveTask exactly as the live research stages do.
+ * The Marketplace — the customer-facing product surface. A customer says
+ * what they need; the demo backend only ranks the simulated city's own
+ * requests, so the request is matched to the closest one (and the page says
+ * so), then GET /api/ranking/<task_id> supplies the workers the recommender
+ * puts forward. Live only: with the backend down it says the marketplace is
+ * offline and shows nothing in its place. Task state is the Workbench's own
+ * (`task` URL param, carried by useLiveTask).
  */
 export function MarketplaceView() {
   const [params, setParams] = useStageParams(PARAMS)
-  const setTask = useCallback((next: { task: string }) => setParams({ task: next.task }, { replace: true }), [setParams])
-  const { tasks, task } = useLiveTask(params.task, setTask)
+  const { tasks, task } = useLiveTask(params.task, NO_DEFAULT_REQUEST)
   const { zones, categories } = useReference()
+  const [form, setForm] = useState<ServiceRequest>(EMPTY_REQUEST)
+  const [match, setMatch] = useState<ShownMatch | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [prefilledFor, setPrefilledFor] = useState<string | null>(null)
+  const resultsRef = useRef<HTMLHeadingElement>(null)
+  const ids = { description: useId(), category: useId(), zone: useId(), budget: useId(), error: useId() }
+
+  // A request opened by link or Back/Forward fills the form from that
+  // request; a request the customer just submitted keeps what they typed.
+  if (task && task.taskId !== prefilledFor) {
+    setPrefilledFor(task.taskId)
+    if (match?.task.taskId !== task.taskId) {
+      setForm(requestFromTask(task))
+      setMatch(null)
+    }
+  }
 
   const ranking = useResource(
     (signal) => (task ? loadLiveRankingTask(task.taskId, signal) : { data: undefined, source: 'live' as const, meta: {}, status: 'loading' as const }),
     [task?.taskId],
   )
 
-  const options = useMemo(() => (tasks.data ?? []).map((t) => requestOption(t, zones, categories)), [tasks.data, zones, categories])
+  // After a request, move focus to its results once they are on screen
+  // (the URL's task updates a render after the submit).
+  const focusResultsFor = useRef<string | null>(null)
+  useEffect(() => {
+    if (task && focusResultsFor.current === task.taskId) {
+      focusResultsFor.current = null
+      resultsRef.current?.focus()
+    }
+  }, [task])
+
+  const examples = useMemo(() => pickExamples(tasks.data ?? [], categories), [tasks.data, categories])
   const unknownTask = tasks.status === 'ready' && params.task !== null && task === null
 
-  // "Next request": the next task (list order) whose pool is non-empty, wrapping.
-  const nextRequest = useMemo(() => {
-    const list = tasks.data ?? []
-    if (list.length === 0) return null
-    const start = list.findIndex((t) => t.taskId === task?.taskId)
-    for (let i = 1; i <= list.length; i++) {
-      const candidate = list[(start + i + list.length) % list.length]
-      if (candidate.candidatePoolSize > 0 && candidate.taskId !== task?.taskId) return candidate
+  function open(m: RequestMatch, requestedZoneId: string) {
+    setError(null)
+    setMatch({ ...m, requestedZoneId })
+    setPrefilledFor(m.task.taskId)
+    if (m.task.taskId === task?.taskId) resultsRef.current?.focus()
+    else focusResultsFor.current = m.task.taskId
+    setParams({ task: m.task.taskId })
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault()
+    if (!tasks.data) return
+    if (!form.description.trim() && !form.category) {
+      setError('Tell us what you need done, or choose a service.')
+      document.getElementById(ids.description)?.focus()
+      return
     }
-    return null
-  }, [tasks.data, task?.taskId])
-
-  const pickerGroups: PickerGroup[] = [
-    {
-      id: 'live',
-      label: 'Customer requests · live demo world',
-      source: 'live',
-      status: tasks.status,
-      error: tasks.error,
-      onRetry: tasks.retry,
-      options,
-    },
-  ]
-
-  const provenance = liveProvenance(tasks.status)
-  const worldId = tasks.meta.worldId
+    const m = matchRequest(form, tasks.data)
+    if (!m) {
+      setError('We couldn’t find a similar request in the demo city. Try a different service or area.')
+      return
+    }
+    open(m, form.zoneId)
+  }
 
   return (
     <>
-      <title>Marketplace — The Signal Deck</title>
+      <title>Marketplace — Worker Marketplace</title>
       <div className={styles.page}>
         <header className={styles.hero}>
-          <div className={styles.heroText}>
-            <p className={styles.eyebrow}>
-              <SourceMarker kind={provenance} />
-              <span>Synthetic marketplace · Research demonstration</span>
-              {worldId ? (
-                <span className={styles.eyebrowWorld} title={worldId}>
-                  world <span className="num">{shortHash(worldId)}</span>
-                </span>
-              ) : null}
-            </p>
-            <h1 className={styles.title}>Worker Marketplace</h1>
-            <p className={styles.lede}>
-              Pick a customer request from the simulated city and see which workers the recommender puts forward — and what it could observe about each of them.
-            </p>
+          <div className={styles.heroTop}>
+            <span className={styles.demoBadge}>Demo · simulated city</span>
+            <Link to="/brief" className={styles.workbenchLink}>
+              Research Workbench <span aria-hidden="true">→</span>
+            </Link>
           </div>
-          <Link to="/brief" className={styles.workbenchLink}>
-            Open the research workbench <span aria-hidden="true">→</span>
-          </Link>
+          <h1 className={styles.title}>Worker Marketplace</h1>
+          <p className={styles.lede}>Find the right person for the job. Tell us what you need done, and we’ll recommend local workers who can do it.</p>
         </header>
 
         {tasks.status === 'error' ? (
           <Unavailable message={tasks.error} onRetry={tasks.retry} />
         ) : (
-          <>
-            <section className={styles.request} aria-labelledby="mk-request-heading">
-              <div className={styles.requestBar}>
-                <h2 className={styles.sectionLabel} id="mk-request-heading">
-                  The request
-                </h2>
-                <div className={styles.picker}>
-                  <EntityPicker
-                    label="Request"
-                    groups={pickerGroups}
-                    value={task?.taskId ?? null}
-                    onChange={(id) => setParams({ task: id })}
-                    placeholder={tasks.status === 'loading' ? 'Loading requests…' : 'Choose a request'}
-                    plainLabels
-                    filterPlaceholder="Filter by category, zone, words in the request…"
+          <form className={styles.requestForm} onSubmit={submit} noValidate aria-label="Request a service">
+            <div className={styles.field}>
+              <label htmlFor={ids.description} className={styles.label}>
+                What do you need done?
+              </label>
+              <textarea
+                id={ids.description}
+                className={styles.textarea}
+                rows={2}
+                placeholder="I need an electrician to fix a ceiling fan"
+                value={form.description}
+                onChange={(e) => setForm({ ...form, description: e.target.value })}
+                aria-describedby={error ? ids.error : undefined}
+                aria-invalid={error ? true : undefined}
+              />
+            </div>
+            <div className={styles.fieldRow}>
+              <div className={styles.field}>
+                <label htmlFor={ids.category} className={styles.label}>
+                  Service
+                </label>
+                <select id={ids.category} className={styles.select} value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>
+                  <option value="">Any service</option>
+                  {categories.map((c) => (
+                    <option key={c.categoryId} value={c.categoryId}>
+                      {c.label}
+                    </option>
+                  ))}
+                  <option value={OTHER_CATEGORY}>Not sure / other</option>
+                </select>
+              </div>
+              <div className={styles.field}>
+                <label htmlFor={ids.zone} className={styles.label}>
+                  Area
+                </label>
+                <select id={ids.zone} className={styles.select} value={form.zoneId} onChange={(e) => setForm({ ...form, zoneId: e.target.value })}>
+                  <option value="">Anywhere in the city</option>
+                  {zones.map((z) => (
+                    <option key={z.zoneId} value={z.zoneId}>
+                      {z.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className={styles.field}>
+                <label htmlFor={ids.budget} className={styles.label}>
+                  Budget <span className={styles.optional}>(optional)</span>
+                </label>
+                <div className={styles.budgetInput}>
+                  <span aria-hidden="true">₹</span>
+                  <input
+                    id={ids.budget}
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    step={50}
+                    placeholder="500"
+                    value={form.budget}
+                    onChange={(e) => setForm({ ...form, budget: e.target.value })}
                   />
-                  {nextRequest ? (
-                    <button type="button" className={styles.nextButton} onClick={() => setParams({ task: nextRequest.taskId })}>
-                      Next request <span aria-hidden="true">→</span>
-                    </button>
-                  ) : null}
                 </div>
               </div>
-              {tasks.status === 'loading' ? (
-                <LoadingState label="Loading the live demo world’s requests…" minHeight={180} />
-              ) : unknownTask ? (
-                <EmptyState title={`There is no request “${params.task}” in this demo world.`}>
-                  The link may come from a different world. Choose a request above
-                  {nextRequest ? (
-                    <>
-                      , or{' '}
-                      <button type="button" className={styles.inlineButton} onClick={() => setParams({ task: nextRequest.taskId }, { replace: true })}>
-                        open the first one with eligible workers
-                      </button>
-                    </>
-                  ) : null}
-                  .
-                </EmptyState>
-              ) : task ? (
-                <RequestCard task={task} zones={zones} categories={categories} />
-              ) : null}
-            </section>
-
-            {task ? <Recommendations task={task} ranking={ranking} zones={zones} categories={categories} /> : null}
-            {task ? <ResearchBridge taskId={task.taskId} /> : null}
-          </>
+              <button type="submit" className={styles.submit} disabled={tasks.status !== 'ready'}>
+                {tasks.status === 'ready' ? 'Request a service' : 'Loading…'}
+              </button>
+            </div>
+            {error ? (
+              <p className={styles.formError} id={ids.error} role="alert">
+                {error}
+              </p>
+            ) : null}
+            {examples.length > 0 ? (
+              <div className={styles.examples}>
+                <span className={styles.examplesLabel}>Or try:</span>
+                {examples.map((t) => (
+                  <button
+                    type="button"
+                    key={t.taskId}
+                    className={styles.exampleChip}
+                    onClick={() => {
+                      setForm(requestFromTask(t))
+                      open({ task: t, sameCategory: true, sameZone: true }, t.zoneId)
+                    }}
+                  >
+                    {categoryLabel(categories, t.declaredCategory)} in {zoneName(zones, t.zoneId)}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </form>
         )}
+
+        {unknownTask ? (
+          <p className={styles.notice} role="status">
+            That request link isn’t available in this demo. Describe what you need above to find workers.
+          </p>
+        ) : null}
+
+        {task ? (
+          <section className={styles.results} aria-labelledby="mk-results-heading">
+            <div className={styles.resultsHead}>
+              <h2 className={styles.resultsTitle} id="mk-results-heading" ref={resultsRef} tabIndex={-1}>
+                Recommended workers
+              </h2>
+              <p className={styles.resultsSub}>Based on your request</p>
+            </div>
+            <MatchedRequest task={task} match={match} zones={zones} categories={categories} />
+            <Recommendations task={task} ranking={ranking} zones={zones} categories={categories} />
+          </section>
+        ) : null}
+
+        {task ? <DeveloperFooter taskId={task.taskId} /> : null}
       </div>
     </>
   )
 }
 
-function RequestCard({ task, zones, categories }: { task: LiveTask; zones: Zone[]; categories: Category[] }) {
+/** One example per service (in taxonomy order): the request with the most
+ * eligible workers — deterministic, and always a request with results. */
+function pickExamples(tasks: LiveTask[], categories: Category[]): LiveTask[] {
+  const out: LiveTask[] = []
+  for (const c of categories) {
+    const best = tasks
+      .filter((t) => t.declaredCategory === c.categoryId && t.candidatePoolSize > 0)
+      .sort((a, b) => b.candidatePoolSize - a.candidatePoolSize || a.taskId.localeCompare(b.taskId))[0]
+    if (best) out.push(best)
+    if (out.length === EXAMPLE_COUNT) break
+  }
+  return out
+}
+
+function MatchedRequest({ task, match, zones, categories }: { task: LiveTask; match: ShownMatch | null; zones: Zone[]; categories: Category[] }) {
+  const service = categoryLabel(categories, task.declaredCategory) ?? 'Uncategorised'
   return (
-    <article className={styles.requestCard} aria-label="Selected request">
-      <div className={styles.requestMain}>
-        <h3 className={styles.requestTitle}>
-          {requestTitle(task, categories)} <span className={styles.requestZone}>in {zoneName(zones, task.zoneId)}</span>
-        </h3>
-        <blockquote className={styles.requestText}>
-          <p>{task.freeText}</p>
-        </blockquote>
-      </div>
-      <dl className={styles.requestFacts}>
-        <div>
-          <dt>Budget</dt>
-          <dd data-muted={task.budget === null}>{task.budget === null ? 'Not stated' : <span className="num">{rupees(task.budget)}</span>}</dd>
-        </div>
-        <div>
-          <dt>Urgency</dt>
-          <dd>{URGENCY_TEXT[task.urgency]}</dd>
-        </div>
-        <div>
-          <dt>Posted</dt>
-          <dd>{shortDate(task.postedAt)}</dd>
-        </div>
-        <div>
-          <dt>Request</dt>
-          <dd className="num">{task.taskId}</dd>
-        </div>
-      </dl>
-    </article>
+    <div className={styles.matched}>
+      {match ? (
+        <p className={styles.matchedNote}>
+          {!match.sameCategory
+            ? 'This demo city has no requests for that service, so here is the closest request it has:'
+            : !match.sameZone
+              ? `This demo city has no ${service.toLowerCase()} requests in ${zoneName(zones, match.requestedZoneId)}, so here is the closest one, in ${zoneName(zones, task.zoneId)}:`
+              : 'This demo runs on a simulated city, so your request was matched to the closest request in it:'}
+        </p>
+      ) : null}
+      <blockquote className={styles.matchedText}>
+        <p>{task.freeText}</p>
+      </blockquote>
+      <p className={styles.matchedMeta}>
+        {service} <span aria-hidden="true">·</span> {zoneName(zones, task.zoneId)} <span aria-hidden="true">·</span>{' '}
+        {task.budget === null ? 'No budget stated' : `Budget ${rupees(task.budget)}`}
+      </p>
+    </div>
   )
 }
 
@@ -225,164 +296,69 @@ function Recommendations({
   zones: Zone[]
   categories: Category[]
 }) {
-  const data = ranking.status === 'ready' ? ranking.data : undefined
-  const candidates = (data?.candidates ?? []).filter(isLiveRanked)
+  if (ranking.status === 'loading') return <LoadingState label="Finding workers for your request…" minHeight={220} />
+  if (ranking.status === 'error') {
+    return <ErrorState title="We couldn’t load workers for this request." message={ranking.error} onRetry={ranking.retry} minHeight={200} />
+  }
+  const candidates = (ranking.data?.candidates ?? []).filter(isLiveRanked)
   const shown = candidates.filter((c) => c.shown).sort((a, b) => a.primary.rank - b.primary.rank)
-  const pool = data ? candidates.length : task.candidatePoolSize
-  const topN = data?.topN ?? null
-  const rest = pool - shown.length
-  const heldOut = task.split === 'val' || task.split === 'test'
-
-  let body
-  if (ranking.status === 'loading') {
-    body = <LoadingState label="Ranking the eligible workers with M10…" minHeight={260} />
-  } else if (ranking.status === 'error') {
-    body = <ErrorState title="These recommendations could not be loaded." message={ranking.error} onRetry={ranking.retry} minHeight={200} />
-  } else if (shown.length === 0) {
-    body = (
-      <EmptyState title="No worker in this world is eligible for this request.">
-        A worker is eligible only if they had joined before it was posted, cover its category (directly or through a bridge skill), and are within their service
-        radius of its zone — so there is no one to rank, and nothing is shown. <Link to={`/candidates?task=${encodeURIComponent(task.taskId)}`}>See the rule in Candidates</Link>.
+  if (shown.length === 0) {
+    return (
+      <EmptyState title="No workers are available for this request yet.">
+        No one in this area offers that service right now. Try a nearby area or a different service.
       </EmptyState>
     )
-  } else {
-    body = (
-      <>
-        <ol className={styles.grid}>
-          {shown.map((c) => (
-            <li key={c.workerId}>
-              <WorkerCard candidate={c} taskId={task.taskId} poolSize={pool} budgetStated={task.budget !== null} zones={zones} categories={categories} />
-            </li>
-          ))}
-        </ol>
-        <p className={styles.poolNote}>
-          {rest > 0 ? (
-            <>
-              {plural(rest, 'more eligible worker')} {rest === 1 ? 'was' : 'were'} ranked below the top {topN}.{' '}
-              <Link to={`/ranking?task=${encodeURIComponent(task.taskId)}&display=table`}>See the full ranking</Link>
-            </>
-          ) : (
-            <>
-              All {plural(pool, 'eligible worker')} {pool === 1 ? 'is' : 'are'} shown{topN !== null && pool < topN ? ` — fewer than the top ${topN} the marketplace shows` : ''}.
-            </>
-          )}
-        </p>
-      </>
-    )
   }
-
+  const rest = candidates.length - shown.length
   return (
-    <section className={styles.recs} aria-labelledby="mk-recs-heading">
-      <div className={styles.recsHead}>
-        <div>
-          <h2 className={styles.sectionLabel} id="mk-recs-heading">
-            Recommended for this request
-          </h2>
-          {data ? (
-            <p className={styles.recsCount}>
-              {shown.length > 0 ? `Top ${shown.length} of ${plural(pool, 'eligible worker')}` : 'No eligible workers'}
-            </p>
-          ) : null}
-          {shown.length > 0 ? (
-            <p className={styles.honesty}>These workers are ranked by M10, the marketplace’s recommender. Each card’s model details show what it scored.</p>
-          ) : null}
-        </div>
-        <div className={styles.model}>
-          <p className={styles.modelName}>
-            <span className={styles.modelMark} aria-hidden="true" />
-            Ranked by {PRIMARY_MODEL.name}
-          </p>
-          <p className={styles.modelText}>Booking-oriented ranking model: predicts P(booking = 1).</p>
-          <p className={styles.modelMeta}>
-            Request split: <strong>{splitLabel(task.split)}</strong>
-          </p>
-          <Details summary="Research context">
-            <KeyValueList
-              label="Research context"
-              items={[
-                { key: 'Model', value: `${PRIMARY_MODEL.name} (${PRIMARY_MODEL.sourceRef})`, stack: true },
-                { key: 'Objective', value: 'An LGBMClassifier predicting P(booking = 1); workers are ordered by that predicted probability.', stack: true },
-                {
-                  key: 'Feature family',
-                  value: `${data?.featureSet ?? 'M10_HISTORY'} — ${PRIMARY_MODEL.featureCount} observable features: B1’s seven plus completion_rate and contact_booking_conversion.`,
-                  stack: true,
-                },
-                {
-                  key: 'Split',
-                  value: `This request is in the ${splitLabel(task.split)} split${
-                    heldOut ? ', so its logged outcomes were not part of what M10 was fit on.' : task.split === 'train' ? ', so its logged outcomes were part of what M10 was fit on.' : '.'
-                  }`,
-                  stack: true,
-                },
-                {
-                  key: 'World',
-                  value: `One fixed synthetic world${data?.worldId ? ` (${data.worldId})` : ''}: requests, workers and outcomes are generated by this project’s simulator, not real people.`,
-                  stack: true,
-                },
-              ]}
-            />
-          </Details>
-        </div>
-      </div>
-      {body}
-    </section>
+    <>
+      <ol className={styles.grid} aria-label="Recommended workers, best match first">
+        {shown.map((c, i) => (
+          <li key={c.workerId}>
+            <WorkerCard candidate={c} taskId={task.taskId} budget={task.budget} topMatch={i === 0} zones={zones} categories={categories} />
+          </li>
+        ))}
+      </ol>
+      <p className={styles.poolNote}>
+        {rest > 0
+          ? `${rest} more ${rest === 1 ? 'worker' : 'workers'} can also do this job.`
+          : `${shown.length === 1 ? 'This is the only worker' : `These are all ${shown.length} workers`} available for this request.`}
+      </p>
+    </>
   )
 }
 
-function ResearchBridge({ taskId }: { taskId: string }) {
+function DeveloperFooter({ taskId }: { taskId: string }) {
   return (
-    <section className={styles.bridge} aria-labelledby="mk-bridge-heading">
-      <div className={styles.bridgeHead}>
-        <h2 className={styles.sectionLabel} id="mk-bridge-heading">
-          Follow this request into the research workbench
-        </h2>
-        <Link to="/evaluation" className="context-link">
-          See how this recommendation is evaluated →
-        </Link>
-      </div>
-      <ol className={styles.bridgeList}>
-        {BRIDGE.map(({ id, scope }) => {
+    <footer className={styles.devFooter} aria-label="For developers">
+      <span className={styles.devLabel}>For developers — inspect this recommendation in the Workbench:</span>
+      <ul className={styles.devLinks}>
+        {WORKBENCH_LINKS.map(({ id, perRequest }) => {
           const stage = stageById(id)
-          const href = scope === 'request' ? `${stage.path}?task=${encodeURIComponent(taskId)}` : stage.path
           return (
             <li key={id}>
-              <Link to={href} className={styles.bridgeLink}>
-                <span className={styles.bridgeIndex}>{stage.index}</span>
-                <span className={styles.bridgeLabel}>{stage.label}</span>
-                <span className={styles.bridgeQuestion}>{stage.question}</span>
-                <span className={styles.bridgeScope}>{scope === 'request' ? 'This request' : 'All test-split requests'}</span>
-              </Link>
+              <Link to={perRequest ? `${stage.path}?task=${encodeURIComponent(taskId)}` : stage.path}>{stage.label}</Link>
             </li>
           )
         })}
-      </ol>
-    </section>
+      </ul>
+    </footer>
   )
 }
 
 function Unavailable({ message, onRetry }: { message?: string; onRetry: () => void }) {
   return (
     <section className={styles.unavailable} role="alert" aria-labelledby="mk-unavailable-heading">
-      <p className={styles.unavailableMark}>
-        <SourceMarker kind="unavailable" />
-        <span>Unavailable</span>
-      </p>
       <h2 className={styles.unavailableTitle} id="mk-unavailable-heading">
-        Live marketplace unavailable
+        The marketplace is offline right now
       </h2>
-      <p className={styles.unavailableText}>
-        The Marketplace shows only live recommendations from the demo backend, and it did not respond. Start it from the repository root with{' '}
-        <code className={styles.code}>python -m demo.app</code>, then retry. Nothing is shown in its place while it is offline.
+      <p className={styles.unavailableText}>We can’t reach the service that finds workers, so no recommendations can be shown. Please try again in a moment.</p>
+      <button type="button" className={styles.primaryButton} onClick={onRetry}>
+        Try again
+      </button>
+      <p className={styles.unavailableDetail}>
+        For developers: {message ?? 'the demo backend isn’t responding.'} The backend starts from the repository root with <code>python -m demo.app</code>.
       </p>
-      {message ? <p className={styles.unavailableDetail}>Details: {message}</p> : null}
-      <div className={styles.unavailableActions}>
-        <button type="button" className={styles.retry} onClick={onRetry}>
-          Retry
-        </button>
-        <Link to="/brief" className="context-link">
-          Open the research workbench
-        </Link>
-      </div>
     </section>
   )
 }

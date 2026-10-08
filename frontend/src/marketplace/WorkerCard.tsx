@@ -1,14 +1,10 @@
+import { useId, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { StateTag } from '../ui/StateTag'
-import { FeatureVector } from '../stages/shared/FeatureVector'
 import { categoryLabel, zoneName } from '../lib/derive'
-import { fixed, rupees } from '../lib/format'
-import { FEATURE_KEY_TO_NAME } from '../lib/format/features'
-import type { FeatureKey } from '../lib/format/features'
+import { rupees, shortDate } from '../lib/format'
 import type { LiveRankedCandidate } from '../lib/derive/ranking'
 import type { Category, Zone } from '../lib/types'
-import { signalsFor, tagLabel, workerDisplayName } from './signals'
-import { Details } from './Details'
+import { fitReasons, tagLabel, workerDisplayName } from './signals'
 import styles from './Marketplace.module.css'
 
 const VISIBLE_TAGS = 3
@@ -16,125 +12,142 @@ const VISIBLE_TAGS = 3
 interface WorkerCardProps {
   candidate: LiveRankedCandidate
   taskId: string
-  /** |W(q)| — the eligible pool M10 ranked this worker within. */
-  poolSize: number
-  budgetStated: boolean
+  /** The matched request's own budget (null when it states none). */
+  budget: number | null
+  topMatch: boolean
   zones: Zone[]
   categories: Category[]
 }
 
 /**
- * One recommended worker as a customer would read it. Customer layer
- * first (open by default): rank, ID, verification, declared category and
- * zone, experience, price, service radius, bio, sub-skills. Research layer
- * behind "Model details" (collapsed): the observable inputs M10 scored,
- * its score, B0's rank and all nine inputs — moved, not removed. Every
- * value is the served value.
+ * One recommended worker as a customer meets them: who they are, what they
+ * charge, and plain-language reasons they fit the request — every value
+ * the served value. The list order is the recommender's; no score, model
+ * name or feature vector is shown here (those live in the Workbench, one
+ * small "Inspect" link away). "Request worker" is a demo affordance that
+ * says so: nothing is sent.
  */
-export function WorkerCard({ candidate, taskId, poolSize, budgetStated, zones, categories }: WorkerCardProps) {
+export function WorkerCard({ candidate, taskId, budget, topMatch, zones, categories }: WorkerCardProps) {
+  const id = useId()
+  const [open, setOpen] = useState(false)
+  const [requested, setRequested] = useState(false)
   const worker = candidate.worker
-  const rank = candidate.primary.rank
-  const headingId = `worker-${candidate.workerId}`
+  if (!worker) return null
+
   const name = workerDisplayName(candidate.workerId)
-  const tags = worker?.declaredSubskillTags ?? []
-  const signals = signalsFor(candidate.features, budgetStated)
-  const featureEntries = (Object.keys(FEATURE_KEY_TO_NAME) as FeatureKey[]).map(
-    (key) => [FEATURE_KEY_TO_NAME[key], candidate.features[key]] as [string, number | boolean | null | undefined],
-  )
-  const rankingHref = `/ranking?task=${encodeURIComponent(taskId)}&worker=${encodeURIComponent(candidate.workerId)}`
+  const trade = categoryLabel(categories, worker.declaredCategory)
+  const reasons = fitReasons(candidate.features, worker, budget, trade)
+  const tags = worker.declaredSubskillTags
+  const overBudget = budget !== null && worker.declaredPrice !== null && worker.declaredPrice > budget
+  const rating = candidate.features.smoothedReputation
+  const headingId = `${id}-name`
+  const detailsId = `${id}-details`
 
   return (
-    <article className={styles.card} data-top={rank === 1} aria-labelledby={headingId}>
+    <article className={styles.card} data-top={topMatch} aria-labelledby={headingId}>
       <header className={styles.cardHead}>
-        <span className={styles.rank}>
-          <span className="visually-hidden">M10 rank </span>
-          <span className={styles.rankHash} aria-hidden="true">
-            #
-          </span>
-          {rank}
-        </span>
         <div className={styles.who}>
+          {topMatch ? <span className={styles.topBadge}>Top match</span> : null}
           <h3 className={styles.workerName} id={headingId}>
             {name}
           </h3>
-          <span className={styles.workerId}>{candidate.workerId}</span>
+          <p className={styles.trade}>
+            {trade ?? 'General services'} <span aria-hidden="true">·</span> {zoneName(zones, worker.zoneId)}
+          </p>
         </div>
-        {worker ? <StateTag state={worker.verificationFlag ? 'included' : 'neutral'} label={worker.verificationFlag ? 'Verified' : 'Not verified'} /> : null}
+        {worker.verificationFlag ? <span className={styles.verified}>Verified</span> : null}
       </header>
 
-      {worker ? (
-        <>
-          <p className={styles.trade}>
-            {categoryLabel(categories, worker.declaredCategory) ?? 'No declared category'} <span aria-hidden="true">·</span> {zoneName(zones, worker.zoneId)}
-          </p>
-          <dl className={styles.facts}>
-            <div>
-              <dt>Experience</dt>
-              <dd className="num">
-                {worker.yearsExperience} {worker.yearsExperience === 1 ? 'yr' : 'yrs'}
-              </dd>
-            </div>
-            <div>
-              <dt>Declared price</dt>
-              <dd className="num">{rupees(worker.declaredPrice)}</dd>
-            </div>
-            <div>
-              <dt>Service radius</dt>
-              <dd className="num">{worker.serviceRadiusKm.toFixed(1)} km</dd>
-            </div>
-          </dl>
-          <p className={styles.bio}>{worker.bioText}</p>
-          {tags.length > 0 ? (
-            <ul className={styles.tags} aria-label="Declared sub-skills">
-              {tags.slice(0, VISIBLE_TAGS).map((t) => (
-                <li key={t}>{tagLabel(t)}</li>
-              ))}
-              {tags.length > VISIBLE_TAGS ? <li className={styles.tagMore}>+{tags.length - VISIBLE_TAGS} more</li> : null}
-            </ul>
-          ) : null}
-        </>
+      <dl className={styles.facts}>
+        <div>
+          <dt>Rating</dt>
+          <dd title="Average customer rating, adjusted toward the marketplace average while a worker has few reviews">
+            <span aria-hidden="true">★ </span>
+            {rating.toFixed(1)}
+            <span className="visually-hidden"> out of 5</span>
+          </dd>
+        </div>
+        <div>
+          <dt>Experience</dt>
+          <dd>
+            {worker.yearsExperience} {worker.yearsExperience === 1 ? 'year' : 'years'}
+          </dd>
+        </div>
+        <div>
+          <dt>Price</dt>
+          <dd>
+            {rupees(worker.declaredPrice)}
+            {overBudget ? <span className={styles.priceNote}>above budget</span> : null}
+          </dd>
+        </div>
+      </dl>
+
+      <p className={styles.bio} data-open={open}>
+        {worker.bioText}
+      </p>
+
+      {reasons.length > 0 ? (
+        <div className={styles.why}>
+          <h4 className={styles.whyTitle}>Why they fit</h4>
+          <ul className={styles.reasons}>
+            {reasons.map((r) => (
+              <li key={r}>{r}</li>
+            ))}
+          </ul>
+        </div>
       ) : null}
 
-      <section className={styles.why} aria-labelledby={`${headingId}-why`}>
-        <h4 className={styles.whyTitle} id={`${headingId}-why`}>
-          Why this recommendation?
-        </h4>
-        <p className={styles.whyText}>
-          Ranked <span className="num">#{rank}</span> of {poolSize} eligible workers by M10, the marketplace’s recommender.
-        </p>
-        <Details summary="Model details" context={`for ${name}`}>
-          <p className={styles.detailsNote}>
-            M10 does not expose per-feature explanations. The values below are the observable inputs served to the model, not explanations of its decision.
-            Track records are smoothed toward the market average, so a worker with little history reads close to it.
-          </p>
-          <h5 className={styles.signalsTitle}>What M10 scored</h5>
-          <dl className={styles.signalList}>
-            {signals.map((s) => (
-              <div key={s.id} className={styles.signal}>
-                <dt>{s.label}</dt>
-                <dd>{s.text}</dd>
-                {s.value !== undefined ? <dd className={styles.signalValue}>{s.value}</dd> : null}
-              </div>
-            ))}
-          </dl>
-          <p className={styles.scoreLine}>
-            <span>
-              M10 score <span className="num">{fixed(candidate.primary.score)}</span>
-            </span>
-            <span>
-              Nearest-first B0 <span className="num">#{candidate.b0.rank}</span>
-            </span>
-          </p>
-          <h5 className={styles.signalsTitle}>All nine model inputs</h5>
-          <div className={styles.inputs}>
-            <FeatureVector entries={featureEntries} label={`M10_HISTORY inputs for ${candidate.workerId}`} />
+      {!open && tags.length > 0 ? (
+        <ul className={styles.tags} aria-label={`${name}’s skills`}>
+          {tags.slice(0, VISIBLE_TAGS).map((t) => (
+            <li key={t}>{tagLabel(t)}</li>
+          ))}
+          {tags.length > VISIBLE_TAGS ? <li className={styles.tagMore}>+{tags.length - VISIBLE_TAGS} more</li> : null}
+        </ul>
+      ) : null}
+
+      <div className={styles.details} id={detailsId} hidden={!open}>
+        <dl className={styles.detailList}>
+          <div>
+            <dt>Service radius</dt>
+            <dd>{worker.serviceRadiusKm.toFixed(1)} km</dd>
           </div>
-        </Details>
-      </section>
+          <div>
+            <dt>On the marketplace since</dt>
+            <dd>{shortDate(worker.joinedAt)}</dd>
+          </div>
+          <div>
+            <dt>Worker ID</dt>
+            <dd className="num">{candidate.workerId}</dd>
+          </div>
+        </dl>
+        {tags.length > 0 ? (
+          <ul className={styles.tags} aria-label={`All of ${name}’s skills`}>
+            {tags.map((t) => (
+              <li key={t}>{tagLabel(t)}</li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+
+      {requested ? (
+        <p className={styles.requestNote} role="status">
+          This is a demo marketplace, so no request was sent. In a live marketplace, {name} would receive your request now.
+        </p>
+      ) : null}
 
       <footer className={styles.cardFoot}>
-        <Link to={rankingHref} className={styles.inspect}>
-          Inspect in Ranking<span className="visually-hidden">: {name}</span> <span aria-hidden="true">→</span>
+        <div className={styles.actions}>
+          <button type="button" className={styles.primaryButton} onClick={() => setRequested(true)} aria-describedby={headingId}>
+            Request worker
+          </button>
+          <button type="button" className={styles.secondaryButton} aria-expanded={open} aria-controls={detailsId} onClick={() => setOpen((o) => !o)}>
+            {open ? 'Hide details' : 'View worker'}
+            <span className="visually-hidden">: {name}</span>
+          </button>
+        </div>
+        <Link to={`/ranking?task=${encodeURIComponent(taskId)}&worker=${encodeURIComponent(candidate.workerId)}`} className={styles.inspect}>
+          Inspect<span className="visually-hidden"> {name} in the research Workbench</span>
         </Link>
       </footer>
     </article>
