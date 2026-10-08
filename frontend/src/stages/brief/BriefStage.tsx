@@ -12,6 +12,7 @@ import { StatusMarker } from '../../ui/StatusMarker'
 import { useResource } from '../../lib/hooks/useResource'
 import { loadLiveWorld, loadModelLineage, loadResearchRecord, M10_HISTORY_FEATURES, PRIMARY_MODEL } from '../../lib/api'
 import { liveProvenance } from '../../lib/derive/provenance'
+import { useMarketplaceHref } from '../../state/useMarketplaceHref'
 import styles from './Brief.module.css'
 
 const SOURCE_TEXT = { live: 'Live · demo/app.py', fixture: 'Fixture · B0/B1', mixed: 'Live + fixture' } as const
@@ -24,6 +25,7 @@ const SOURCE_TEXT = { live: 'Live · demo/app.py', fixture: 'Fixture · B0/B1', 
  */
 export function BriefStage() {
   const world = useResource(loadLiveWorld, [])
+  const marketplaceHref = useMarketplaceHref()
   // Static, synchronous fixtures (README-derived) — read directly.
   const lineage = loadModelLineage().data ?? { lineage: [], superseded: [] }
   const record = loadResearchRecord().data ?? { entries: [], status: [] }
@@ -83,6 +85,15 @@ export function BriefStage() {
         }
         inspector={
           <aside className={styles.side} aria-label="Primary recommender">
+            <Panel title="See it as a customer">
+              <p className={styles.modelSummary}>
+                The Marketplace shows one live request the way a customer would meet it — the workers M10 recommends and the observable inputs it scored — and links
+                back into each stage of the chain.
+              </p>
+              <Link className="context-link" to={marketplaceHref}>
+                Open the Marketplace →
+              </Link>
+            </Panel>
             <Panel title="Primary recommender">
               <p className={styles.modelName}>{PRIMARY_MODEL.name}</p>
               <p className={styles.modelSummary}>

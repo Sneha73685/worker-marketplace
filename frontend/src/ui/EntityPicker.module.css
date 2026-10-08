@@ -199,3 +199,27 @@
   font-size: var(--type-label-size);
   font-weight: 600;
 }
+
+/* plainLabels: option labels are words, not IDs — sans, and stacked
+   label-over-meta so a long label never squeezes the meta to nothing */
+.wrap[data-plain='true'] .valueId,
+.wrap[data-plain='true'] .optionId {
+  font-family: var(--font-sans);
+  font-weight: 600;
+}
+
+.wrap[data-plain='true'] .option {
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: 0;
+}
+
+.wrap[data-plain='true'] .optionMeta {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.wrap[data-plain='true'] .optionAside {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+}

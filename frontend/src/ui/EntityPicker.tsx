@@ -36,6 +36,10 @@ interface EntityPickerProps {
   placeholder?: string
   /** Rendered in the trigger when value doesn't match any option (e.g. a carried task). */
   valueFallback?: ReactNode
+  /** Option labels are words (e.g. "Plumbing · Jayanagar"), not mono IDs. */
+  plainLabels?: boolean
+  /** Popup filter placeholder. */
+  filterPlaceholder?: string
 }
 
 /**
@@ -46,7 +50,16 @@ interface EntityPickerProps {
  * closes and returns focus to the trigger. Options are grouped by data
  * source, so live and fixture entities are never mixed unlabeled.
  */
-export function EntityPicker({ label, groups, value, onChange, placeholder = 'Select…', valueFallback }: EntityPickerProps) {
+export function EntityPicker({
+  label,
+  groups,
+  value,
+  onChange,
+  placeholder = 'Select…',
+  valueFallback,
+  plainLabels = false,
+  filterPlaceholder = 'Filter by id, category, zone…',
+}: EntityPickerProps) {
   const id = useId()
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -143,7 +156,7 @@ export function EntityPicker({ label, groups, value, onChange, placeholder = 'Se
   const resultCount = flat.length
 
   return (
-    <div className={styles.wrap} ref={rootRef}>
+    <div className={styles.wrap} ref={rootRef} data-plain={plainLabels}>
       <span className={styles.label} id={`${id}-label`}>
         {label}
       </span>
@@ -190,7 +203,7 @@ export function EntityPicker({ label, groups, value, onChange, placeholder = 'Se
             aria-autocomplete="list"
             aria-activedescendant={activeId ? optionDomId(activeId) : undefined}
             aria-label={`Filter ${label.toLowerCase()} list`}
-            placeholder={`Filter by id, category, zone…`}
+            placeholder={filterPlaceholder}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={onInputKeyDown}

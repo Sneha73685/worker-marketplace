@@ -15,6 +15,18 @@ port 8000). Its base URL comes from `VITE_DEMO_API_BASE` in `.env`
 (override per machine in `.env.local`). With the backend down, live panels
 show a local error with Retry; every other control keeps working.
 
+## Marketplace: the customer view
+
+`/marketplace` is a read-only, customer-facing view of the live demo world
+— not a stage of the chain (not in `app/stages.ts`'s `ALL_STAGES`). It reads
+`/api/tasks` and `/api/ranking/<id>` only, shows `M10HistoryLGBMRanker`'s
+top-N as worker cards with the observable inputs M10 scored (restated from
+served values, never explanations), and never falls back to fixtures. Task
+state is the chain's own: the `task` URL param, defaulted and carried by
+`useLiveTask`. Cards link to `/ranking?task=…&worker=…`; a bridge links to
+Candidates, Ranking, Exposure, Behavior (this request) and Evaluation,
+Inference (pooled). A research demonstration — no transactional actions.
+
 ## Structure: the canonical research chain
 
 | # | Stage | Route | Data | Primary instrument |
@@ -57,6 +69,7 @@ src/ui/           primitives: Panel, Inspector, DataTable, Tabs, SegmentedContro
                   SelectableList, KeyValueList, Readout, StateTag, Provenance, Disclosure, Term, …
 src/instruments/  hand-rolled SVG/CSS instruments (no chart library) — see its README
 src/stages/       one folder per stage
+src/marketplace/  the Marketplace customer view (MarketplaceView, WorkerCard, signals)
 src/lib/api/      THE data boundary — see its README
 src/lib/hooks/    useResource, useMediaQuery, useOverflowFocusable
 src/lib/format/   number / id / feature formatting

@@ -285,10 +285,26 @@ npm run dev
 Serves at `http://localhost:5173`, and reads the backend at the URL in
 `VITE_DEMO_API_BASE` (`frontend/.env`, default `http://localhost:8000`).
 
-`frontend/` is a React 19 + TypeScript + Vite research workbench — a visual
-instrument panel for inspecting the pipeline, not a second backend. It is
-organized as the research chain, one route per stage; `/` redirects to
-`/brief`:
+`frontend/` is a React 19 + TypeScript + Vite app — a visual presentation
+layer over the pipeline, not a second backend — with two surfaces: a
+Marketplace customer view and the Research Workbench. `/` redirects to
+`/brief`, the Workbench's entry point.
+
+**Marketplace (customer view) — `/marketplace`.** A read-only,
+customer-facing view of the synthetic marketplace, backed by the live demo
+backend only. A visitor picks one of the demo world's requests
+(`GET /api/tasks`) and sees the workers `M10HistoryLGBMRanker` puts in its
+top-N (`GET /api/ranking/<task_id>`), each card showing the worker's
+observable profile and the observable inputs M10 scored — restated from the
+served values, not explanations (M10 reports no per-feature contributions).
+It is explicitly a research demonstration, not a transactional marketplace:
+there is no booking, contact, payment or account flow, and nothing is
+fabricated (no names, photos or ratings). Each request links into the
+Workbench — Ranking, Exposure and Behavior on that request, Evaluation and
+Inference across the test split — using the Workbench's own task state. With
+the backend down it shows "Live marketplace unavailable" and no fixture.
+
+**Research Workbench.** The research chain, one route per stage:
 
 | # | Stage | Route | Data |
 |---|---|---|---|
@@ -399,7 +415,7 @@ worker-marketplace/
 ├── runs/                       # persisted run artifacts from executed experiments
 ├── demo/                       # read-only Flask adapter over the pipeline (M11) — python -m demo.app
 ├── tests/                      # pytest suite (71 files, 1991 tests)
-└── frontend/                   # The Signal Deck — research workbench; stages 01–07 live, Experiments fixture-backed
+└── frontend/                   # The Signal Deck — Marketplace customer view (live) + research workbench (stages 01–07 live, Experiments fixture-backed)
 ```
 
 ## Design language, briefly

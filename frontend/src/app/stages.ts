@@ -124,6 +124,14 @@ export const STAGES: StageInfo[] = [
 
 export const ALL_STAGES: StageInfo[] = [BRIEF, ...STAGES]
 
+/**
+ * The customer-facing Marketplace view — a presentation surface over the
+ * same live ranking, deliberately NOT a stage of the research chain (no
+ * index, no research question, not in ALL_STAGES), so the rail, stepper
+ * and Brief chain index keep describing the chain alone.
+ */
+export const MARKETPLACE = { id: 'marketplace', label: 'Marketplace', path: '/marketplace' } as const
+
 export function stageById(id: string): StageInfo {
   const stage = ALL_STAGES.find((s) => s.id === id)
   if (!stage) throw new Error(`Unknown stage ${id}`)
