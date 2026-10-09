@@ -24,6 +24,8 @@ import type {
 } from '../lib/types'
 import { useReference } from '../stages/shared/useReference'
 import { STATUS_LABEL, URGENCY_OPTIONS } from './labels'
+import { clearRecoveryRecord, readRecoveryRecord, writeRecoveryRecord } from './requestRecovery'
+import type { RecoveryRecord } from './requestRecovery'
 import { WorkerCard } from './WorkerCard'
 import styles from './Marketplace.module.css'
 
@@ -94,6 +96,15 @@ type RecommendationsState =
   | { status: 'ready'; data: MarketplaceRecommendations }
   | { status: 'error'; message: string }
 
+/** Restoring this tab's saved request after a reload (see requestRecovery). */
+type RecoveryState =
+  | { status: 'none' }
+  | { status: 'restoring' }
+  /** Transient failure: the saved record is kept and the customer can retry. */
+  | { status: 'failed'; message: string; offline: boolean }
+  /** The saved request no longer exists or isn't this customer's: record cleared. */
+  | { status: 'lost' }
+
 const OFFLINE_HINT = 'For developers: start the backend from the repository root with python -m demo.app.'
 
 function errorMessage(error: unknown): string {
@@ -149,9 +160,11 @@ async function generateOnce(requestId: string, signal: AbortSignal): Promise<Mar
  * request and the latest stored set (it does not re-rank). Requesting a
  * worker sends them the request (REQUESTED); it is not an acceptance.
  *
- * IDs live in component state only — never in the URL, and no personal
- * data either. There is no sign-in yet: these are unauthenticated
- * development endpoints, and nothing here verifies who the customer is.
+ * IDs live in component state — never in the URL, and no personal data
+ * either. The current request's two IDs are also kept in this tab's
+ * sessionStorage (requestRecovery.ts) so a reload restores it from the
+ * backend. There is no sign-in yet: these are unauthenticated development
+ * endpoints, and nothing here verifies who the customer is.
  */
 export function MarketplaceView() {
   const { zones, categories } = useReference()
@@ -172,6 +185,11 @@ export function MarketplaceView() {
   // 'cancelling' while the backend call is in flight.
   const [cancelStep, setCancelStep] = useState<'idle' | 'confirming' | 'cancelling'>('idle')
   const [cancelError, setCancelError] = useState<string | null>(null)
+  // This tab's saved request, read once on mount (a malformed record is
+  // removed by the read). Cleared from the ref once restored or found gone.
+  const [savedRequest] = useState(() => readRecoveryRecord())
+  const pendingRecovery = useRef<RecoveryRecord | null>(savedRequest.kind === 'record' ? savedRequest.record : null)
+  const [recovery, setRecovery] = useState<RecoveryState>(() => (savedRequest.kind === 'record' ? { status: 'restoring' } : { status: 'none' }))
   const statusRef = useRef<HTMLDivElement>(null)
   const keepRequestRef = useRef<HTMLButtonElement>(null)
   const cancelButtonRef = useRef<HTMLButtonElement>(null)
@@ -213,6 +231,16 @@ export function MarketplaceView() {
       mountedRef.current = false
       opRef.current?.abort()
     }
+  }, [])
+
+  // Restore the saved request once, after mount. Deferred so StrictMode's
+  // dev-only mount → unmount → mount starts it exactly once (the first
+  // timer is cleared before it fires).
+  useEffect(() => {
+    if (!pendingRecovery.current) return
+    const timer = setTimeout(() => void recover(), 0)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // Opening the cancel confirmation moves focus into it (to the safe choice);
@@ -320,6 +348,12 @@ export function MarketplaceView() {
         customer = await createCachedCustomer(input, signal)
         created = await createRequest(customer.id)
       }
+      // The request now exists: it becomes this tab's request to restore
+      // after a reload (replacing any earlier one), before workers are asked
+      // for — so a failed generation still leaves it recoverable.
+      writeRecoveryRecord({ customerId: customer.id, serviceRequestId: created.id })
+      pendingRecovery.current = null
+      setRecovery({ status: 'none' })
       setSession({ customerId: customer.id, request: created })
       setRecs({ status: 'loading' })
       setSubmitting('recommendations')
@@ -348,6 +382,69 @@ export function MarketplaceView() {
       end(op)
       if (mountedRef.current) {
         setSubmitting(null)
+        if (signal.aborted) settleInterruptedLoad()
+      }
+    }
+  }
+
+  /** Restore this tab's saved request after a reload — GETs only: it never
+   * creates a customer or a request and never generates recommendations.
+   * A missing request or one owned by another customer clears the record;
+   * any other failure keeps it so the customer can retry. */
+  async function recover() {
+    const record = pendingRecovery.current
+    if (!record) return
+    const op = begin()
+    if (!op) return
+    const { signal } = op
+    const forget = () => {
+      clearRecoveryRecord()
+      pendingRecovery.current = null
+      setRecovery({ status: 'lost' })
+      setAnnouncement('Your previous request could not be recovered.')
+    }
+    setRecovery({ status: 'restoring' })
+    setAnnouncement('Restoring your saved request…')
+    try {
+      const request = await getServiceRequest(record.serviceRequestId, signal)
+      if (request.customerId !== record.customerId) {
+        forget()
+        return
+      }
+      pendingRecovery.current = null
+      setSession({ customerId: record.customerId, request })
+      setRecovery({ status: 'none' })
+      setRecs({ status: 'loading' })
+      try {
+        const latest = await getLatestRecommendations(request.id, signal)
+        setServiceRequest(latest.request)
+        setRecs({ status: 'ready', data: latest })
+        setAnnouncement(`Restored your saved request. Status: ${STATUS_LABEL[latest.request.status].toLowerCase()}.`)
+      } catch (error) {
+        if (signal.aborted) return
+        const noneStored = error instanceof MarketplaceApiError && error.code === 'recommendation_not_found'
+        if (noneStored && request.status !== 'OPEN') {
+          // Never recommended and no longer open: only its status to show.
+          setRecs({ status: 'idle' })
+          setAnnouncement(`Restored your saved request. Status: ${STATUS_LABEL[request.status].toLowerCase()}.`)
+        } else {
+          // Retry is refresh(): it reads the stored set before generating one.
+          setRecs({ status: 'error', message: noneStored ? 'No workers have been loaded for this request yet.' : errorMessage(error) })
+          setAnnouncement('Restored your saved request, but its workers could not be loaded.')
+        }
+      }
+    } catch (error) {
+      if (signal.aborted) return
+      if (error instanceof MarketplaceApiError && error.code === 'service_request_not_found') {
+        forget()
+      } else {
+        setRecovery({ status: 'failed', message: errorMessage(error), offline: error instanceof MarketplaceApiError && error.status === null })
+        setAnnouncement('Your saved request could not be restored right now.')
+      }
+    } finally {
+      end(op)
+      if (mountedRef.current) {
+        setRecovery((r) => (r.status === 'restoring' ? { status: 'failed', message: 'Restoring your request was interrupted.', offline: false } : r))
         if (signal.aborted) settleInterruptedLoad()
       }
     }
@@ -487,7 +584,7 @@ export function MarketplaceView() {
     }
   }
 
-  const busy = submitting !== null || refreshing || requesting !== null || cancelStep === 'cancelling'
+  const busy = submitting !== null || refreshing || requesting !== null || cancelStep === 'cancelling' || recovery.status === 'restoring'
 
   return (
     <>
@@ -631,6 +728,19 @@ export function MarketplaceView() {
         <p className="visually-hidden" role="status" aria-live="polite">
           {announcement}
         </p>
+
+        {recovery.status === 'restoring' ? <LoadingState label="Restoring your saved request…" minHeight={160} /> : null}
+        {recovery.status === 'failed' ? (
+          <ErrorState
+            title="We couldn’t restore your saved request."
+            message={recovery.offline ? `${recovery.message} ${OFFLINE_HINT}` : `${recovery.message} It’s still saved in this tab — try again.`}
+            onRetry={busy ? undefined : () => void recover()}
+            minHeight={160}
+          />
+        ) : null}
+        {recovery.status === 'lost' ? (
+          <p className={styles.notice}>Your previous request could not be recovered. Send a new request above to find workers.</p>
+        ) : null}
 
         {serviceRequest ? (
           <section className={styles.results} aria-labelledby="mk-results-heading">
