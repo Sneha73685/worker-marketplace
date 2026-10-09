@@ -164,6 +164,23 @@ def test_create_rejects_missing_required_field(client, field):
     assert field in body["message"]
 
 
+@pytest.mark.parametrize("field", ["name", "bio"])
+def test_create_rejects_text_that_is_not_valid_unicode(client, db_path, field):
+    # An unpaired UTF-16 surrogate: valid JSON, not storable as UTF-8 text.
+    raw = client.application.json.dumps(_body(**{field: "SURROGATE-HERE"})).replace("SURROGATE-HERE", "text \\ud800")
+    body = _assert_error(client.post(WORKERS, data=raw, content_type="application/json"), 400, "invalid_field")
+    assert field in body["message"]
+    if db_path.exists():
+        with db.transaction(db_path) as conn:
+            assert db.list_workers(conn) == []
+
+
+def test_create_accepts_non_ascii_text(client):
+    response = client.post(WORKERS, json=_body(name="रवि कुमार", bio="Plumber — 20 yrs 🔧"))
+    assert response.status_code == 201
+    assert (response.get_json()["name"], response.get_json()["bio"]) == ("रवि कुमार", "Plumber — 20 yrs 🔧")
+
+
 def test_invalid_create_writes_nothing(client, db_path):
     client.post(WORKERS, json=_body(skills=["not_a_skill"]))
     if db_path.exists():

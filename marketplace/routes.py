@@ -16,7 +16,8 @@ owns the record it reads or edits (authorization arrives with identity).
     POST  /api/marketplace/customers                                create a customer
     GET   /api/marketplace/customers/<customer_id>                  read one customer
     GET   /api/marketplace/customers/<customer_id>/service-requests that customer's requests only
-    POST  /api/marketplace/service-requests                         create an OPEN request
+    POST  /api/marketplace/service-requests                         create an OPEN request (optionally idempotent)
+    GET   /api/marketplace/service-request-by-key                   the request created under an Idempotency-Key
     GET   /api/marketplace/service-requests/<request_id>            read one request
     PATCH /api/marketplace/service-requests/<request_id>            edit an OPEN request
     POST  /api/marketplace/service-requests/<request_id>/cancel     OPEN -> CANCELLED
@@ -27,6 +28,7 @@ owns the record it reads or edits (authorization arrives with identity).
     POST  /api/marketplace/service-requests/<request_id>/decline          worker:   REQUESTED -> OPEN
     POST  /api/marketplace/service-requests/<request_id>/complete         worker:   ACCEPTED -> COMPLETED
     GET   /api/marketplace/workers/<worker_id>/service-requests           that worker's REQUESTED/ACCEPTED requests
+    GET   /api/marketplace/dev/demo-workers                               DEVELOPMENT: the seeded demo profiles only
 
 Until identity exists, the acting worker is named by `worker_id` in the
 body of accept/decline/complete; it must be the request's assigned worker.
@@ -40,11 +42,12 @@ simulator tasks, interactions, exposure, ground truth or experiment data.
 """
 
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, jsonify, request, url_for
 
-from marketplace import db, lifecycle
+from marketplace import db, demo_seed, lifecycle
 from marketplace.recommender import RecommenderContext, request_snapshot
 from marketplace.validation import ValidationError
 
@@ -74,6 +77,12 @@ SERVICE_REQUEST_READ_ONLY = (
 )
 
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+
+# Names the logical submission a POST /service-requests belongs to
+# (docs/marketplace.md, "Idempotent creation"). Header only: keys never
+# appear in URLs.
+IDEMPOTENCY_HEADER = "Idempotency-Key"
+REPLAYED_HEADER = "Idempotent-Replayed"
 
 RECOMMENDER_CONFIG_KEY = "MARKETPLACE_RECOMMENDER"
 
@@ -255,6 +264,34 @@ def _worker_or_404(conn, worker_id: str) -> dict:
     return worker
 
 
+def _idempotency_key(*, required: bool) -> str | None:
+    """The request's Idempotency-Key as a lowercase canonical UUID; None
+    when it is absent and not required. Any other form (braces, urn:,
+    missing hyphens, whitespace) is rejected rather than guessed at."""
+    raw = request.headers.get(IDEMPOTENCY_HEADER)
+    if raw is None:
+        if required:
+            raise ApiError(400, "missing_idempotency_key", f"the {IDEMPOTENCY_HEADER} header is required")
+        return None
+    try:
+        key = str(uuid.UUID(raw))
+    except ValueError:
+        key = None
+    if key is None or key != raw.lower():
+        raise ApiError(400, "invalid_idempotency_key", f"the {IDEMPOTENCY_HEADER} header must be a UUID")
+    return key
+
+
+def _check_new_service_request_fields(body: dict) -> None:
+    _reject_unknown_fields(body, SERVICE_REQUEST_REQUIRED + SERVICE_REQUEST_OPTIONAL, SERVICE_REQUEST_READ_ONLY)
+    _require_fields(body, SERVICE_REQUEST_REQUIRED)
+
+
+def _require_request_customer(conn, body: dict) -> None:
+    if not isinstance(body["customer_id"], str) or db.get_customer(conn, body["customer_id"]) is None:
+        raise ApiError(400, "unknown_customer", f"no customer with id {body['customer_id']!r}")
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -338,17 +375,90 @@ def list_customer_service_requests(customer_id: str):
 @marketplace_bp.post("/service-requests")
 def create_service_request():
     """Always created OPEN; status and the requested worker are never
-    client-supplied."""
-    body = _json_object()
-    _reject_unknown_fields(body, SERVICE_REQUEST_REQUIRED + SERVICE_REQUEST_OPTIONAL, SERVICE_REQUEST_READ_ONLY)
-    _require_fields(body, SERVICE_REQUEST_REQUIRED)
+    client-supplied.
 
+    With an Idempotency-Key header the create is idempotent: the key names
+    one logical submission, and every POST carrying it converges on one
+    request. In order --
+
+      1. header syntax              -> 400 invalid_idempotency_key
+      2. body is a JSON object      -> 400 malformed_request
+      3. BEGIN IMMEDIATE, look the key up (under the write lock):
+         - found, same fingerprint  -> 200, the request as it is now
+           (Idempotent-Replayed: true; nothing is re-validated, so a
+           committed key replays even if validation rules change)
+         - found, other fingerprint -> 409 idempotency_key_reused
+      4. key not found: permitted and required fields (400 unknown_field /
+         read_only_field / missing_fields), customer exists (400
+         unknown_customer), field values (400 invalid_field)
+      5. insert the request and its idempotency row, commit -> 201
+
+    Steps 1-2 say nothing about whether the key is in use. A 400 from step
+    4 means the key had no request while this POST held the lock and
+    nothing was written; those checks are deterministic, so any other POST
+    with the same key and body is rejected the same way. Without the header
+    the create behaves exactly as before (no idempotency)."""
+    idempotency_key = _idempotency_key(required=False)
+    body = _json_object()
+    if idempotency_key is None:
+        _check_new_service_request_fields(body)
+        db.init_db()
+        with db.transaction() as conn:
+            _require_request_customer(conn, body)
+            service_request = db.create_service_request(conn, **body)
+        return _created(service_request, ".get_service_request", request_id=service_request["id"])
+
+    payload_sha256 = db.service_request_fingerprint(body)
+    db.init_db()
+    with db.transaction(immediate=True) as conn:
+        existing = db.get_idempotency_record(conn, idempotency_key)
+        if existing is None:
+            _check_new_service_request_fields(body)
+            _require_request_customer(conn, body)
+            service_request = db.create_keyed_service_request(
+                conn, idempotency_key=idempotency_key, payload_sha256=payload_sha256, **body,
+            )
+        elif existing["payload_sha256"] != payload_sha256:
+            raise ApiError(
+                409, "idempotency_key_reused",
+                f"this {IDEMPOTENCY_HEADER} was already used to create a request with a different body",
+            )
+        else:
+            service_request = db.get_service_request(conn, existing["request_id"])
+    if existing is None:
+        return _created(service_request, ".get_service_request", request_id=service_request["id"])
+    response = jsonify(service_request)
+    response.headers["Location"] = url_for(".get_service_request", request_id=service_request["id"])
+    response.headers[REPLAYED_HEADER] = "true"
+    return response, 200
+
+
+@marketplace_bp.get("/service-request-by-key")
+def get_service_request_by_key():
+    """The request created under the Idempotency-Key header's key, as it is
+    now; 404 idempotency_key_not_found if none is committed.
+
+    A plain read, deliberately without a lock: it sees only committed rows,
+    and no lock could know about a POST still in transit. A 404 therefore
+    means only "nothing committed under this key yet" -- never that a
+    delayed POST carrying it cannot still arrive and commit. Clients must
+    keep the key and retry the same POST, not start over with a new one.
+    Responses are never cached (Cache-Control: no-store)."""
+    idempotency_key = _idempotency_key(required=True)
     db.init_db()
     with db.transaction() as conn:
-        if not isinstance(body["customer_id"], str) or db.get_customer(conn, body["customer_id"]) is None:
-            raise ApiError(400, "unknown_customer", f"no customer with id {body['customer_id']!r}")
-        service_request = db.create_service_request(conn, **body)
-    return _created(service_request, ".get_service_request", request_id=service_request["id"])
+        service_request = db.get_service_request_by_idempotency_key(conn, idempotency_key)
+    if service_request is None:
+        raise ApiError(404, "idempotency_key_not_found", f"no request has been created under this {IDEMPOTENCY_HEADER}")
+    return jsonify(service_request)
+
+
+@marketplace_bp.after_request
+def _never_cache_key_lookups(response):
+    # Every answer for the lookup endpoint, errors included.
+    if request.endpoint == "marketplace.get_service_request_by_key":
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @marketplace_bp.get("/service-requests/<request_id>")
@@ -483,6 +593,21 @@ def list_worker_service_requests(worker_id: str):
     return jsonify({"worker_id": worker_id, "count": len(service_requests), "service_requests": service_requests})
 
 
+# Development ----------------------------------------------------------------
+
+@marketplace_bp.get("/dev/demo-workers")
+def list_demo_workers():
+    """DEVELOPMENT ONLY: the fictional profiles marketplace/demo_seed.py
+    seeded, so the worker inbox has someone to open. Never a worker
+    directory: any worker not in demo_seed.DEMO_WORKER_IDS is never
+    returned, and only public profile fields are (no phone). Choosing one
+    proves nothing about who is calling."""
+    db.init_db()
+    with db.transaction() as conn:
+        workers = [_public_worker(worker) for worker in demo_seed.list_demo_workers(conn)]
+    return jsonify({"count": len(workers), "workers": workers})
+
+
 _only("/health", ("GET",))
 _only("/workers", ("POST",))
 _only("/workers/<worker_id>", ("GET", "PATCH"))
@@ -490,6 +615,7 @@ _only("/customers", ("POST",))
 _only("/customers/<customer_id>", ("GET",))
 _only("/customers/<customer_id>/service-requests", ("GET",))
 _only("/service-requests", ("POST",))
+_only("/service-request-by-key", ("GET",))
 _only("/service-requests/<request_id>", ("GET", "PATCH"))
 _only("/service-requests/<request_id>/cancel", ("POST",))
 _only("/service-requests/<request_id>/recommendations", ("GET", "POST"))
@@ -498,3 +624,4 @@ _only("/service-requests/<request_id>/accept", ("POST",))
 _only("/service-requests/<request_id>/decline", ("POST",))
 _only("/service-requests/<request_id>/complete", ("POST",))
 _only("/workers/<worker_id>/service-requests", ("GET",))
+_only("/dev/demo-workers", ("GET",))

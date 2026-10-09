@@ -21,6 +21,8 @@ config/zones.yaml are the source of truth; no simulator code is imported).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sqlite3
 import uuid
@@ -40,6 +42,11 @@ SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 
 # Research-owned directories the marketplace database may never live in.
 RESEARCH_DATA_DIRS = (REPO_ROOT / "data", REPO_ROOT / "runs")
+
+# How long a connection waits for another connection's lock before sqlite3
+# raises OperationalError ("database is locked"). sqlite3's own default,
+# named so it is explicit (and adjustable in tests).
+BUSY_TIMEOUT_SECONDS = 5.0
 
 # The service-request fields a customer may set (at creation) or edit
 # (while OPEN). Everything else -- customer_id, status, the requested
@@ -89,18 +96,31 @@ def connect(db_path: str | os.PathLike | None = None) -> sqlite3.Connection:
     Creates the database's parent directory if needed."""
     path = resolve_db_path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
 @contextmanager
-def transaction(db_path: str | os.PathLike | None = None) -> Iterator[sqlite3.Connection]:
+def transaction(db_path: str | os.PathLike | None = None, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
     """One connection, one transaction: commits on success, rolls back on
-    any exception, always closes."""
+    any exception, always closes. Whoever opens it owns it: the functions
+    below never begin or commit a transaction themselves (they nest
+    savepoints inside the caller's).
+
+    By default the transaction is deferred -- sqlite3 begins it at the
+    first write, so reads before that run outside it. `immediate=True`
+    begins it with BEGIN IMMEDIATE before anything runs, taking the
+    database's write lock up front, so a read-then-write (an idempotency-key
+    lookup and the inserts it decides on) cannot interleave with another
+    writer. A connection that cannot get the lock within
+    BUSY_TIMEOUT_SECONDS raises sqlite3.OperationalError ("database is
+    locked") having written nothing."""
     conn = connect(db_path)
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except BaseException:
@@ -189,14 +209,18 @@ def create_worker(
     skills=(),
     verification_status: str = "unverified",
     availability: str = "available",
+    worker_id: str | None = None,
 ) -> dict:
+    """`worker_id` exists for the development seed only (marketplace/demo_seed.py),
+    which needs stable ids to stay idempotent. Routes never pass it: POST
+    /workers rejects an `id`/`worker_id` field."""
     worker = {
         "name": name, "phone": phone, "zone_id": zone_id, "service_radius_km": service_radius_km,
         "category_id": category_id, "years_experience": years_experience, "price": price, "bio": bio,
         "verification_status": verification_status, "availability": availability,
     }
     validate_worker(worker, skills)
-    worker = {"id": _new_id(), **worker, "created_at": _now()}
+    worker = {"id": worker_id or _new_id(), **worker, "created_at": _now()}
     with _savepoint(conn, "create_worker"):
         conn.execute(
             """INSERT INTO worker (id, name, phone, zone_id, service_radius_km, category_id, years_experience,
@@ -292,6 +316,83 @@ def create_service_request(
 def get_service_request(conn: sqlite3.Connection, request_id: str) -> dict | None:
     row = conn.execute("SELECT * FROM service_request WHERE id = ?", (request_id,)).fetchone()
     return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Idempotent creation (docs/marketplace.md, "Idempotent creation"). The
+# client's Idempotency-Key identifies the logical submission; the payload
+# fingerprint only detects a key reused for a different body -- it never
+# identifies a request.
+# ---------------------------------------------------------------------------
+
+# The optional create fields: omitting one means the same as sending null.
+SERVICE_REQUEST_OPTIONAL_FIELDS = ("category_id", "budget", "urgency")
+
+
+def _canonical_json_value(value):
+    """JSON numbers compare by value: an integral float (5.0, 5e0) becomes
+    the int it equals, so it fingerprints like 5. Booleans stay booleans
+    (True is not 1). Every other value is kept as decoded."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {key: _canonical_json_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_canonical_json_value(item) for item in value]
+    return value
+
+
+def service_request_fingerprint(body: dict) -> str:
+    """SHA-256 (hex) of the normalized create body: every field the client
+    sent -- including ones the create would reject, so a key's mismatch
+    check never depends on validation -- with omitted optional fields set to
+    null and numbers compared by value. Strings are compared exactly (no
+    trimming or Unicode normalization). Canonical JSON: sorted keys, no
+    whitespace, ASCII-escaped."""
+    normalized = {field: None for field in SERVICE_REQUEST_OPTIONAL_FIELDS} | _canonical_json_value(body)
+    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def get_idempotency_record(conn: sqlite3.Connection, idempotency_key: str) -> dict | None:
+    """The {request_id, payload_sha256} committed under this key, or None."""
+    row = conn.execute(
+        "SELECT request_id, payload_sha256 FROM service_request_idempotency WHERE idempotency_key = ?",
+        (idempotency_key,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_service_request_by_idempotency_key(conn: sqlite3.Connection, idempotency_key: str) -> dict | None:
+    """The request created under this key, or None if none is committed."""
+    row = conn.execute(
+        """SELECT service_request.* FROM service_request_idempotency
+           JOIN service_request ON service_request.id = service_request_idempotency.request_id
+           WHERE service_request_idempotency.idempotency_key = ?""",
+        (idempotency_key,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def create_keyed_service_request(
+    conn: sqlite3.Connection, *, idempotency_key: str, payload_sha256: str, **fields,
+) -> dict:
+    """create_service_request plus its idempotency row, all-or-nothing. The
+    caller owns the transaction and must have opened it with
+    `transaction(immediate=True)` and found no row for the key in it, so no
+    other writer can have recorded the key in between."""
+    if not conn.in_transaction:
+        raise RuntimeError("create_keyed_service_request needs the caller's transaction(immediate=True)")
+    with _savepoint(conn, "create_keyed_service_request"):
+        service_request = create_service_request(conn, **fields)
+        conn.execute(
+            """INSERT INTO service_request_idempotency (idempotency_key, request_id, payload_sha256, created_at)
+               VALUES (?, ?, ?, ?)""",
+            (idempotency_key, service_request["id"], payload_sha256, _now()),
+        )
+    return service_request
 
 
 def list_service_requests(

@@ -69,6 +69,20 @@ CREATE INDEX IF NOT EXISTS service_request_customer_idx ON service_request (cust
 CREATE INDEX IF NOT EXISTS service_request_worker_idx ON service_request (requested_worker_id, status);
 CREATE INDEX IF NOT EXISTS service_request_status_idx ON service_request (status);
 
+-- One row per request created through a keyed POST /service-requests
+-- (docs/marketplace.md, "Idempotent creation"): the client's
+-- Idempotency-Key, the request it created, and the SHA-256 of the
+-- normalized body it was created from. Written in the same transaction as
+-- its service_request row and never updated or deleted, so a late retry of
+-- the same key always finds it. Kept out of service_request so a request's
+-- API representation is unchanged.
+CREATE TABLE IF NOT EXISTS service_request_idempotency (
+    idempotency_key  TEXT PRIMARY KEY,
+    request_id       TEXT NOT NULL UNIQUE REFERENCES service_request (id),
+    payload_sha256   TEXT NOT NULL,
+    created_at       TEXT NOT NULL
+);
+
 -- One recommender run for one request (docs/marketplace.md). A request can
 -- be recommended for more than once (edited while OPEN, new workers), so
 -- every run is its own set. request_snapshot is the exact observable task

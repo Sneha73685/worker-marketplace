@@ -8,11 +8,12 @@ import {
   declineServiceRequest,
   getServiceRequest,
   getWorkerInbox,
+  listDemoWorkers,
   MarketplaceApiError,
 } from '../lib/api'
 import { categoryLabel, zoneName } from '../lib/derive'
 import { dateTime, rupees } from '../lib/format'
-import type { Category, MarketplaceServiceRequest, ServiceRequestStatus, Zone } from '../lib/types'
+import type { Category, MarketplaceServiceRequest, PublicWorkerProfile, ServiceRequestStatus, Zone } from '../lib/types'
 import { useReference } from '../stages/shared/useReference'
 import { MARKETPLACE } from '../app/stages'
 import { STATUS_LABEL, URGENCY_OPTIONS } from './labels'
@@ -160,6 +161,11 @@ export function WorkerInboxView() {
       document.getElementById(ids.workerId)?.focus()
       return
     }
+    openFor(id)
+  }
+
+  function openFor(id: string) {
+    setIdInput(id)
     setIdError(null)
     setFeedback(null)
     setWorkerId(id)
@@ -270,6 +276,10 @@ export function WorkerInboxView() {
           <p className={styles.lede}>Requests customers have sent you, and the jobs you’ve accepted.</p>
         </header>
 
+        {import.meta.env.DEV ? (
+          <DemoWorkerPicker zones={zones} categories={categories} selectedId={workerId} disabled={busy} onSelect={openFor} />
+        ) : null}
+
         <form className={styles.requestForm} onSubmit={openInbox} noValidate aria-label="Open a worker inbox">
           <div className={styles.field}>
             <label htmlFor={ids.workerId} className={styles.label}>
@@ -362,6 +372,94 @@ export function WorkerInboxView() {
         ) : null}
       </div>
     </>
+  )
+}
+
+type DemoWorkersState =
+  | { status: 'loading' }
+  | { status: 'ready'; workers: PublicWorkerProfile[] }
+  | { status: 'error'; message: string }
+
+/**
+ * DEVELOPMENT ONLY (rendered under import.meta.env.DEV): the fictional
+ * demo workers seeded by `python -m marketplace.demo_seed`, from the
+ * backend's /dev/demo-workers — so their inboxes can be opened without
+ * copying a UUID. Choosing one is not signing in as them.
+ */
+function DemoWorkerPicker({
+  zones,
+  categories,
+  selectedId,
+  disabled,
+  onSelect,
+}: {
+  zones: Zone[]
+  categories: Category[]
+  selectedId: string | null
+  disabled: boolean
+  onSelect: (workerId: string) => void
+}) {
+  const [state, setState] = useState<DemoWorkersState>({ status: 'loading' })
+  const ids = { select: useId(), hint: useId() }
+
+  useEffect(() => {
+    const controller = new AbortController()
+    listDemoWorkers(controller.signal).then(
+      (workers) => setState({ status: 'ready', workers }),
+      (error) => {
+        if (!controller.signal.aborted) setState({ status: 'error', message: errorMessage(error) })
+      },
+    )
+    return () => controller.abort()
+  }, [])
+
+  let body
+  if (state.status === 'loading') {
+    body = <p className={styles.fieldHint}>Loading demo workers…</p>
+  } else if (state.status === 'error') {
+    body = <p className={styles.fieldHint}>Demo workers couldn’t be loaded ({state.message}). You can still enter a worker ID below.</p>
+  } else if (state.workers.length === 0) {
+    body = (
+      <p className={styles.fieldHint}>
+        No demo workers in this database yet. From the repository root run <code>python -m marketplace.demo_seed</code>, then reload this page.
+      </p>
+    )
+  } else {
+    const selected = state.workers.some((w) => w.id === selectedId) ? selectedId! : ''
+    body = (
+      <>
+        <select
+          id={ids.select}
+          className={styles.select}
+          value={selected}
+          disabled={disabled}
+          aria-describedby={ids.hint}
+          onChange={(e) => {
+            if (e.target.value) onSelect(e.target.value)
+          }}
+        >
+          <option value="">Choose a demo worker…</option>
+          {state.workers.map((w) => (
+            <option key={w.id} value={w.id}>
+              {w.name} — {categoryLabel(categories, w.categoryId)}, {zoneName(zones, w.zoneId)}
+              {w.availability === 'unavailable' ? ' (unavailable)' : ''}
+            </option>
+          ))}
+        </select>
+        <p className={styles.fieldHint} id={ids.hint}>
+          Fictional profiles from the development seed. Choosing one opens their real inbox; it doesn’t sign you in as them.
+        </p>
+      </>
+    )
+  }
+
+  return (
+    <div className={styles.field}>
+      <label htmlFor={state.status === 'ready' && state.workers.length > 0 ? ids.select : undefined} className={styles.label}>
+        Demo worker <span className={styles.demoBadge}>Development only</span>
+      </label>
+      {body}
+    </div>
   )
 }
 

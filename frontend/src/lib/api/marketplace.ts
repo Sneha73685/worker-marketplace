@@ -41,12 +41,23 @@ export class MarketplaceApiError extends Error {
   }
 }
 
-async function call(method: 'GET' | 'POST', path: string, body?: object, signal?: AbortSignal): Promise<unknown> {
+/** One request: the HTTP status and the parsed JSON body of a 2xx
+ * response. Failures are MarketplaceApiErrors: `status` null when the
+ * backend could not be reached, else the response's status — so a 2xx
+ * whose body could not be read or parsed is still recognizable as a
+ * success. An aborted request rethrows the abort. */
+async function send(
+  method: 'GET' | 'POST',
+  path: string,
+  body?: object,
+  signal?: AbortSignal,
+  headers?: Record<string, string>,
+): Promise<{ status: number; parsed: unknown }> {
   let response: Response
   try {
     response = await fetch(`${BASE}${path}`, {
       method,
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     })
@@ -55,7 +66,13 @@ async function call(method: 'GET' | 'POST', path: string, body?: object, signal?
     throw new MarketplaceApiError('We couldn’t reach the marketplace. Check your connection and try again.', null, null)
   }
 
-  const text = await response.text()
+  let text: string
+  try {
+    text = await response.text()
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw new MarketplaceApiError('The marketplace’s response was interrupted before it arrived.', response.status, null)
+  }
   let parsed: unknown
   try {
     parsed = text ? JSON.parse(text) : undefined
@@ -71,7 +88,11 @@ async function call(method: 'GET' | 'POST', path: string, body?: object, signal?
   if (parsed === undefined) {
     throw new MarketplaceApiError(`${method} ${BASE}${path} returned a response that is not JSON.`, response.status, null)
   }
-  return parsed
+  return { status: response.status, parsed }
+}
+
+async function call(method: 'GET' | 'POST', path: string, body?: object, signal?: AbortSignal): Promise<unknown> {
+  return (await send(method, path, body, signal)).parsed
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +194,12 @@ function mapper(route: string) {
     }
   }
 
-  return { customer, serviceRequest, recommendations, inbox }
+  const demoWorkers = (raw: unknown): PublicWorkerProfile[] => {
+    const r = obj(raw, 'response')
+    return read.arr(r.workers, 'workers').map((entry, i) => worker(entry, `workers[${i}]`))
+  }
+
+  return { customer, serviceRequest, recommendations, inbox, demoWorkers }
 }
 
 /** Runs a mapper; a shape error becomes a MarketplaceApiError like any other. */
@@ -196,9 +222,24 @@ export async function createCustomer(input: NewCustomer, signal?: AbortSignal): 
   return mapped(() => mapper('POST /api/marketplace/customers').customer(raw, 'response'))
 }
 
-/** POST /api/marketplace/service-requests — always created OPEN. */
-export async function createServiceRequest(input: NewServiceRequest, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
-  const raw = await call(
+/** The header naming one logical submission (marketplace/routes.py). Keys
+ * travel only in this header — never in a URL. */
+const IDEMPOTENCY_HEADER = 'Idempotency-Key'
+
+/** The backend's 404 code for a key with no committed request. */
+export const IDEMPOTENCY_KEY_NOT_FOUND = 'idempotency_key_not_found'
+
+/**
+ * POST /api/marketplace/service-requests — always created OPEN.
+ * Idempotent: every POST with the same `idempotencyKey` and the same input
+ * converges on one request (201 when this POST created it, 200 when it
+ * already existed); the same key with a different input is 409
+ * `idempotency_key_reused`. A 2xx whose body cannot be read or mapped
+ * throws a MarketplaceApiError carrying that 2xx `status`: the request
+ * exists, so resolve it with getServiceRequestByIdempotencyKey.
+ */
+export async function createServiceRequest(input: NewServiceRequest, idempotencyKey: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  const { status, parsed } = await send(
     'POST',
     '/service-requests',
     {
@@ -210,8 +251,22 @@ export async function createServiceRequest(input: NewServiceRequest, signal?: Ab
       urgency: input.urgency,
     },
     signal,
+    { [IDEMPOTENCY_HEADER]: idempotencyKey },
   )
-  return mapped(() => mapper('POST /api/marketplace/service-requests').serviceRequest(raw, 'response'))
+  try {
+    return mapper('POST /api/marketplace/service-requests').serviceRequest(parsed, 'response')
+  } catch (error) {
+    throw new MarketplaceApiError(error instanceof Error ? error.message : 'The marketplace returned an unexpected response.', status, null)
+  }
+}
+
+/** GET /api/marketplace/service-request-by-key — the request created under
+ * `idempotencyKey` (sent as a header). 404 `idempotency_key_not_found`
+ * means nothing has been committed under the key YET: a delayed POST may
+ * still arrive, so it is never a reason to abandon the key. */
+export async function getServiceRequestByIdempotencyKey(idempotencyKey: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  const { parsed } = await send('GET', '/service-request-by-key', undefined, signal, { [IDEMPOTENCY_HEADER]: idempotencyKey })
+  return mapped(() => mapper('GET /api/marketplace/service-request-by-key').serviceRequest(parsed, 'response'))
 }
 
 /** GET /api/marketplace/service-requests/<id> — the current persisted request. */
@@ -258,6 +313,14 @@ export async function cancelServiceRequest(requestId: string, signal?: AbortSign
 export async function getWorkerInbox(workerId: string, signal?: AbortSignal): Promise<WorkerInbox> {
   const raw = await call('GET', `/workers/${encodeURIComponent(workerId)}/service-requests`, undefined, signal)
   return mapped(() => mapper('GET /api/marketplace/workers/<id>/service-requests').inbox(raw))
+}
+
+/** GET /api/marketplace/dev/demo-workers — DEVELOPMENT ONLY: the fictional
+ * profiles `python -m marketplace.demo_seed` created (public fields only;
+ * empty until it has been run). Not a worker directory and not a sign-in. */
+export async function listDemoWorkers(signal?: AbortSignal): Promise<PublicWorkerProfile[]> {
+  const raw = await call('GET', '/dev/demo-workers', undefined, signal)
+  return mapped(() => mapper('GET /api/marketplace/dev/demo-workers').demoWorkers(raw))
 }
 
 type WorkerAction = 'accept' | 'decline' | 'complete'

@@ -13,8 +13,17 @@ sits **alongside** the research system (`simulator/`, `features/`,
   by `marketplace.db.init_db()` (idempotent), which every endpoint except
   `/api/marketplace/health` calls before touching the database.
 - Schema: `marketplace/schema.sql` — `customer`, `worker`, `worker_skill`,
-  `service_request`. IDs are UUID strings, never simulator IDs such as
-  `worker_000017` or `task_*`.
+  `service_request`, `service_request_idempotency`, `recommendation_set`,
+  `recommendation`. IDs are UUID strings, never simulator IDs such as
+  `worker_000017` or `task_*`. Every statement is `CREATE … IF NOT EXISTS`,
+  so `init_db()` also upgrades an existing database by adding any table it
+  lacks (existing rows are untouched).
+- Transactions: `db.transaction()` is one connection and one transaction,
+  owned by whoever opens it (the functions in `db.py` only nest savepoints
+  inside it). `transaction(immediate=True)` begins with `BEGIN IMMEDIATE`,
+  taking the write lock before the first read; a connection waits up to
+  `db.BUSY_TIMEOUT_SECONDS` (5 s) for a lock, then fails with
+  `database is locked` (→ 500 `internal_error`) having written nothing.
 - Field rules live in `marketplace/validation.py`; categories, skills and
   zones are validated against `config/taxonomy.yaml` and
   `config/zones.yaml`. A worker's skills may be taxonomy `sub_skills` or
@@ -70,12 +79,13 @@ replaces the whole set (`[]` clears it); the update is all-or-nothing. `phone` f
 
 All marketplace endpoints return `{"error", "message"}`: 400
 (`malformed_request`, `missing_fields`, `invalid_field`, `unknown_field`,
-`read_only_field`, `empty_update`, `unknown_customer`), 404
+`read_only_field`, `empty_update`, `unknown_customer`,
+`invalid_idempotency_key`, `missing_idempotency_key`), 404
 (`worker_not_found`, `customer_not_found`, `service_request_not_found`,
-`recommendation_not_found`),
+`recommendation_not_found`, `idempotency_key_not_found`),
 405 (`method_not_allowed`, with an `Allow` header), 409
-(`request_not_open`, `invalid_transition`), 500 (`internal_error`, never
-SQLite's own text), 503 (`recommender_unavailable`).
+(`request_not_open`, `invalid_transition`, `idempotency_key_reused`), 500
+(`internal_error`, never SQLite's own text), 503 (`recommender_unavailable`).
 
 ## Customer API
 
@@ -94,7 +104,8 @@ deliberately no endpoint that lists every customer's requests.
 
 | Method | Path | |
 |---|---|---|
-| POST | `/api/marketplace/service-requests` | create an **OPEN** request → 201, `Location` header |
+| POST | `/api/marketplace/service-requests` | create an **OPEN** request → 201, `Location` header; idempotent with an `Idempotency-Key` header (below) |
+| GET | `/api/marketplace/service-request-by-key` | the request created under the `Idempotency-Key` header's key |
 | GET | `/api/marketplace/service-requests/<id>` | read one request (any caller with the id, for now) |
 | PATCH | `/api/marketplace/service-requests/<id>` | edit an OPEN request |
 | POST | `/api/marketplace/service-requests/<id>/cancel` | OPEN → CANCELLED (no body, or `{}`) |
@@ -124,6 +135,125 @@ deliberately no endpoint that lists every customer's requests.
   `lifecycle.transition_request` and sets `cancelled_at`. Cancelling twice
   is a 409. Cancelling after a worker has been requested belongs to the
   later hire flow.
+
+## Idempotent creation
+
+A browser can lose the response to a create that the backend committed
+(the connection drops, the proxy times out, the tab reloads). Retrying it
+blindly would create a second request. So a create can name its **logical
+submission** with an `Idempotency-Key` header — a UUID the client
+generates once per submission and re-sends on every retry of it. Keys
+travel only in that header, never in a URL.
+
+**`POST /api/marketplace/service-requests` with `Idempotency-Key`**, in
+order (`routes.create_service_request`):
+
+1. Header syntax — a canonical UUID (any case; stored lowercase), else
+   400 `invalid_idempotency_key`.
+2. Body is a JSON object, else 400 `malformed_request`.
+3. In one `BEGIN IMMEDIATE` transaction, the key is looked up **before
+   the body is validated**:
+   - committed, same payload → **200** with the request **as it is now**
+     (e.g. CANCELLED if it was cancelled since), `Location`, and
+     `Idempotent-Replayed: true`. Nothing is re-validated, so a committed
+     key replays even if validation rules change.
+   - committed, different payload → **409 `idempotency_key_reused`**,
+     nothing written — whether or not the new body is valid.
+4. Key not found: permitted and required fields (400 `unknown_field`,
+   `read_only_field`, `missing_fields`), customer exists (400
+   `unknown_customer`), field values (400 `invalid_field`).
+5. The request and its `service_request_idempotency` row are inserted and
+   committed together → **201**. Any failure rolls back both.
+
+A 400 from steps 1–2 says nothing about the key. A 400 from step 4 means no
+request existed for the key while this POST held the write lock and nothing
+was written; those checks are deterministic, so any other POST with the
+same key and body (including a delayed original) is rejected the same way.
+
+**Concurrency.** Because the lookup and the inserts share one immediate
+transaction, two POSTs with the same key are serialized: one creates (201),
+the other then finds the key (200, or 409 if its body differs). One that
+cannot get the lock within the busy timeout gets 500 `internal_error`
+having written nothing; retrying it converges on the same request. The
+primary key on the key and the `UNIQUE` request reference back this up.
+
+**Payload fingerprint.** `db.service_request_fingerprint`: SHA-256 of the
+canonical JSON (sorted keys, no whitespace, ASCII-escaped) of the **whole**
+body, with omitted optional fields (`category_id`, `budget`, `urgency`) set
+to null, and JSON numbers compared by value (`500.0` ≡ `500`; booleans are
+not numbers). Strings are compared exactly (no trimming). The fingerprint
+only detects a key reused for a different body — the key, never the
+payload, identifies the submission.
+
+**Without the header** the create behaves exactly as before: not
+idempotent, every POST creates a request.
+
+**`GET /api/marketplace/service-request-by-key`** (key in the
+`Idempotency-Key` header; 400 `missing_idempotency_key` /
+`invalid_idempotency_key`) returns the request committed under the key —
+its current state, same shape as `GET /service-requests/<id>` — or 404
+`idempotency_key_not_found`. Every response is `Cache-Control: no-store`.
+It is a plain read with no lock: a 404 means only that **nothing is
+committed under the key yet**. It cannot prove that a delayed POST carrying
+the key will not still arrive, so a client must keep the key and retry the
+same POST — never start over with a new key because of a 404.
+
+**Storage and retention.** `service_request_idempotency(idempotency_key
+PRIMARY KEY, request_id UNIQUE → service_request, payload_sha256,
+created_at)`, a separate table so the request's API representation is
+unchanged (neither the key nor the fingerprint appears in any response).
+Rows are kept **indefinitely**: they are small, requests are never deleted,
+and deleting a row would let a very late retry of its key create a
+duplicate.
+
+### The Marketplace page (frontend)
+
+`frontend/src/marketplace/` — `requestRecovery.ts` (stored records),
+`pendingSubmission.ts` (the protocol), `MarketplaceView.tsx` (the page):
+
+- **New submission.** Only when nothing is pending: a new key
+  (`crypto.randomUUID`, with a `getRandomValues` fallback outside secure
+  contexts) and the exact payload are written to this tab's sessionStorage
+  (`worker-marketplace.pending-submission`, version 1) **before** the POST
+  is sent. Retries always re-send that stored payload, never one rebuilt
+  from the form.
+- **Outcomes.** 2xx with a valid body → adopted. 2xx with an unreadable
+  body → resolved by the lookup endpoint. 400 with one of step 4's codes →
+  definitely rejected (pending record removed). 409
+  `idempotency_key_reused` → not a replay: the request found by key is
+  adopted and the customer told its details differ. Network failure,
+  timeout, abort, 5xx, proxy errors, 400s from steps 1–2, anything else →
+  ambiguous: key and payload kept unchanged.
+- **Retry and reload.** While a submission is pending, the Submit button
+  ("Retry sending request") resolves **that** submission — lookup by key,
+  and on 404 the same POST again — whatever the form now says; form edits
+  are not sent until it is resolved. After a reload the page does the same
+  automatically, once, before restoring the older saved request. There is
+  no background retry loop.
+- **Adoption** writes the normal recovery record first and removes the
+  pending record only if that write succeeded; otherwise the pending record
+  stays, so a later reload can still find the request by its key.
+- **A damaged record** that still has a usable key is never discarded:
+  the page looks the key up, and until it is found it blocks new
+  submissions in this tab and says so ("Check again", or start over in a
+  new tab). A record with no usable key is removed.
+
+**Privacy trade-off.** Unlike the recovery record (two IDs only), the
+pending record holds the request's own fields — including the free-text
+**description**, which a customer may have typed an address or phone
+number into — plus the customer and key IDs. It never holds the
+customer's name or phone. It lives in this tab's sessionStorage only
+(readable by scripts on this origin; browsers may restore or copy it with
+the tab), and is removed as soon as the submission is resolved.
+
+**Limitation.** When sessionStorage is unavailable (blocked, quota), the
+key and payload are kept in memory only: retries in the same page are
+still safe, but a reload or closed tab before the submission is resolved
+loses them, and a later new submission could duplicate a request whose
+delayed original then commits. The page says so while such a submission
+is pending. Customer creation (`POST /customers`) is not idempotent: a lost
+response there can leave an unused customer record (never a duplicate
+request).
 
 ## Service-request lifecycle
 
@@ -232,10 +362,70 @@ with marketplace-derived statistics as real requests, hires and ratings
 accumulate; logged recommendation sets are the record such evaluation and
 training will need.
 
-## Not yet built
+## Demo workers (development only)
 
-The hire flow (requesting a worker, accept/decline/complete), a worker
-inbox, frontend UI, authentication and authorization, payments and
-ratings. The frontend Marketplace still runs the simulated demo path
-(`matchRequest.ts` → closest simulated task → `/api/ranking/<task_id>`);
-switching it to the recommendation endpoints above is a separate step.
+A fresh `marketplace.db` has no workers, so every recommendation set comes
+back with `candidate_count` 0 and the page correctly shows "no workers
+available". That result is a successful run, not a recommender failure. A
+recommender that is not installed answers 503 `recommender_unavailable`
+instead. To explore the full customer → worker flow locally, seed a fixed
+set of fictional workers **explicitly**. Nothing seeds on startup.
+
+    python -m marketplace.demo_seed                    # MARKETPLACE_DB_PATH or instance/marketplace.db
+    python -m marketplace.demo_seed --db-path other.db
+
+`marketplace/demo_seed.py` holds 16 fictional profiles covering every
+taxonomy category (`config/taxonomy.yaml` has no mechanics category). They
+include bridge-skill workers and one unavailable worker. Ids are UUID5s of
+a fixed slug, so they are the same in every database. Phones are the unreal
+`000000xxxx` range, and every bio begins "Demo profile (fictional
+development data).", because the schema has no demo column. The seed is
+additive and idempotent: profiles that already exist (even edited ones) are
+skipped, and no other record is read, changed or deleted. Profiles go
+through `db.create_worker` and its validation, and are ranked by the same
+candidate filter and M10 ranker as any other worker. No score is seeded.
+
+`GET /api/marketplace/dev/demo-workers` returns only those seeded
+profiles, with public fields only (no phone, no scores), so the Worker
+Inbox's development-only picker (rendered under `import.meta.env.DEV`)
+can open a demo worker's real inbox. It is not a worker directory, and
+choosing a worker is not signing in.
+
+Requests that already have a stored empty set keep it: Refresh reads the
+stored set and never re-ranks. Send a new request after seeding.
+
+## Status and limitations
+
+This is a **local development preview**, not a production-ready service.
+
+**Built.** The customer Marketplace page runs on the real marketplace
+records and endpoints above, not on simulated research tasks:
+- Service requests are created (idempotently, with pending-submission
+  recovery across failures and reloads) and their recommendation sets are
+  persisted.
+- Customers can request a recommended or other eligible worker, and can
+  cancel a request while it is OPEN.
+- The Worker Inbox lets the requested worker accept or decline, and then
+  complete the job.
+- Fictional demo workers can be seeded and discovered for local
+  development (see "Demo workers").
+
+**Not built.**
+- **Authentication and authorization.** Every endpoint is unauthenticated.
+  Customer and worker IDs are supplied by the client and prove nothing
+  about who is calling. Anyone with a worker ID can open that worker's
+  inbox and act as them. `GET /workers/<id>` and `GET /customers/<id>`
+  return phone numbers.
+- Payments and ratings.
+- Marketplace-derived ranking statistics: the ranker still uses synthetic
+  price medians and empty-history priors (see "Recommendations").
+
+**Before any deployment**, at minimum:
+- `GET /api/marketplace/dev/demo-workers` is registered unconditionally.
+  It must be gated or removed.
+- `python -m marketplace.demo_seed` has no environment guard. It must never
+  be run against a shared database: demo worker IDs are public in the
+  source.
+- Identity and authorization must exist.
+- The research app's `Access-Control-Allow-Origin: *` on GET responses must
+  be revisited.

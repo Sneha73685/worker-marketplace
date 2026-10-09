@@ -54,9 +54,20 @@ def _reference() -> dict:
     }
 
 
+def require_encodable(field: str, value: str) -> None:
+    """JSON can carry an unpaired UTF-16 surrogate ("\\ud800") that Python
+    decodes but SQLite cannot store as UTF-8 text; reject it here rather
+    than let the insert fail."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValidationError(f"{field} contains characters that are not valid Unicode text") from None
+
+
 def require_text(field: str, value) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(f"{field} must be a non-empty string")
+    require_encodable(field, value)
 
 
 def require_int(field: str, value, *, minimum: int = 0, nullable: bool = False) -> None:
@@ -107,6 +118,8 @@ def validate_worker(worker: dict, skills) -> None:
     require_int("price", worker["price"], minimum=1)
     if worker["bio"] is not None and not isinstance(worker["bio"], str):
         raise ValidationError("bio must be a string or null")
+    if worker["bio"] is not None:
+        require_encodable("bio", worker["bio"])
     if worker["verification_status"] not in VERIFICATION_STATUSES:
         raise ValidationError(f"verification_status must be one of {list(VERIFICATION_STATUSES)}, got {worker['verification_status']!r}")
     if worker["availability"] not in AVAILABILITIES:

@@ -109,8 +109,12 @@ def test_worker_api_writes_only_the_marketplace_database(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["marketplace.db"]
     with db.transaction(db_path) as conn:
         tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert tables == {"customer", "worker", "worker_skill", "service_request", "recommendation_set", "recommendation"}
+        assert tables == {
+            "customer", "worker", "worker_skill", "service_request", "service_request_idempotency", "recommendation_set",
+            "recommendation",
+        }
         assert conn.execute("SELECT COUNT(*) FROM service_request").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM service_request_idempotency").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM customer").fetchone()[0] == 0
 
 
@@ -287,6 +291,7 @@ def test_marketplace_routes_live_under_their_own_namespace(app):
         "/api/marketplace/customers/<customer_id>",
         "/api/marketplace/customers/<customer_id>/service-requests",
         "/api/marketplace/service-requests",
+        "/api/marketplace/service-request-by-key",
         "/api/marketplace/service-requests/<request_id>",
         "/api/marketplace/service-requests/<request_id>/cancel",
         "/api/marketplace/service-requests/<request_id>/recommendations",
@@ -295,6 +300,7 @@ def test_marketplace_routes_live_under_their_own_namespace(app):
         "/api/marketplace/service-requests/<request_id>/decline",
         "/api/marketplace/service-requests/<request_id>/complete",
         "/api/marketplace/workers/<worker_id>/service-requests",
+        "/api/marketplace/dev/demo-workers",
     }
     assert all(rule.rule.startswith("/api/marketplace/") for rule in app.url_map.iter_rules() if rule.endpoint.startswith("marketplace."))
 
