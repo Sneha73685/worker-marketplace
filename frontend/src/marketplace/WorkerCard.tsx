@@ -1,72 +1,63 @@
 import { useId, useState } from 'react'
-import { Link } from 'react-router-dom'
 import { categoryLabel, zoneName } from '../lib/derive'
-import { rupees, shortDate } from '../lib/format'
-import type { LiveRankedCandidate } from '../lib/derive/ranking'
-import type { Category, Zone } from '../lib/types'
-import { fitReasons, tagLabel, workerDisplayName } from './signals'
+import { rupees } from '../lib/format'
+import type { Category, MarketplaceServiceRequest, PublicWorkerProfile, Zone } from '../lib/types'
+import { matchFacts, tagLabel } from './signals'
 import styles from './Marketplace.module.css'
 
 const VISIBLE_TAGS = 3
 
 interface WorkerCardProps {
-  candidate: LiveRankedCandidate
-  taskId: string
-  /** The matched request's own budget (null when it states none). */
-  budget: number | null
+  worker: PublicWorkerProfile
+  request: MarketplaceServiceRequest
   topMatch: boolean
   zones: Zone[]
   categories: Category[]
+  /** This worker's request is being sent right now. */
+  submitting: boolean
+  /** Requesting is not possible right now (another request in flight, or the request is no longer OPEN). */
+  requestDisabled: boolean
+  /** The backend's message from this worker's last failed request, if any. */
+  requestError: string | null
+  onRequest: (workerId: string) => void
 }
 
 /**
- * One recommended worker as a customer meets them: who they are, what they
- * charge, and plain-language reasons they fit the request — every value
- * the served value. The list order is the recommender's; no score, model
- * name or feature vector is shown here (those live in the Workbench, one
- * small "Inspect" link away). "Request worker" is a demo affordance that
- * says so: nothing is sent.
+ * One recommended worker as a customer meets them: the public profile the
+ * backend returns (never a phone number), in the recommender's order. No
+ * rating is shown — the marketplace has no ratings yet — and no score or
+ * model detail. "Request worker" asks the backend to send this worker the
+ * request; it does not mean they have accepted.
  */
-export function WorkerCard({ candidate, taskId, budget, topMatch, zones, categories }: WorkerCardProps) {
+export function WorkerCard({ worker, request, topMatch, zones, categories, submitting, requestDisabled, requestError, onRequest }: WorkerCardProps) {
   const id = useId()
   const [open, setOpen] = useState(false)
-  const [requested, setRequested] = useState(false)
-  const worker = candidate.worker
-  if (!worker) return null
-
-  const name = workerDisplayName(candidate.workerId)
-  const trade = categoryLabel(categories, worker.declaredCategory)
-  const reasons = fitReasons(candidate.features, worker, budget, trade)
-  const tags = worker.declaredSubskillTags
-  const overBudget = budget !== null && worker.declaredPrice !== null && worker.declaredPrice > budget
-  const rating = candidate.features.smoothedReputation
+  const trade = categoryLabel(categories, worker.categoryId)
+  const facts = matchFacts(worker, request, categoryLabel(categories, request.categoryId))
+  const tags = worker.skills
+  const overBudget = request.budget !== null && worker.price > request.budget
+  const isRequested = request.requestedWorkerId === worker.id && request.status !== 'OPEN'
+  const verified = worker.verificationStatus === 'verified'
   const headingId = `${id}-name`
   const detailsId = `${id}-details`
+  const errorId = `${id}-error`
 
   return (
-    <article className={styles.card} data-top={topMatch} aria-labelledby={headingId}>
+    <article className={styles.card} data-top={topMatch} data-requested={isRequested} aria-labelledby={headingId}>
       <header className={styles.cardHead}>
         <div className={styles.who}>
           {topMatch ? <span className={styles.topBadge}>Top match</span> : null}
           <h3 className={styles.workerName} id={headingId}>
-            {name}
+            {worker.name}
           </h3>
           <p className={styles.trade}>
             {trade ?? 'General services'} <span aria-hidden="true">·</span> {zoneName(zones, worker.zoneId)}
           </p>
         </div>
-        {worker.verificationFlag ? <span className={styles.verified}>Verified</span> : null}
+        <span className={verified ? styles.verified : styles.unverified}>{verified ? 'Verified' : 'Not yet verified'}</span>
       </header>
 
       <dl className={styles.facts}>
-        <div>
-          <dt>Rating</dt>
-          <dd title="Average customer rating, adjusted toward the marketplace average while a worker has few reviews">
-            <span aria-hidden="true">★ </span>
-            {rating.toFixed(1)}
-            <span className="visually-hidden"> out of 5</span>
-          </dd>
-        </div>
         <div>
           <dt>Experience</dt>
           <dd>
@@ -76,29 +67,35 @@ export function WorkerCard({ candidate, taskId, budget, topMatch, zones, categor
         <div>
           <dt>Price</dt>
           <dd>
-            {rupees(worker.declaredPrice)}
+            {rupees(worker.price)}
             {overBudget ? <span className={styles.priceNote}>above budget</span> : null}
           </dd>
         </div>
+        <div>
+          <dt>Travels</dt>
+          <dd>up to {worker.serviceRadiusKm.toLocaleString('en-IN', { maximumFractionDigits: 1 })} km</dd>
+        </div>
       </dl>
 
-      <p className={styles.bio} data-open={open}>
-        {worker.bioText}
-      </p>
+      {worker.bio ? (
+        <p className={styles.bio} data-open={open}>
+          {worker.bio}
+        </p>
+      ) : null}
 
-      {reasons.length > 0 ? (
+      {facts.length > 0 ? (
         <div className={styles.why}>
-          <h4 className={styles.whyTitle}>Why they fit</h4>
+          <h4 className={styles.whyTitle}>How they match your request</h4>
           <ul className={styles.reasons}>
-            {reasons.map((r) => (
-              <li key={r}>{r}</li>
+            {facts.map((f) => (
+              <li key={f}>{f}</li>
             ))}
           </ul>
         </div>
       ) : null}
 
       {!open && tags.length > 0 ? (
-        <ul className={styles.tags} aria-label={`${name}’s skills`}>
+        <ul className={styles.tags} aria-label={`${worker.name}’s skills`}>
           {tags.slice(0, VISIBLE_TAGS).map((t) => (
             <li key={t}>{tagLabel(t)}</li>
           ))}
@@ -107,48 +104,54 @@ export function WorkerCard({ candidate, taskId, budget, topMatch, zones, categor
       ) : null}
 
       <div className={styles.details} id={detailsId} hidden={!open}>
-        <dl className={styles.detailList}>
-          <div>
-            <dt>Service radius</dt>
-            <dd>{worker.serviceRadiusKm.toFixed(1)} km</dd>
-          </div>
-          <div>
-            <dt>On the marketplace since</dt>
-            <dd>{shortDate(worker.joinedAt)}</dd>
-          </div>
-          <div>
-            <dt>Worker ID</dt>
-            <dd className="num">{candidate.workerId}</dd>
-          </div>
-        </dl>
         {tags.length > 0 ? (
-          <ul className={styles.tags} aria-label={`All of ${name}’s skills`}>
+          <ul className={styles.tags} aria-label={`All of ${worker.name}’s skills`}>
             {tags.map((t) => (
               <li key={t}>{tagLabel(t)}</li>
             ))}
           </ul>
-        ) : null}
+        ) : (
+          <p className={styles.detailNote}>No specific skills listed yet.</p>
+        )}
       </div>
 
-      {requested ? (
-        <p className={styles.requestNote} role="status">
-          This is a demo marketplace, so no request was sent. In a live marketplace, {name} would receive your request now.
+      {isRequested ? (
+        <p className={styles.requestNote}>
+          {request.status === 'REQUESTED'
+            ? `Requested — waiting for ${worker.name} to accept.`
+            : request.status === 'ACCEPTED'
+              ? `${worker.name} accepted this job.`
+              : request.status === 'COMPLETED'
+                ? `${worker.name} completed this job.`
+                : `This request was cancelled.`}
+        </p>
+      ) : null}
+
+      {requestError ? (
+        <p className={styles.cardError} id={errorId} role="alert">
+          {requestError}
         </p>
       ) : null}
 
       <footer className={styles.cardFoot}>
         <div className={styles.actions}>
-          <button type="button" className={styles.primaryButton} onClick={() => setRequested(true)} aria-describedby={headingId}>
-            Request worker
-          </button>
+          {isRequested ? null : (
+            <button
+              type="button"
+              className={styles.primaryButton}
+              onClick={() => onRequest(worker.id)}
+              disabled={requestDisabled}
+              aria-describedby={requestError ? errorId : headingId}
+            >
+              {submitting ? 'Sending request…' : 'Request worker'}
+              <span className="visually-hidden">: {worker.name}</span>
+            </button>
+          )}
           <button type="button" className={styles.secondaryButton} aria-expanded={open} aria-controls={detailsId} onClick={() => setOpen((o) => !o)}>
             {open ? 'Hide details' : 'View worker'}
-            <span className="visually-hidden">: {name}</span>
+            <span className="visually-hidden">: {worker.name}</span>
           </button>
         </div>
-        <Link to={`/ranking?task=${encodeURIComponent(taskId)}&worker=${encodeURIComponent(candidate.workerId)}`} className={styles.inspect}>
-          Inspect<span className="visually-hidden"> {name} in the research Workbench</span>
-        </Link>
       </footer>
     </article>
   )

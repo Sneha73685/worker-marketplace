@@ -38,6 +38,40 @@ Every loader returns a `Resource<T>`:
 The base URL is `import.meta.env.VITE_DEMO_API_BASE` (see `frontend/.env`);
 it is never hard-coded in a module.
 
+## Real marketplace routes (`marketplace.ts`)
+
+The customer Marketplace (`/marketplace`) works on real records in
+`marketplace.db`, not the simulated world. These calls are plain async
+functions (not `Resource` loaders — they create records) and throw
+`MarketplaceApiError` carrying the backend's own `message` and `error` code.
+
+| Route | Function |
+|---|---|
+| `POST /api/marketplace/customers` | `createCustomer` |
+| `POST /api/marketplace/service-requests` | `createServiceRequest` |
+| `GET /api/marketplace/service-requests/<id>` | `getServiceRequest` |
+| `POST /api/marketplace/service-requests/<id>/recommendations` | `generateRecommendations` (stores a new set) |
+| `GET /api/marketplace/service-requests/<id>/recommendations` | `getLatestRecommendations` (never re-ranks) |
+| `POST /api/marketplace/service-requests/<id>/request-worker` | `requestWorker` |
+| `POST /api/marketplace/service-requests/<id>/cancel` | `cancelServiceRequest` (OPEN only; otherwise 409 `request_not_open`) |
+| `GET /api/marketplace/workers/<id>/service-requests` | `getWorkerInbox` (REQUESTED + ACCEPTED only) |
+| `POST /api/marketplace/service-requests/<id>/accept` | `acceptServiceRequest` (REQUESTED → ACCEPTED) |
+| `POST /api/marketplace/service-requests/<id>/decline` | `declineServiceRequest` (REQUESTED → OPEN) |
+| `POST /api/marketplace/service-requests/<id>/complete` | `completeServiceRequest` (ACCEPTED → COMPLETED) |
+
+The worker actions send `{"worker_id": …}`; the backend refuses a worker
+that is not the request's assigned worker (409 `worker_not_assigned`) or a
+request in the wrong state (409 `invalid_request_state`). There is no
+worker sign-in: the Worker Inbox page (`/marketplace/worker-inbox`) asks
+for a worker ID, which is a temporary, unauthenticated development
+mechanism.
+
+They are **same-origin** (`/api/marketplace/…`): `vite.config.ts` proxies
+that prefix to `VITE_DEMO_API_BASE` for `npm run dev` and `npm run
+preview`, because the backend's CORS headers allow cross-origin GETs only.
+The customer's phone number is sent to `createCustomer` but never mapped
+into the returned record, and request bodies are never logged.
+
 ## Fixtures
 
 `lib/mock-data/` holds the authored B0/B1 fixtures (each file's docstring

@@ -1,0 +1,283 @@
+import type {
+  MarketplaceCustomer,
+  MarketplaceRecommendations,
+  MarketplaceServiceRequest,
+  NewCustomer,
+  NewServiceRequest,
+  PublicWorkerProfile,
+  WorkerInbox,
+  ServiceRequestStatus,
+  ServiceRequestUrgency,
+  WorkerAvailability,
+  WorkerVerificationStatus,
+} from '../types'
+import { shapeReader } from './liveShape'
+import type { Raw } from './liveShape'
+
+/**
+ * The real marketplace API (marketplace/routes.py, records in
+ * marketplace.db) — separate from the read-only research routes in
+ * live.ts. These calls are same-origin: vite.config.ts proxies
+ * /api/marketplace to VITE_DEMO_API_BASE, because the demo backend's CORS
+ * headers only allow cross-origin GETs and these endpoints POST.
+ *
+ * The endpoints are unauthenticated development endpoints: nothing here
+ * proves who the customer is. Request bodies (which include the customer's
+ * phone number) are never logged.
+ */
+
+const BASE = '/api/marketplace'
+
+export class MarketplaceApiError extends Error {
+  /** HTTP status; null when the backend could not be reached. */
+  readonly status: number | null
+  /** The backend's machine-readable error code (e.g. "worker_not_eligible"). */
+  readonly code: string | null
+  constructor(message: string, status: number | null, code: string | null) {
+    super(message)
+    this.name = 'MarketplaceApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
+async function call(method: 'GET' | 'POST', path: string, body?: object, signal?: AbortSignal): Promise<unknown> {
+  let response: Response
+  try {
+    response = await fetch(`${BASE}${path}`, {
+      method,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw new MarketplaceApiError('We couldn’t reach the marketplace. Check your connection and try again.', null, null)
+  }
+
+  const text = await response.text()
+  let parsed: unknown
+  try {
+    parsed = text ? JSON.parse(text) : undefined
+  } catch {
+    parsed = undefined
+  }
+
+  if (!response.ok) {
+    const error = typeof parsed === 'object' && parsed !== null ? (parsed as Raw) : {}
+    const message = typeof error.message === 'string' && error.message ? error.message : `The marketplace returned an error (${response.status}).`
+    throw new MarketplaceApiError(message, response.status, typeof error.error === 'string' ? error.error : null)
+  }
+  if (parsed === undefined) {
+    throw new MarketplaceApiError(`${method} ${BASE}${path} returned a response that is not JSON.`, response.status, null)
+  }
+  return parsed
+}
+
+// ---------------------------------------------------------------------------
+// Response mapping — explicit snake_case → camelCase, validated; a
+// malformed response throws rather than being filled with defaults.
+// ---------------------------------------------------------------------------
+
+const STATUSES: readonly ServiceRequestStatus[] = ['OPEN', 'REQUESTED', 'ACCEPTED', 'COMPLETED', 'CANCELLED']
+const URGENCIES: readonly ServiceRequestUrgency[] = ['flexible', 'soon', 'urgent']
+const VERIFICATION: readonly WorkerVerificationStatus[] = ['unverified', 'verified']
+const AVAILABILITY: readonly WorkerAvailability[] = ['available', 'unavailable']
+
+function mapper(route: string) {
+  const read = shapeReader(route)
+  const { fail, obj, str, int, opt } = read
+  const optStr = (raw: Raw, key: string, path: string): string | null => {
+    const v = raw[key]
+    if (v === null) return null
+    if (typeof v !== 'string') fail(`${path}.${key}`, 'a string or null')
+    return v as string
+  }
+  const oneOf = <T extends string>(allowed: readonly T[], raw: Raw, key: string, path: string): T => {
+    const v = raw[key]
+    if (!allowed.includes(v as T)) fail(`${path}.${key}`, `one of ${allowed.join(', ')}`)
+    return v as T
+  }
+
+  const customer = (raw: unknown, path: string): MarketplaceCustomer => {
+    const r = obj(raw, path)
+    return { id: str(r, 'id', path), name: str(r, 'name', path), zoneId: str(r, 'zone_id', path), createdAt: str(r, 'created_at', path) }
+  }
+
+  const serviceRequest = (raw: unknown, path: string): MarketplaceServiceRequest => {
+    const r = obj(raw, path)
+    const urgency = r.urgency === null ? null : oneOf(URGENCIES, r, 'urgency', path)
+    return {
+      id: str(r, 'id', path),
+      customerId: str(r, 'customer_id', path),
+      description: str(r, 'description', path),
+      categoryId: optStr(r, 'category_id', path),
+      zoneId: str(r, 'zone_id', path),
+      budget: opt(r, 'budget', path),
+      urgency,
+      status: oneOf(STATUSES, r, 'status', path),
+      requestedWorkerId: optStr(r, 'requested_worker_id', path),
+      createdAt: str(r, 'created_at', path),
+      requestedAt: optStr(r, 'requested_at', path),
+      acceptedAt: optStr(r, 'accepted_at', path),
+      completedAt: optStr(r, 'completed_at', path),
+      cancelledAt: optStr(r, 'cancelled_at', path),
+    }
+  }
+
+  const worker = (raw: unknown, path: string): PublicWorkerProfile => {
+    const r = obj(raw, path)
+    const skills = read.arr(r.skills, `${path}.skills`).map((s, i) => {
+      if (typeof s !== 'string') fail(`${path}.skills[${i}]`, 'a string')
+      return s as string
+    })
+    return {
+      id: str(r, 'id', path),
+      name: str(r, 'name', path),
+      zoneId: str(r, 'zone_id', path),
+      serviceRadiusKm: int(r, 'service_radius_km', path),
+      categoryId: str(r, 'category_id', path),
+      yearsExperience: int(r, 'years_experience', path),
+      price: int(r, 'price', path),
+      bio: optStr(r, 'bio', path),
+      verificationStatus: oneOf(VERIFICATION, r, 'verification_status', path),
+      availability: oneOf(AVAILABILITY, r, 'availability', path),
+      skills,
+    }
+  }
+
+  const recommendations = (raw: unknown): MarketplaceRecommendations => {
+    const r = obj(raw, 'response')
+    const set = obj(r.recommendation_set, 'recommendation_set')
+    return {
+      request: serviceRequest(r.request, 'request'),
+      recommendationSet: {
+        id: str(set, 'id', 'recommendation_set'),
+        modelVersion: str(set, 'model_version', 'recommendation_set'),
+        generatedAt: str(set, 'generated_at', 'recommendation_set'),
+        candidateCount: int(set, 'candidate_count', 'recommendation_set'),
+      },
+      workers: read.arr(r.workers, 'workers').map((entry, i) => {
+        const e = obj(entry, `workers[${i}]`)
+        return { rank: int(e, 'rank', `workers[${i}]`), worker: worker(e.worker, `workers[${i}].worker`) }
+      }),
+    }
+  }
+
+  const inbox = (raw: unknown): WorkerInbox => {
+    const r = obj(raw, 'response')
+    return {
+      workerId: str(r, 'worker_id', 'response'),
+      count: int(r, 'count', 'response'),
+      serviceRequests: read.arr(r.service_requests, 'service_requests').map((entry, i) => serviceRequest(entry, `service_requests[${i}]`)),
+    }
+  }
+
+  return { customer, serviceRequest, recommendations, inbox }
+}
+
+/** Runs a mapper; a shape error becomes a MarketplaceApiError like any other. */
+function mapped<T>(map: () => T): T {
+  try {
+    return map()
+  } catch (error) {
+    if (error instanceof MarketplaceApiError) throw error
+    throw new MarketplaceApiError(error instanceof Error ? error.message : 'The marketplace returned an unexpected response.', null, null)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoints
+// ---------------------------------------------------------------------------
+
+/** POST /api/marketplace/customers */
+export async function createCustomer(input: NewCustomer, signal?: AbortSignal): Promise<MarketplaceCustomer> {
+  const raw = await call('POST', '/customers', { name: input.name, phone: input.phone, zone_id: input.zoneId }, signal)
+  return mapped(() => mapper('POST /api/marketplace/customers').customer(raw, 'response'))
+}
+
+/** POST /api/marketplace/service-requests — always created OPEN. */
+export async function createServiceRequest(input: NewServiceRequest, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  const raw = await call(
+    'POST',
+    '/service-requests',
+    {
+      customer_id: input.customerId,
+      description: input.description,
+      zone_id: input.zoneId,
+      category_id: input.categoryId,
+      budget: input.budget,
+      urgency: input.urgency,
+    },
+    signal,
+  )
+  return mapped(() => mapper('POST /api/marketplace/service-requests').serviceRequest(raw, 'response'))
+}
+
+/** GET /api/marketplace/service-requests/<id> — the current persisted request. */
+export async function getServiceRequest(requestId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  const raw = await call('GET', `/service-requests/${encodeURIComponent(requestId)}`, undefined, signal)
+  return mapped(() => mapper('GET /api/marketplace/service-requests/<id>').serviceRequest(raw, 'response'))
+}
+
+/** POST …/recommendations — ranks the available workers and stores a NEW set. */
+export async function generateRecommendations(requestId: string, signal?: AbortSignal): Promise<MarketplaceRecommendations> {
+  const raw = await call('POST', `/service-requests/${encodeURIComponent(requestId)}/recommendations`, {}, signal)
+  return mapped(() => mapper('POST /api/marketplace/service-requests/<id>/recommendations').recommendations(raw))
+}
+
+/** GET …/recommendations — the latest stored set; never re-ranks. */
+export async function getLatestRecommendations(requestId: string, signal?: AbortSignal): Promise<MarketplaceRecommendations> {
+  const raw = await call('GET', `/service-requests/${encodeURIComponent(requestId)}/recommendations`, undefined, signal)
+  return mapped(() => mapper('GET /api/marketplace/service-requests/<id>/recommendations').recommendations(raw))
+}
+
+/** POST …/request-worker — OPEN → REQUESTED for one currently eligible worker. */
+export async function requestWorker(requestId: string, workerId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  const raw = await call('POST', `/service-requests/${encodeURIComponent(requestId)}/request-worker`, { worker_id: workerId }, signal)
+  return mapped(() => mapper('POST /api/marketplace/service-requests/<id>/request-worker').serviceRequest(raw, 'response'))
+}
+
+/** POST …/cancel — the customer's cancel: OPEN → CANCELLED only. Any other
+ * status is a 409 `request_not_open` (or `invalid_transition` if the status
+ * changed concurrently); the returned record is the persisted request. */
+export async function cancelServiceRequest(requestId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  const raw = await call('POST', `/service-requests/${encodeURIComponent(requestId)}/cancel`, {}, signal)
+  return mapped(() => mapper('POST /api/marketplace/service-requests/<id>/cancel').serviceRequest(raw, 'response'))
+}
+
+// ---------------------------------------------------------------------------
+// Worker side. There is no worker sign-in yet: the acting worker is named
+// by `workerId` (in the URL for the inbox, in the body for actions), which
+// the backend checks against the request's assigned worker — it does not
+// prove who is calling.
+// ---------------------------------------------------------------------------
+
+/** GET /api/marketplace/workers/<id>/service-requests — REQUESTED and
+ * ACCEPTED requests addressed to this worker; 404 `worker_not_found`. */
+export async function getWorkerInbox(workerId: string, signal?: AbortSignal): Promise<WorkerInbox> {
+  const raw = await call('GET', `/workers/${encodeURIComponent(workerId)}/service-requests`, undefined, signal)
+  return mapped(() => mapper('GET /api/marketplace/workers/<id>/service-requests').inbox(raw))
+}
+
+type WorkerAction = 'accept' | 'decline' | 'complete'
+
+async function workerAction(action: WorkerAction, requestId: string, workerId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  const raw = await call('POST', `/service-requests/${encodeURIComponent(requestId)}/${action}`, { worker_id: workerId }, signal)
+  return mapped(() => mapper(`POST /api/marketplace/service-requests/<id>/${action}`).serviceRequest(raw, 'response'))
+}
+
+/** POST …/accept — REQUESTED → ACCEPTED, by the assigned worker only. */
+export function acceptServiceRequest(requestId: string, workerId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  return workerAction('accept', requestId, workerId, signal)
+}
+
+/** POST …/decline — REQUESTED → OPEN (the worker is unassigned). */
+export function declineServiceRequest(requestId: string, workerId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  return workerAction('decline', requestId, workerId, signal)
+}
+
+/** POST …/complete — ACCEPTED → COMPLETED, by the assigned worker only. */
+export function completeServiceRequest(requestId: string, workerId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  return workerAction('complete', requestId, workerId, signal)
+}

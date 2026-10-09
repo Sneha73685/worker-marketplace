@@ -17,6 +17,22 @@ export type { LiveExposureModelId } from './liveExposure'
 export { loadLiveEvaluation, LIVE_EVALUATION_MODEL_OPTIONS } from './liveEvaluation'
 export { loadLiveInference } from './liveInference'
 
+// real marketplace — marketplace/routes.py, same-origin via the Vite proxy
+export {
+  createCustomer,
+  createServiceRequest,
+  getServiceRequest,
+  generateRecommendations,
+  getLatestRecommendations,
+  requestWorker,
+  cancelServiceRequest,
+  getWorkerInbox,
+  acceptServiceRequest,
+  declineServiceRequest,
+  completeServiceRequest,
+  MarketplaceApiError,
+} from './marketplace'
+
 // fixture stages
 export {
   loadExposureTask,

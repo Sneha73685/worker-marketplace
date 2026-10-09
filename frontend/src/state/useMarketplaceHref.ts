@@ -1,9 +1,7 @@
 import { MARKETPLACE } from '../app/stages'
-import { useStageContext } from './StageContext'
 
-/** Link to the Marketplace view: it reopens on the carried LIVE task (the
- * Marketplace only ever shows live recommendations), else its own default. */
+/** Link to the Marketplace view. It works on real marketplace records, so
+ * no research task is carried into it (it reads no `task` parameter). */
 export function useMarketplaceHref(): string {
-  const { task } = useStageContext()
-  return task?.source === 'live' ? `${MARKETPLACE.path}?task=${encodeURIComponent(task.taskId)}` : MARKETPLACE.path
+  return MARKETPLACE.path
 }

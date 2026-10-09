@@ -1,7 +1,8 @@
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { AppShell } from '../shell/AppShell'
-import { ALL_STAGES, MARKETPLACE } from './stages'
+import { ALL_STAGES, MARKETPLACE, WORKER_INBOX } from './stages'
 import { MarketplaceView } from '../marketplace/MarketplaceView'
+import { WorkerInboxView } from '../marketplace/WorkerInboxView'
 import { BriefStage } from '../stages/brief/BriefStage'
 import { WorldStage } from '../stages/world/WorldStage'
 import { RankingStage } from '../stages/ranking/RankingStage'
@@ -36,6 +37,7 @@ export function AppRouter() {
       <Route element={<AppShell />}>
         <Route index element={<LegacyRedirect to={MARKETPLACE.path} />} />
         <Route path={MARKETPLACE.path.slice(1)} element={<MarketplaceView />} />
+        <Route path={WORKER_INBOX.path.slice(1)} element={<WorkerInboxView />} />
         {ALL_STAGES.map((stage) => (
           <Route key={stage.id} path={stage.path.slice(1)} element={STAGE_ELEMENT[stage.id]} />
         ))}

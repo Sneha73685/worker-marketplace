@@ -1,35 +1,28 @@
-import type { LiveWorker, ObservableFeatures } from '../lib/types'
+import type { MarketplaceServiceRequest, PublicWorkerProfile } from '../lib/types'
 
 /**
- * Customer-readable facts about how a recommended worker fits a request,
- * each read from one served value (features from GET /api/ranking, the
- * worker's own profile, the request's budget). They describe the worker,
- * not the model: M10 reports no per-feature contributions, so nothing
- * here claims to be the reason for a ranking.
+ * Plain facts about how a worker's public profile lines up with the
+ * customer's request — read from the two records only. They describe the
+ * worker, not the recommender: the backend returns no scores or feature
+ * values, so nothing here claims to be the reason for the ranking.
  */
-export function fitReasons(features: ObservableFeatures, worker: LiveWorker, budget: number | null, categoryLabel: string | null): string[] {
-  const reasons: string[] = []
-  // category_match: 1.0 exact, 0.5 bridge skill, null when the request names no category
-  if (features.categoryMatch !== null && features.categoryMatch >= 1) reasons.push(categoryLabel ? `Offers ${categoryLabel.toLowerCase()}` : 'Offers this service')
-  else if (features.categoryMatch !== null && features.categoryMatch > 0) reasons.push('Has related skills for this job')
-  // distance_ratio: share of the worker's own service radius (0 = same area)
-  if (features.distanceRatio === 0) reasons.push('Based in your area')
-  else if (features.distanceRatio <= 0.5) reasons.push('Close to you')
-  else reasons.push('Covers your area')
-  if (budget !== null && worker.declaredPrice !== null && worker.declaredPrice <= budget) reasons.push('Within your budget')
-  if (worker.verificationFlag) reasons.push('Verified profile')
-  if (worker.yearsExperience >= 5) reasons.push(`${worker.yearsExperience} years’ experience`)
-  return reasons.slice(0, 3)
+export function matchFacts(worker: PublicWorkerProfile, request: MarketplaceServiceRequest, serviceLabel: string | null): string[] {
+  const facts: string[] = []
+  if (request.categoryId !== null) {
+    // A recommended worker outside the requested service qualified through
+    // a related (bridge) skill.
+    facts.push(worker.categoryId === request.categoryId ? `Offers ${(serviceLabel ?? 'this service').toLowerCase()}` : 'Has related skills for this job')
+  }
+  facts.push(worker.zoneId === request.zoneId ? 'Based in your area' : 'Covers your area')
+  if (request.budget !== null && worker.price <= request.budget) facts.push('Within your budget')
+  if (worker.verificationStatus === 'verified') facts.push('Verified profile')
+  if (worker.yearsExperience >= 5) facts.push(`${worker.yearsExperience} years’ experience`)
+  return facts.slice(0, 3)
 }
 
-/** "worker_000017" → "Worker 17" — a readable form of the real ID, never a name. */
-export function workerDisplayName(workerId: string): string {
-  const n = Number(workerId.replace(/^\D+/, ''))
-  return Number.isFinite(n) && n > 0 ? `Worker ${n}` : workerId
-}
-
-/** "appliance_microwave" → "Appliance microwave" — the declared tag, de-snake-cased. */
+/** "appliance_microwave" → "Appliance microwave" — the skill id, de-snake-cased
+ * ("bridge_basic_electrical_fault_finding" → "Basic electrical fault finding"). */
 export function tagLabel(tag: string): string {
-  const words = tag.split('_').join(' ')
+  const words = tag.replace(/^bridge_/, '').split('_').join(' ')
   return words.charAt(0).toUpperCase() + words.slice(1)
 }

@@ -132,6 +132,10 @@ export const ALL_STAGES: StageInfo[] = [BRIEF, ...STAGES]
  */
 export const MARKETPLACE = { id: 'marketplace', label: 'Marketplace', path: '/marketplace' } as const
 
+/** The development Worker Inbox — under /marketplace so it gets the
+ * customer-facing shell (no research navigation), not a research stage. */
+export const WORKER_INBOX = { id: 'worker-inbox', label: 'Worker inbox', path: '/marketplace/worker-inbox' } as const
+
 export function stageById(id: string): StageInfo {
   const stage = ALL_STAGES.find((s) => s.id === id)
   if (!stage) throw new Error(`Unknown stage ${id}`)
