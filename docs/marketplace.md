@@ -302,6 +302,35 @@ works).
 version identifies the model exactly (uncommitted working-tree changes are
 not captured by the commit).
 
+**Ranking strategy.** `MARKETPLACE_RANKING_STRATEGY` selects which ranker
+the marketplace serves, read when the research context is built:
+
+| Value | Ranker | Feature set | Stored `model_version` |
+|---|---|---|---|
+| unset or `lightgbm` (**default**) | the context's trained M10 LightGBM, as above | `M10_HISTORY` | `m10_history_lgbm/world=…/seed=0/commit=…` |
+| `b1` | the fixed B1 weighted heuristic: `config/model/b1_weights.yaml` loaded by `simulator.config_loader.load_and_validate_model_config`, built by `experiments.run_single.build_ranker` (`models.b1_weighted.B1Weighted`) | `B1` | `b1/world=…/config=config/model/b1_weights.yaml/weights=<12 hex>/commit=…` |
+
+For example `MARKETPLACE_RANKING_STRATEGY=b1 python demo/app.py`. Both
+strategies rank the same candidate set (same availability check, same
+W(q)) with the same world price fallback; only the score differs. Response
+bodies and the lifecycle are identical, and both persist `recommendation`
+rows with the same schema, but the stored `score` means different things:
+LightGBM stores a probability in [0, 1], B1 an unbounded linear score that
+may be negative or greater than 1. Scores from different strategies are not
+comparable; the set's `model_version` says which strategy and configuration
+produced them (`weights=` is a SHA-256 prefix of the validated B1 weights
+as canonical JSON, so any weight change gives a new version).
+
+An unsupported value stops `python demo/app.py` before the world is loaded
+or M10 trained. When the context is built lazily (another importer, or the
+first research request), an unsupported value, like a missing or invalid
+B1 config in either case, is logged when the context is built and leaves
+recommendations (and request-worker eligibility) answering 503
+`recommender_unavailable` — the marketplace never falls back to another
+strategy. Research routes always use M10 and B0, whatever the setting.
+B1 was chosen as the alternative from offline simulator comparisons only;
+which strategy suits real customers is not yet established.
+
 **Real → research tables (in memory only).** A worker becomes an
 observable worker row (`category_id` → `declared_category`, `skills` →
 `declared_subskill_tags`, `price` → `declared_price`, `verification_status
@@ -383,7 +412,7 @@ development data).", because the schema has no demo column. The seed is
 additive and idempotent: profiles that already exist (even edited ones) are
 skipped, and no other record is read, changed or deleted. Profiles go
 through `db.create_worker` and its validation, and are ranked by the same
-candidate filter and M10 ranker as any other worker. No score is seeded.
+candidate filter and served ranker as any other worker. No score is seeded.
 
 `GET /api/marketplace/dev/demo-workers` returns only those seeded
 profiles, with public fields only (no phone, no scores), so the Worker

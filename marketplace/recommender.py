@@ -7,13 +7,15 @@ recommender (docs/marketplace.md). No Flask, no database, no file access:
     marketplace request + worker dicts
       -> temporary observable-shaped pandas tables (in memory only)
       -> simulator.candidate_filter.compute_candidate_pool   (W(q))
-      -> features.feature_sets.build_candidate_feature_frame (M10_HISTORY)
-      -> injected ranker.score()                             (the research context's trained M10)
+      -> features.feature_sets.build_candidate_feature_frame (the injected ranker's feature set)
+      -> injected ranker.score()                             (the research context's selected ranker)
       -> evaluation.harness.rank_candidates                  (score DESC, worker_id ASC)
 
 These three are the only research imports the marketplace may make
 (tests/test_no_leakage_imports.py). The ranker is never loaded, fitted or
-constructed here -- it is passed in, already trained. Nothing here writes
+constructed here -- it is passed in, already trained, together with the
+feature set it scores (M10_HISTORY for the default LightGBM ranker, B1 for
+the B1 weighted heuristic; demo/app.py chooses). Nothing here writes
 anywhere, generates history or touches simulator data.
 
 Cold start: real workers have no interaction history yet, so the feature
@@ -35,7 +37,7 @@ from evaluation.harness import rank_candidates
 from features.feature_sets import FeatureBuildContext, build_candidate_feature_frame
 from simulator import candidate_filter
 
-# The feature set the injected M10 ranker was trained on.
+# The feature set of the default injected ranker (M10 LightGBM).
 FEATURE_SET = "M10_HISTORY"
 DEFAULT_LIMIT = 8
 
@@ -72,11 +74,14 @@ class RecommenderContext:
     taxonomy: dict
     zones: dict
     model_version: str
+    # The FEATURE_SETS key `ranker` scores; never changes the candidate set.
+    feature_set: str = FEATURE_SET
 
     def recommend(self, request: dict, workers: list, *, as_of, limit: int = DEFAULT_LIMIT) -> dict:
         return recommend(
             request, workers, ranker=self.ranker, fitted_price_state=self.fitted_price_state,
             detour_factor=self.detour_factor, taxonomy=self.taxonomy, zones=self.zones, as_of=as_of, limit=limit,
+            feature_set=self.feature_set,
         )
 
     def is_eligible(self, request: dict, worker: dict, *, as_of) -> bool:
@@ -176,20 +181,22 @@ def recommend(
     zones: dict,
     as_of,
     limit: int = DEFAULT_LIMIT,
+    feature_set: str = FEATURE_SET,
 ) -> dict:
     """Rank real marketplace workers for one request.
 
     Returns {"candidate_count": <workers passing availability + W(q)>,
     "ranked": [{"worker_id", "rank", "score"}, ...]} -- the top `limit`
     only, rank 1 first. Unavailable workers never reach the candidate
-    filter. With no candidates the ranker is not called.
+    filter. With no candidates the ranker is not called. `feature_set`
+    picks only which features the ranker is given, never the candidates.
     """
     task = observable_task(request, as_of)
     worker_table, worker_ids = _candidate_pool(task, workers, detour_factor=detour_factor, taxonomy=taxonomy, zones=zones)
     if not worker_ids:
         return {"candidate_count": 0, "ranked": []}
 
-    features = build_candidate_feature_frame(FEATURE_SET, FeatureBuildContext(
+    features = build_candidate_feature_frame(feature_set, FeatureBuildContext(
         task=task,
         worker_ids=worker_ids,
         workers=worker_table,

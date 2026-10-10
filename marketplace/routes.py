@@ -33,8 +33,9 @@ owns the record it reads or edits (authorization arrives with identity).
 Until identity exists, the acting worker is named by `worker_id` in the
 body of accept/decline/complete; it must be the request's assigned worker.
 
-Recommendations use the research app's already-trained M10 ranker, handed
-over through `install_recommender` -- this module never builds, loads or
+Recommendations use the research app's selected ranker (M10 LightGBM by
+default; demo/app.py's MARKETPLACE_RANKING_STRATEGY), handed over through
+`install_recommender` -- this module never builds, loads or
 trains a model, and never triggers research world generation.
 
 Records created here are marketplace records only: nothing here writes
@@ -48,7 +49,7 @@ from datetime import datetime, timezone
 from flask import Blueprint, current_app, jsonify, request, url_for
 
 from marketplace import db, demo_seed, lifecycle
-from marketplace.recommender import RecommenderContext, request_snapshot
+from marketplace.recommender import FEATURE_SET, RecommenderContext, request_snapshot
 from marketplace.validation import ValidationError
 
 marketplace_bp = Blueprint("marketplace", __name__, url_prefix="/api/marketplace")
@@ -96,7 +97,7 @@ PUBLIC_WORKER_FIELDS = (
 
 
 def install_recommender(app, *, ranker=None, fitted_price_state=None, detour_factor=None, taxonomy=None, zones=None,
-                        model_version=None) -> None:
+                        model_version=None, feature_set=FEATURE_SET) -> None:
     """Hand the research app's already-built recommender state to the
     marketplace. Called by demo/app.py once its research context exists;
     called with no arguments it removes it again (recommendations -> 503)."""
@@ -105,7 +106,7 @@ def install_recommender(app, *, ranker=None, fitted_price_state=None, detour_fac
         return
     app.config[RECOMMENDER_CONFIG_KEY] = RecommenderContext(
         ranker=ranker, fitted_price_state=fitted_price_state, detour_factor=detour_factor, taxonomy=taxonomy,
-        zones=zones, model_version=model_version,
+        zones=zones, model_version=model_version, feature_set=feature_set,
     )
 
 

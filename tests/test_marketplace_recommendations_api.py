@@ -421,9 +421,10 @@ def test_unsupported_methods_return_405(client, ranker, open_request, method):
 # The real research context
 # ---------------------------------------------------------------------------
 
-def test_research_context_installs_the_trained_ranker_with_its_model_version(app):
+def test_research_context_installs_the_trained_ranker_with_its_model_version(app, monkeypatch):
     import demo.app as demo
 
+    monkeypatch.delenv(demo.MARKETPLACE_STRATEGY_ENV, raising=False)  # the default, whatever the shell sets
     demo.reset_context()
     assert app.config.get(RECOMMENDER_CONFIG_KEY) is None
     context = demo.get_context()

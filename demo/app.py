@@ -85,7 +85,10 @@ this world's cache is always a hit under the current commit.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import math
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -103,6 +106,7 @@ from experiments.run_multi import _interactions_by_task, compute_world_actual_ex
 from experiments.run_single import (
     ObservableWorld,
     acquire_world,
+    build_ranker,
     build_task_feature_frame,
     build_task_id_groups,
     current_git_commit,
@@ -115,7 +119,7 @@ from marketplace.routes import install_recommender, marketplace_bp
 from models.b0_nearest import B0Nearest
 from models.m10_history_lgbm_ranker import M10HistoryLGBMRanker
 from simulator import candidate_filter
-from simulator.config_loader import load_and_validate_taxonomy, load_and_validate_zones
+from simulator.config_loader import load_and_validate_model_config, load_and_validate_taxonomy, load_and_validate_zones
 
 # ---------------------------------------------------------------------------
 # Fixed demo identity -- see module docstring. Every value below is either a
@@ -132,6 +136,16 @@ DEMO_MODEL_SEED: int = 0
 TAXONOMY_PATH = "config/taxonomy.yaml"
 ZONES_PATH = "config/zones.yaml"
 
+# Which ranker the MARKETPLACE serves (research routes always use M10 and B0
+# as above). "lightgbm" is the context's own trained M10 -- the default.
+# "b1" is the fixed B1 weighted heuristic, built by the research harness's
+# own `build_ranker` from B1_CONFIG_PATH as loaded and validated by
+# `load_and_validate_model_config`; its weights live only in that file.
+MARKETPLACE_STRATEGY_ENV = "MARKETPLACE_RANKING_STRATEGY"
+MARKETPLACE_STRATEGIES = ("lightgbm", "b1")
+DEFAULT_MARKETPLACE_STRATEGY = "lightgbm"
+B1_CONFIG_PATH = "config/model/b1_weights.yaml"
+
 
 class DemoUnavailable(RuntimeError):
     """The demo world/model failed to load or fit -- surfaced as a 503."""
@@ -143,6 +157,12 @@ class UnknownTask(ValueError):
 
 class MalformedRequest(ValueError):
     """A request could not be interpreted -- surfaced as a 400."""
+
+
+class MarketplaceStrategyError(RuntimeError):
+    """The configured marketplace ranking strategy is unknown or could not be
+    built. The marketplace recommender is then left uninstalled (503) -- never
+    replaced by another strategy."""
 
 
 @dataclass(frozen=True)
@@ -267,6 +287,97 @@ def marketplace_model_version(context: DemoContext) -> str:
     )
 
 
+@dataclass(frozen=True)
+class MarketplaceRanking:
+    """The ranker the marketplace serves, the feature set it scores and the
+    model_version stored with every recommendation set it produces."""
+
+    strategy: str
+    ranker: Any
+    feature_set: str
+    model_version: str
+
+
+def marketplace_strategy() -> str:
+    """MARKETPLACE_RANKING_STRATEGY, exactly one of MARKETPLACE_STRATEGIES;
+    unset means DEFAULT_MARKETPLACE_STRATEGY."""
+    value = os.environ.get(MARKETPLACE_STRATEGY_ENV)
+    if value is None:
+        return DEFAULT_MARKETPLACE_STRATEGY
+    if value not in MARKETPLACE_STRATEGIES:
+        raise MarketplaceStrategyError(
+            f"{MARKETPLACE_STRATEGY_ENV} must be one of {list(MARKETPLACE_STRATEGIES)}, got {value!r}"
+        )
+    return value
+
+
+def b1_weights_digest(weights: dict) -> str:
+    """12 hex characters of SHA-256 over the validated B1 weights as
+    canonical JSON (sorted keys, no whitespace, every weight as a float), so
+    YAML formatting, key order and 1 vs 1.0 never change it and any weight
+    change does."""
+    canonical = json.dumps({name: float(w) for name, w in weights.items()}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()[:12]
+
+
+def build_marketplace_ranking(context: DemoContext, strategy: str, *, b1_config_path=None) -> MarketplaceRanking:
+    """The marketplace ranker for `strategy`. "lightgbm" hands over the
+    context's trained M10 unchanged; "b1" never reads `context.ranker` --
+    it uses the context only for the world's price fallback, geometry and
+    identity, which every strategy shares."""
+    if strategy == "lightgbm":
+        return MarketplaceRanking(strategy, context.ranker, context.feature_set, marketplace_model_version(context))
+    if strategy == "b1":
+        b1_config_path = b1_config_path or B1_CONFIG_PATH
+        try:
+            model_config = load_and_validate_model_config(b1_config_path)
+            if model_config["model_type"] != "b1":
+                raise ValueError(f"model_type is {model_config['model_type']!r}, not 'b1'")
+            ranker = build_ranker(model_config)
+        except Exception as exc:  # noqa: BLE001 -- any failure here is "B1 strategy unavailable"
+            raise MarketplaceStrategyError(f"cannot build the b1 strategy from {b1_config_path}: {exc}") from exc
+        return MarketplaceRanking(
+            strategy, ranker, feature_set_for_model_type("b1"),
+            f"b1/world={context.world.world_id}/config={b1_config_path}"
+            f"/weights={b1_weights_digest(model_config['weights'])}/commit={context.generation_code_commit}",
+        )
+    raise MarketplaceStrategyError(f"unknown marketplace ranking strategy {strategy!r}")
+
+
+def _install_marketplace_recommender(context: DemoContext) -> None:
+    """Hand the selected ranker to the marketplace -- it never builds or
+    trains one itself, and never calls get_context(). A strategy error
+    leaves recommendations unavailable rather than serving another
+    strategy; research routes are unaffected."""
+    try:
+        ranking = build_marketplace_ranking(context, marketplace_strategy())
+    except MarketplaceStrategyError as exc:
+        install_recommender(app)
+        app.logger.error("marketplace recommender unavailable: %s", exc)
+        return
+    install_recommender(
+        app,
+        ranker=ranking.ranker,
+        fitted_price_state=context.fitted_price_state,
+        detour_factor=context.detour_factor,
+        taxonomy=context.taxonomy,
+        zones=context.zones,
+        model_version=ranking.model_version,
+        feature_set=ranking.feature_set,
+    )
+
+
+def check_marketplace_strategy_at_startup() -> str:
+    """The server's startup check, before any world load or training: an
+    unsupported MARKETPLACE_RANKING_STRATEGY aborts startup. (The lazy path
+    in get_context runs the same marketplace_strategy check and fails closed
+    instead.) B1 config errors are still reported when the context is built."""
+    try:
+        return marketplace_strategy()
+    except MarketplaceStrategyError as exc:
+        raise SystemExit(f"startup aborted: {exc}") from exc
+
+
 def get_context() -> DemoContext:
     """Lazy, module-level singleton -- built on first data request, not at
     import time (so `import demo.app` alone, and `/health`, never touch the
@@ -277,17 +388,7 @@ def get_context() -> DemoContext:
             _CONTEXT = _build_context()
         except Exception as exc:  # noqa: BLE001 -- deliberately broad: any failure here is "world unavailable"
             raise DemoUnavailable(f"failed to build demo world/model: {exc}") from exc
-        # Hand the already-trained ranker to the marketplace -- it never
-        # builds or trains one itself, and never calls get_context().
-        install_recommender(
-            app,
-            ranker=_CONTEXT.ranker,
-            fitted_price_state=_CONTEXT.fitted_price_state,
-            detour_factor=_CONTEXT.detour_factor,
-            taxonomy=_CONTEXT.taxonomy,
-            zones=_CONTEXT.zones,
-            model_version=marketplace_model_version(_CONTEXT),
-        )
+        _install_marketplace_recommender(_CONTEXT)
     return _CONTEXT
 
 
@@ -984,7 +1085,9 @@ if __name__ == "__main__":
     # Build the research context (world + trained M10) once at startup, so
     # the marketplace's recommender is ready and no request ever waits on --
     # or triggers -- a world build. A failure leaves the server up: research
-    # routes answer 503 as before, recommendations answer 503.
+    # routes answer 503 as before, recommendations answer 503. An unsupported
+    # MARKETPLACE_RANKING_STRATEGY stops startup before any of that.
+    check_marketplace_strategy_at_startup()
     try:
         get_context()
     except DemoUnavailable as exc:
