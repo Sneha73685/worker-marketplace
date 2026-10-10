@@ -85,7 +85,31 @@ All marketplace endpoints return `{"error", "message"}`: 400
 `recommendation_not_found`, `idempotency_key_not_found`),
 405 (`method_not_allowed`, with an `Allow` header), 409
 (`request_not_open`, `invalid_transition`, `idempotency_key_reused`), 500
-(`internal_error`, never SQLite's own text), 503 (`recommender_unavailable`).
+(`internal_error`, never SQLite's own text), 415
+(`unsupported_media_type`, below), 503 (`recommender_unavailable`).
+
+**Browser access.** The Flask backend sends no CORS headers on
+`/api/marketplace` responses (research routes keep their
+`Access-Control-Allow-Origin: *`). The frontend reaches the marketplace
+same-origin through the Vite proxy, and the Vite dev and preview servers
+run with CORS disabled (`cors: false` in `frontend/vite.config.ts`), so a
+page served from any other origin — including another localhost port —
+cannot read marketplace responses, through the proxy or directly.
+
+The two body-less actions (`…/cancel`, `POST …/recommendations`) also
+refuse what another site's page could send without a CORS preflight (a
+form post, or a no-cors fetch with no body): a declared Content-Type must
+be `application/json`, and a request with an `Origin` header (browsers send
+one on every POST) must declare it — otherwise 415
+`unsupported_media_type`. The other marketplace writes already require a
+JSON body. A non-browser client may still POST to these actions with no
+body and no headers.
+
+These measures only stop *other websites* from using a visitor's browser
+against the API. They are not authentication or authorization: the
+endpoints remain unauthenticated, and any client that can reach the server
+directly (curl, a script, another service) can read and change records by
+ID.
 
 ## Customer API
 
@@ -421,7 +445,9 @@ can open a demo worker's real inbox. It is not a worker directory, and
 choosing a worker is not signing in.
 
 Requests that already have a stored empty set keep it: Refresh reads the
-stored set and never re-ranks. Send a new request after seeding.
+stored set and never re-ranks. After seeding, press **Search again** on an
+OPEN request's empty result: it POSTs a new set (the empty one stays
+stored), and only a set with a new ID replaces the result on screen.
 
 ## Status and limitations
 
@@ -456,5 +482,7 @@ records and endpoints above, not on simulated research tasks:
   be run against a shared database: demo worker IDs are public in the
   source.
 - Identity and authorization must exist.
-- The research app's `Access-Control-Allow-Origin: *` on GET responses must
-  be revisited.
+- The research app's `Access-Control-Allow-Origin: *` on its GET responses
+  must be revisited (marketplace responses no longer carry it). The
+  browser-access measures above do not make the unauthenticated marketplace
+  safe to expose.

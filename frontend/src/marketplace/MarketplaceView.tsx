@@ -7,7 +7,6 @@ import {
   cancelServiceRequest,
   createCustomer,
   createServiceRequest,
-  generateRecommendations,
   getLatestRecommendations,
   getServiceRequest,
   getServiceRequestByIdempotencyKey,
@@ -25,6 +24,7 @@ import type {
 } from '../lib/types'
 import { useReference } from '../stages/shared/useReference'
 import { STATUS_LABEL, URGENCY_OPTIONS } from './labels'
+import { canSearchAgain, generateOnce, loadStoredSet, recommendationApi, resultAfterSearch, searchAgain } from './recommendationActions'
 import { persistResolution, resolveOrphanedSubmission, resolvePendingSubmission, submitAction } from './pendingSubmission'
 import type { PendingState, Resolution, SubmissionApi } from './pendingSubmission'
 import { clearRecoveryRecord, newIdempotencyKey, readPendingSubmission, readRecoveryRecord, writePendingSubmission } from './requestRecovery'
@@ -192,22 +192,6 @@ function samePayload(a: PendingSubmission['request'], b: PendingSubmission['requ
   return a.description === b.description && a.zoneId === b.zoneId && a.categoryId === b.categoryId && a.budget === b.budget && a.urgency === b.urgency
 }
 
-/** POST a new recommendation set. A failed POST may still have stored its
- * set (a dropped or aborted request can commit on the server), so the
- * latest stored set is read before the failure is reported: a set that
- * exists is shown, never generated a second time. */
-async function generateOnce(requestId: string, signal: AbortSignal): Promise<MarketplaceRecommendations> {
-  try {
-    return await generateRecommendations(requestId, signal)
-  } catch (error) {
-    if (signal.aborted) throw error
-    try {
-      return await getLatestRecommendations(requestId, signal)
-    } catch {
-      throw error
-    }
-  }
-}
 
 /**
  * The Marketplace — the customer-facing product surface, on REAL
@@ -243,6 +227,9 @@ export function MarketplaceView() {
   const [recs, setRecs] = useState<RecommendationsState>({ status: 'idle' })
   const [refreshing, setRefreshing] = useState(false)
   const [refreshError, setRefreshError] = useState<string | null>(null)
+  // Search again: a fresh POST for an empty result (refresh stays read-only).
+  const [searching, setSearching] = useState(false)
+  const [searchError, setSearchError] = useState<{ message: string; uncertain: boolean } | null>(null)
   const [requesting, setRequesting] = useState<string | null>(null)
   const [requestError, setRequestError] = useState<{ workerId: string; message: string } | null>(null)
   const [announcement, setAnnouncement] = useState('')
@@ -437,7 +424,7 @@ export function MarketplaceView() {
           setRecs({ status: 'idle' })
           return 'idle'
         }
-        latest = await generateOnce(request.id, signal)
+        latest = await generateOnce(recommendationApi, request.id, signal)
       }
       setServiceRequest(latest.request)
       setRecs({ status: 'ready', data: latest })
@@ -474,6 +461,7 @@ export function MarketplaceView() {
     setFormError(null)
     setRequestError(null)
     setRefreshError(null)
+    setSearchError(null)
     setCancelStep('idle')
     setCancelError(null)
     setSubmitting('request')
@@ -521,7 +509,7 @@ export function MarketplaceView() {
         return
       }
       try {
-        const result = await generateOnce(resolution.request.id, signal)
+        const result = await generateOnce(recommendationApi, resolution.request.id, signal)
         setServiceRequest(result.request)
         setRecs({ status: 'ready', data: result })
         focusResults.current = true
@@ -562,6 +550,7 @@ export function MarketplaceView() {
     setFormError(null)
     setRequestError(null)
     setRefreshError(null)
+    setSearchError(null)
     setCancelStep('idle')
     setCancelError(null)
     setSubmitting('confirming')
@@ -739,29 +728,23 @@ export function MarketplaceView() {
     setRefreshing(true)
     setRecs((r) => (r.status === 'error' ? { status: 'loading' } : r))
     setRefreshError(null)
+    setSearchError(null)
     setRequestError(null)
     setCancelStep('idle')
     setCancelError(null)
     try {
       const current = await getServiceRequest(requestId, signal)
       setServiceRequest(current)
-      let latest: MarketplaceRecommendations
-      try {
-        latest = await getLatestRecommendations(requestId, signal)
-      } catch (error) {
-        const noneStored = error instanceof MarketplaceApiError && error.code === 'recommendation_not_found'
-        if (!noneStored) throw error
-        if (current.status !== 'OPEN') {
-          // Never recommended (generation failed) and no longer open: there is
-          // nothing to show, and a closed request must not be ranked now.
-          setRecs({ status: 'idle' })
-          setAnnouncement(`Updated. Request status: ${STATUS_LABEL[current.status].toLowerCase()}.`)
-          return
-        }
-        latest = await generateOnce(requestId, signal)
-        setServiceRequest(latest.request)
+      const loaded = await loadStoredSet(recommendationApi, requestId, current.status === 'OPEN', signal)
+      if (loaded === null) {
+        // Never recommended (generation failed) and no longer open: there is
+        // nothing to show, and a closed request must not be ranked now.
+        setRecs({ status: 'idle' })
+        setAnnouncement(`Updated. Request status: ${STATUS_LABEL[current.status].toLowerCase()}.`)
+        return
       }
-      setRecs({ status: 'ready', data: latest })
+      if (loaded.generated) setServiceRequest(loaded.data.request)
+      setRecs({ status: 'ready', data: loaded.data })
       setAnnouncement(`Updated. Request status: ${STATUS_LABEL[current.status].toLowerCase()}.`)
     } catch (error) {
       if (signal.aborted) return
@@ -777,6 +760,50 @@ export function MarketplaceView() {
     }
   }
 
+  /** Rank again for an empty result (an OPEN request only): a POST that
+   * stores a new set. The empty result stays on screen while it runs and
+   * whenever the search fails — only a genuinely new set replaces it. */
+  async function handleSearchAgain() {
+    if (!serviceRequest || recs.status !== 'ready' || !canSearchAgain(serviceRequest, recs.data)) return
+    const shown = recs.data
+    const op = begin()
+    if (!op) return
+    const { signal } = op
+    setSearching(true)
+    setSearchError(null)
+    setRefreshError(null)
+    setRequestError(null)
+    setCancelStep('idle')
+    setCancelError(null)
+    setAnnouncement('Searching again for workers…')
+    try {
+      const outcome = await searchAgain(recommendationApi, shown, signal)
+      if (outcome.kind === 'failed') {
+        setSearchError({ message: outcome.message, uncertain: outcome.uncertain })
+        setAnnouncement('')
+        if (outcome.code === 'request_not_open') {
+          try {
+            setServiceRequest(await getServiceRequest(shown.request.id, signal))
+          } catch {
+            // keep what is on screen; the message above already explains
+          }
+        }
+        return
+      }
+      setServiceRequest(outcome.data.request)
+      setRecs((r) => (r.status === 'ready' ? { status: 'ready', data: resultAfterSearch(r.data, shown, outcome) } : r))
+      focusResults.current = true
+      const found = outcome.data.workers.length
+      setAnnouncement(found === 0 ? 'Searched again: still no workers are available.' : `Searched again: ${found} recommended ${found === 1 ? 'worker' : 'workers'} found.`)
+    } catch (error) {
+      // searchAgain only throws when aborted (the page went away)
+      if (!signal.aborted) setSearchError({ message: errorMessage(error), uncertain: false })
+    } finally {
+      end(op)
+      if (mountedRef.current) setSearching(false)
+    }
+  }
+
   async function handleRequestWorker(workerId: string) {
     if (!serviceRequest) return
     const requestId = serviceRequest.id
@@ -787,6 +814,7 @@ export function MarketplaceView() {
     setRequesting(workerId)
     setRequestError(null)
     setRefreshError(null)
+    setSearchError(null)
     setCancelStep('idle')
     setCancelError(null)
     try {
@@ -825,6 +853,7 @@ export function MarketplaceView() {
     setCancelError(null)
     setRequestError(null)
     setRefreshError(null)
+    setSearchError(null)
     setAnnouncement('Cancelling your request…')
     try {
       const cancelled = await cancelServiceRequest(requestId, signal)
@@ -861,7 +890,7 @@ export function MarketplaceView() {
     }
   }
 
-  const busy = submitting !== null || refreshing || requesting !== null || cancelStep === 'cancelling' || recovery.status === 'restoring'
+  const busy = submitting !== null || refreshing || searching || requesting !== null || cancelStep === 'cancelling' || recovery.status === 'restoring'
 
   return (
     <>
@@ -1084,6 +1113,11 @@ export function MarketplaceView() {
 
             {recs.status === 'ready' ? (
               <div className={styles.resultsActions}>
+                {canSearchAgain(serviceRequest, recs.data) ? (
+                  <button type="button" className={styles.primaryButton} onClick={handleSearchAgain} disabled={busy} aria-busy={searching}>
+                    {searching ? 'Searching…' : 'Search again'}
+                  </button>
+                ) : null}
                 <button type="button" className={styles.secondaryButton} onClick={refresh} disabled={busy} aria-busy={refreshing}>
                   {refreshing ? 'Refreshing…' : 'Refresh status'}
                 </button>
@@ -1091,6 +1125,11 @@ export function MarketplaceView() {
                 {refreshError ? (
                   <p className={styles.formError} role="alert">
                     Couldn’t refresh: {refreshError}
+                  </p>
+                ) : null}
+                {searchError ? (
+                  <p className={styles.formError} role="alert">
+                    {searchError.uncertain ? searchError.message : `Couldn’t search again: ${searchError.message}`}
                   </p>
                 ) : null}
               </div>
@@ -1260,9 +1299,15 @@ function Recommendations({
   if (workers.length === 0) {
     return (
       <EmptyState title="No workers are available for this request yet.">
-        No available worker offers this service in your area right now. Check again later with Refresh status, or send a new request for a different service or area.
+        {request.status === 'OPEN'
+          ? 'No available worker offers this service in your area right now. Use Search again later to look for workers who have joined or become available since, or send a new request for a different service or area. (Refresh status only re-reads this request and its saved result.)'
+          : 'No available worker offered this service in your area when this request was searched, and it is no longer open.'}
         {import.meta.env.DEV && recommendationSet.candidateCount === 0 ? (
-          <> For developers: the recommender ran and found no eligible workers. To add fictional demo workers, run <code>python -m marketplace.demo_seed</code> and send a new request.</>
+          request.status === 'OPEN' ? (
+            <> For developers: the recommender ran and found no eligible workers. To add fictional demo workers, run <code>python -m marketplace.demo_seed</code>, then press Search again.</>
+          ) : (
+            <> For developers: the recommender ran and found no eligible workers. To add fictional demo workers, run <code>python -m marketplace.demo_seed</code> and send a new request.</>
+          )
         ) : null}
       </EmptyState>
     )

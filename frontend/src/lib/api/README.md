@@ -68,7 +68,13 @@ mechanism.
 
 They are **same-origin** (`/api/marketplace/…`): `vite.config.ts` proxies
 that prefix to `VITE_DEMO_API_BASE` for `npm run dev` and `npm run
-preview`, because the backend's CORS headers allow cross-origin GETs only.
+preview`. The backend sends no CORS headers for `/api/marketplace`, and
+the dev and preview servers run with Vite's CORS disabled (`cors: false`),
+so pages on other origins — other localhost ports included — cannot read
+marketplace responses. Cancel and recommendation generation also refuse
+non-JSON browser requests (415; see `docs/marketplace.md`). None of this
+is authentication: anyone who can reach the backend directly can still
+call these unauthenticated endpoints.
 The customer's phone number is sent to `createCustomer` but never mapped
 into the returned record, and request bodies are never logged.
 

@@ -213,7 +213,17 @@ def _require_open(service_request: dict, action: str) -> None:
 
 
 def _no_body_fields() -> None:
-    """Action endpoints take no body, or an empty JSON object."""
+    """Action endpoints take no body, or an empty JSON object.
+
+    With no JSON body to force a CORS preflight, another site's page could
+    send these POSTs as "simple" requests (a form post, or a no-cors fetch
+    with no body). So a declared Content-Type must be JSON, and a browser
+    request -- any request with an Origin header, which browsers send on
+    every POST -- must declare it: a cross-origin JSON POST is preflighted
+    and refused. A non-browser client may still POST with no body at all.
+    This blocks cross-site triggering only; it is not authentication."""
+    if (request.mimetype or "Origin" in request.headers) and not request.is_json:
+        raise ApiError(415, "unsupported_media_type", "send no body, or an empty JSON object with Content-Type: application/json")
     if request.get_data():
         _reject_unknown_fields(_json_object(), (), SERVICE_REQUEST_READ_ONLY)
 

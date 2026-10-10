@@ -8,9 +8,11 @@ export default defineConfig(({ command, mode }) => {
   // from the repository root must still serve frontend/ and read its .env.
   const root = fileURLToPath(new URL('.', import.meta.url))
   // The marketplace API (POST/PATCH under /api/marketplace) is reached
-  // same-origin through this proxy: the demo backend's CORS headers allow
-  // GET only, so a cross-origin browser POST would fail its preflight. The
-  // research views keep calling VITE_DEMO_API_BASE directly (GET only).
+  // same-origin through this proxy; the demo backend sends no CORS headers
+  // for /api/marketplace. Vite's own CORS is off (`cors: false` below):
+  // its default would let other localhost origins read, and POST through,
+  // this proxy. The research views keep calling VITE_DEMO_API_BASE directly
+  // (GET only, with the backend's `Access-Control-Allow-Origin: *`).
   const target = loadEnv(mode, root, 'VITE_')['VITE_DEMO_API_BASE']?.replace(/\/+$/, '')
   // `command` is 'serve' for both `vite` and `vite preview`. Without a target
   // the proxy would vanish and /api/marketplace would get the SPA's HTML.
@@ -21,7 +23,7 @@ export default defineConfig(({ command, mode }) => {
   return {
     root,
     plugins: [react()],
-    server: { proxy },
-    preview: { proxy },
+    server: { proxy, cors: false },
+    preview: { proxy, cors: false },
   }
 })

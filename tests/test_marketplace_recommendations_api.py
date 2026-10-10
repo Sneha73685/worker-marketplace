@@ -263,6 +263,39 @@ def test_repeated_post_creates_a_new_set(client, ranker, open_request, db_path):
     assert [w["worker"]["id"] for w in second["workers"]] == [newcomer["id"], first_worker["id"]]
 
 
+def test_search_again_after_an_empty_set_appends_a_new_set(client, ranker, open_request, db_path):
+    # The frontend's "Search again": POST after an empty result, once a
+    # matching worker has joined. The empty set stays stored; GET serves the
+    # new one and never re-ranks.
+    empty = client.post(_recs(open_request["id"]), json={})
+    assert empty.status_code == 201, empty.get_json()
+    empty = empty.get_json()
+    assert empty["workers"] == []
+    joined = _worker(client)
+    again = client.post(_recs(open_request["id"]), json={})
+    assert again.status_code == 201
+    again = again.get_json()
+
+    assert again["recommendation_set"]["id"] != empty["recommendation_set"]["id"]
+    assert [w["worker"]["id"] for w in again["workers"]] == [joined["id"]]
+    stored = _sets(db_path, open_request["id"])
+    assert [s["id"] for s in stored] == [empty["recommendation_set"]["id"], again["recommendation_set"]["id"]]
+    assert _rows(db_path, stored[0]["id"]) == []
+    calls = ranker.calls
+    assert client.get(_recs(open_request["id"])).get_json() == again
+    assert ranker.calls == calls
+
+
+def test_frontend_style_post_generates_without_cors_headers(client, ranker, open_request):
+    # What frontend/src/lib/api/marketplace.ts sends through the Vite proxy:
+    # `{}` as application/json, with the browser's Origin header.
+    _worker(client)
+    response = client.post(_recs(open_request["id"]), json={}, headers={"Origin": "http://localhost:5173"})
+    assert response.status_code == 201, response.get_json()
+    assert len(response.get_json()["workers"]) == 1
+    assert "Access-Control-Allow-Origin" not in response.headers
+
+
 def test_edited_request_is_reflected_in_the_next_set(client, ranker, open_request, db_path):
     _worker(client)
     client.post(_recs(open_request["id"]))

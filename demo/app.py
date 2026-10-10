@@ -484,7 +484,14 @@ def _allow_local_frontend(response):
     """Minimal CORS for local development only (Phase 5): the frontend dev
     server runs on a different origin (Vite, typically :5173) than this
     backend. GET-only, no credentials, no auth -- reflecting '*' is safe for
-    a read-only local demo and introduces no new abstraction."""
+    a read-only local demo and introduces no new abstraction.
+
+    Research routes only. The marketplace namespace gets no CORS headers:
+    its responses carry customer and worker records, and its browser client
+    is same-origin (the Vite proxy), so other origins cannot read them."""
+    prefix = marketplace_bp.url_prefix
+    if request.path == prefix or request.path.startswith(prefix + "/"):
+        return response
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"

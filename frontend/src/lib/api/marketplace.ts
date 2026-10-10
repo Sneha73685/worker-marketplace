@@ -277,8 +277,14 @@ export async function getServiceRequest(requestId: string, signal?: AbortSignal)
 
 /** POST …/recommendations — ranks the available workers and stores a NEW set. */
 export async function generateRecommendations(requestId: string, signal?: AbortSignal): Promise<MarketplaceRecommendations> {
-  const raw = await call('POST', `/service-requests/${encodeURIComponent(requestId)}/recommendations`, {}, signal)
-  return mapped(() => mapper('POST /api/marketplace/service-requests/<id>/recommendations').recommendations(raw))
+  const { status, parsed } = await send('POST', `/service-requests/${encodeURIComponent(requestId)}/recommendations`, {}, signal)
+  try {
+    return mapper('POST /api/marketplace/service-requests/<id>/recommendations').recommendations(parsed)
+  } catch (error) {
+    // Keep the success status (like createServiceRequest): the set was
+    // stored even though this response can't be used.
+    throw new MarketplaceApiError(error instanceof Error ? error.message : 'The marketplace returned an unexpected response.', status, null)
+  }
 }
 
 /** GET …/recommendations — the latest stored set; never re-ranks. */
