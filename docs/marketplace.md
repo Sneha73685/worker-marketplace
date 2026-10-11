@@ -72,7 +72,11 @@ Required on create: name, phone, zone_id, service_radius_km, category_id,
 years_experience, price. Defaults: `skills = []`, `availability =
 "available"`, `verification_status = "unverified"`. `verification_status`
 is system-controlled: clients cannot set it to `verified` or PATCH it.
-`price` is an integer ≥ 1 (see Recommendations). `skills` in a PATCH
+`name` is at most 100 characters and `bio` at most 1000 (or null).
+`service_radius_km` is a number above 0 and at most 50 (the farthest pair
+of zones is about 38 km by the candidate filter's distance),
+`years_experience` an integer from 0 to 60, and `price` an integer from 1
+to 100,000 rupees per visit (≥ 1: see Recommendations). `skills` in a PATCH
 replaces the whole set (`[]` clears it); the update is all-or-nothing. `phone` follows the same rule as a customer's (below).
 
 ## Errors
@@ -85,8 +89,14 @@ All marketplace endpoints return `{"error", "message"}`: 400
 `recommendation_not_found`, `idempotency_key_not_found`),
 405 (`method_not_allowed`, with an `Allow` header), 409
 (`request_not_open`, `invalid_transition`, `idempotency_key_reused`), 500
-(`internal_error`, never SQLite's own text), 415
-(`unsupported_media_type`, below), 503 (`recommender_unavailable`).
+(`internal_error`, never SQLite's own text), 413 (`request_too_large`),
+415 (`unsupported_media_type`, below), 503 (`recommender_unavailable`).
+
+**Request size.** Marketplace request bodies are capped at 16 KiB
+(`MAX_REQUEST_BYTES` in `marketplace/routes.py`); a larger body is 413
+`request_too_large` and nothing is written. The cap is set per marketplace
+request, so research routes are unaffected. Text lengths are counted in
+characters, the body cap in bytes.
 
 **Browser access.** The Flask backend sends no CORS headers on
 `/api/marketplace` responses (research routes keep their
@@ -119,7 +129,7 @@ ID.
 | GET | `/api/marketplace/customers/<id>` | read one customer, or 404 `customer_not_found` |
 | GET | `/api/marketplace/customers/<id>/service-requests` | **that customer's** requests only, newest first: `{customer_id, count, service_requests}` |
 
-Required: `name` (non-empty), `phone` (10–15 digits, optional leading `+`,
+Required: `name` (non-empty, at most 100 characters), `phone` (10–15 digits, optional leading `+`,
 spaces/hyphens allowed), `zone_id` (from `zones.yaml`). `id` and
 `created_at` are server-set; unknown fields are rejected. There is
 deliberately no endpoint that lists every customer's requests.
@@ -137,7 +147,8 @@ deliberately no endpoint that lists every customer's requests.
 - **Create.** Required: `customer_id` (an existing marketplace customer —
   otherwise 400 `unknown_customer`), `description` (non-empty, at most
   1000 characters), `zone_id`. Optional: `category_id` (a taxonomy
-  category, or null for "not sure"), `budget` (integer ≥ 0, or null),
+  category, or null for "not sure"), `budget` (integer from 0 to
+  1,000,000 rupees, or null),
   `urgency` (`flexible`, `soon` or `urgent`, or null — the simulator's own
   three urgency levels 1/2/3, so the recommender adapter can map them
   directly). A request is **always created OPEN**: `status`,
@@ -424,8 +435,15 @@ recommender that is not installed answers 503 `recommender_unavailable`
 instead. To explore the full customer → worker flow locally, seed a fixed
 set of fictional workers **explicitly**. Nothing seeds on startup.
 
-    python -m marketplace.demo_seed                    # MARKETPLACE_DB_PATH or instance/marketplace.db
-    python -m marketplace.demo_seed --db-path other.db
+    python -m marketplace.demo_seed --allow-demo-data                    # MARKETPLACE_DB_PATH or instance/marketplace.db
+    python -m marketplace.demo_seed --allow-demo-data --db-path other.db
+
+`--allow-demo-data` is required: without it the command prints why and
+exits with status 2 before opening, creating or changing any database. It
+is for a **local development database only**. The flag only prevents
+running the seed by accident; it does not make seeding a shared or
+production database safe, because the demo worker IDs are public in the
+source and anyone can act as those workers.
 
 `marketplace/demo_seed.py` holds 16 fictional profiles covering every
 taxonomy category (`config/taxonomy.yaml` has no mechanics category). They
@@ -492,9 +510,9 @@ records and endpoints above, not on simulated research tasks:
   `MARKETPLACE_DEV_ENDPOINTS=1` (off by default). Never set it in a
   deployed environment; the route is still registered and should be
   removed before a real deployment.
-- `python -m marketplace.demo_seed` has no environment guard. It must never
-  be run against a shared database: demo worker IDs are public in the
-  source.
+- `python -m marketplace.demo_seed` needs `--allow-demo-data`, an
+  accidental-use guard only, not an environment check. It must never be
+  run against a shared database: demo worker IDs are public in the source.
 - Identity and authorization must exist.
 - The research app's `Access-Control-Allow-Origin: *` on its GET responses
   must be revisited (marketplace responses no longer carry it). The

@@ -4,10 +4,14 @@ marketplace/demo_seed.py
 DEVELOPMENT ONLY: a small, fixed set of fictional worker profiles so the
 customer -> recommendation -> worker-inbox flow can be explored locally
 (docs/marketplace.md, "Demo workers"). Never run on application startup;
-run it explicitly:
+run it explicitly, against a local development database only:
 
-    python -m marketplace.demo_seed                 # instance/marketplace.db
-    python -m marketplace.demo_seed --db-path X.db  # another marketplace database
+    python -m marketplace.demo_seed --allow-demo-data                 # MARKETPLACE_DB_PATH or instance/marketplace.db
+    python -m marketplace.demo_seed --allow-demo-data --db-path X.db  # another marketplace database
+
+Without --allow-demo-data it refuses (exit status 2) before touching any
+database. The flag guards against running it by accident; it does not make
+seeding a shared or production database safe -- demo ids are public.
 
 Every profile is fictional: names are invented, phone numbers are the
 obviously-unreal 000000xxxx range, and every bio starts with DEMO_BIO_PREFIX
@@ -24,6 +28,7 @@ the recommender: these workers are ranked like any other.
 from __future__ import annotations
 
 import argparse
+import sys
 import uuid
 
 from marketplace import db
@@ -133,10 +138,24 @@ def list_demo_workers(conn) -> list[dict]:
     return [worker for worker in (db.get_worker(conn, worker_id) for worker_id in DEMO_WORKER_IDS) if worker]
 
 
+ALLOW_FLAG = "--allow-demo-data"
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Seed fictional demo workers into a development marketplace database.")
     parser.add_argument("--db-path", help="marketplace database (default: MARKETPLACE_DB_PATH or instance/marketplace.db)")
+    parser.add_argument(
+        ALLOW_FLAG, action="store_true",
+        help="required: confirm the target is a local development database (demo worker ids are public)",
+    )
     args = parser.parse_args(argv)
+    if not args.allow_demo_data:
+        print(
+            f"refusing to seed: demo seeding needs explicit opt-in. Rerun with {ALLOW_FLAG} against a local "
+            "development database only -- never a shared or production one.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     path = db.init_db(args.db_path)
     with db.transaction(args.db_path, immediate=True) as conn:

@@ -322,8 +322,9 @@ export async function getWorkerInbox(workerId: string, signal?: AbortSignal): Pr
 }
 
 /** GET /api/marketplace/dev/demo-workers — DEVELOPMENT ONLY: the fictional
- * profiles `python -m marketplace.demo_seed` created (public fields only;
- * empty until it has been run). Not a worker directory and not a sign-in. */
+ * profiles `python -m marketplace.demo_seed --allow-demo-data` created
+ * (public fields only; empty until it has been run). Not a worker directory
+ * and not a sign-in. */
 export async function listDemoWorkers(signal?: AbortSignal): Promise<PublicWorkerProfile[]> {
   const raw = await call('GET', '/dev/demo-workers', undefined, signal)
   return mapped(() => mapper('GET /api/marketplace/dev/demo-workers').demoWorkers(raw))

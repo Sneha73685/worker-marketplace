@@ -49,6 +49,7 @@ import uuid
 from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, jsonify, request, url_for
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from marketplace import db, demo_seed, lifecycle
 from marketplace.recommender import FEATURE_SET, RecommenderContext, request_snapshot
@@ -83,6 +84,9 @@ SERVICE_REQUEST_READ_ONLY = (
 )
 
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+
+# The largest request body any marketplace route reads; bigger ones are 413.
+MAX_REQUEST_BYTES = 16 * 1024
 
 # Names the logical submission a POST /service-requests belongs to
 # (docs/marketplace.md, "Idempotent creation"). Header only: keys never
@@ -121,6 +125,20 @@ class ApiError(Exception):
     def __init__(self, status: int, error: str, message: str):
         super().__init__(message)
         self.status, self.error, self.message = status, error, message
+
+
+@marketplace_bp.before_request
+def _limit_request_body():
+    # Per request (Flask >= 3.1), so the research routes are unaffected.
+    request.max_content_length = MAX_REQUEST_BYTES
+
+
+@marketplace_bp.errorhandler(RequestEntityTooLarge)
+def _handle_request_too_large(_exc: RequestEntityTooLarge):
+    # Registered here: demo/app.py's catch-all would otherwise make it a 500.
+    return jsonify({
+        "error": "request_too_large", "message": f"request body must be at most {MAX_REQUEST_BYTES} bytes",
+    }), 413
 
 
 @marketplace_bp.errorhandler(ApiError)

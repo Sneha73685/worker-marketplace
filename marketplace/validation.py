@@ -32,6 +32,15 @@ AVAILABILITIES = ("available", "unavailable")
 # map them one-to-one.
 URGENCIES = ("flexible", "soon", "urgent")
 DESCRIPTION_MAX_LENGTH = 1000
+NAME_MAX_LENGTH = 100
+BIO_MAX_LENGTH = 1000
+# Upper bounds keep values realistic and inside SQLite's 64-bit INTEGER.
+# The farthest pair of zones in config/zones.yaml is ~38 km by the candidate
+# filter's distance (haversine x detour 1.3), so 50 km covers the whole city.
+SERVICE_RADIUS_KM_MAX = 50
+YEARS_EXPERIENCE_MAX = 60
+PRICE_MAX = 100_000  # rupees per visit
+BUDGET_MAX = 1_000_000  # rupees
 # 10-15 digits, optional leading "+"; spaces and hyphens between digits are
 # allowed. Not a carrier check -- phone verification arrives with identity.
 _PHONE_PATTERN = re.compile(r"\+?\d{10,15}")
@@ -64,17 +73,19 @@ def require_encodable(field: str, value: str) -> None:
         raise ValidationError(f"{field} contains characters that are not valid Unicode text") from None
 
 
-def require_text(field: str, value) -> None:
+def require_text(field: str, value, *, max_length: int | None = None) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(f"{field} must be a non-empty string")
+    if max_length is not None and len(value) > max_length:
+        raise ValidationError(f"{field} must be at most {max_length} characters")
     require_encodable(field, value)
 
 
-def require_int(field: str, value, *, minimum: int = 0, nullable: bool = False) -> None:
+def require_int(field: str, value, *, minimum: int = 0, maximum: int, nullable: bool = False) -> None:
     if value is None and nullable:
         return
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ValidationError(f"{field} must be an integer >= {minimum}, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ValidationError(f"{field} must be an integer from {minimum} to {maximum}, got {value!r}")
 
 
 def require_phone(value) -> None:
@@ -106,19 +117,22 @@ def require_worker_skills(skills) -> None:
 
 def validate_worker(worker: dict, skills) -> None:
     """The complete worker state (every WORKER_FIELDS value) plus its skills."""
-    require_text("name", worker["name"])
+    require_text("name", worker["name"], max_length=NAME_MAX_LENGTH)
     require_phone(worker["phone"])
     require_zone(worker["zone_id"])
     require_category(worker["category_id"])
     radius = worker["service_radius_km"]
-    if isinstance(radius, bool) or not isinstance(radius, (int, float)) or not math.isfinite(radius) or radius <= 0:
-        raise ValidationError(f"service_radius_km must be a positive number, got {radius!r}")
-    require_int("years_experience", worker["years_experience"])
+    if (isinstance(radius, bool) or not isinstance(radius, (int, float)) or not math.isfinite(radius)
+            or not 0 < radius <= SERVICE_RADIUS_KM_MAX):
+        raise ValidationError(f"service_radius_km must be a number above 0 and at most {SERVICE_RADIUS_KM_MAX}, got {radius!r}")
+    require_int("years_experience", worker["years_experience"], maximum=YEARS_EXPERIENCE_MAX)
     # >= 1, not >= 0: the frozen recommender's price_fit divides by price.
-    require_int("price", worker["price"], minimum=1)
+    require_int("price", worker["price"], minimum=1, maximum=PRICE_MAX)
     if worker["bio"] is not None and not isinstance(worker["bio"], str):
         raise ValidationError("bio must be a string or null")
     if worker["bio"] is not None:
+        if len(worker["bio"]) > BIO_MAX_LENGTH:
+            raise ValidationError(f"bio must be at most {BIO_MAX_LENGTH} characters")
         require_encodable("bio", worker["bio"])
     if worker["verification_status"] not in VERIFICATION_STATUSES:
         raise ValidationError(f"verification_status must be one of {list(VERIFICATION_STATUSES)}, got {worker['verification_status']!r}")
@@ -128,7 +142,7 @@ def validate_worker(worker: dict, skills) -> None:
 
 
 def validate_customer(customer: dict) -> None:
-    require_text("name", customer["name"])
+    require_text("name", customer["name"], max_length=NAME_MAX_LENGTH)
     require_phone(customer["phone"])
     require_zone(customer["zone_id"])
 
@@ -141,6 +155,6 @@ def validate_service_request(request: dict) -> None:
         raise ValidationError(f"description must be at most {DESCRIPTION_MAX_LENGTH} characters")
     require_zone(request["zone_id"])
     require_category(request["category_id"], nullable=True)
-    require_int("budget", request["budget"], nullable=True)
+    require_int("budget", request["budget"], maximum=BUDGET_MAX, nullable=True)
     if request["urgency"] is not None and request["urgency"] not in URGENCIES:
         raise ValidationError(f"urgency must be one of {list(URGENCIES)} or null, got {request['urgency']!r}")

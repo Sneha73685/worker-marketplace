@@ -382,9 +382,10 @@ type DemoWorkersState =
 
 /**
  * DEVELOPMENT ONLY (rendered under import.meta.env.DEV): the fictional
- * demo workers seeded by `python -m marketplace.demo_seed`, from the
- * backend's /dev/demo-workers — so their inboxes can be opened without
- * copying a UUID. Choosing one is not signing in as them.
+ * demo workers seeded by
+ * `python -m marketplace.demo_seed --allow-demo-data`, from the backend's
+ * /dev/demo-workers — so their inboxes can be opened without copying a
+ * UUID. Choosing one is not signing in as them.
  */
 function DemoWorkerPicker({
   zones,
@@ -421,7 +422,7 @@ function DemoWorkerPicker({
   } else if (state.workers.length === 0) {
     body = (
       <p className={styles.fieldHint}>
-        No demo workers in this database yet. From the repository root run <code>python -m marketplace.demo_seed</code>, then reload this page.
+        No demo workers in this database yet. From the repository root run <code>python -m marketplace.demo_seed --allow-demo-data</code>, then reload this page.
       </p>
     )
   } else {

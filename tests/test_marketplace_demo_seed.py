@@ -190,8 +190,8 @@ def test_seed_cli_is_idempotent_and_writes_no_research_data(tmp_path, capsys):
 
     before = _snapshot()
     path = tmp_path / "cli.db"
-    demo_seed.main(["--db-path", str(path)])
-    demo_seed.main(["--db-path", str(path)])
+    demo_seed.main(["--allow-demo-data", "--db-path", str(path)])
+    demo_seed.main(["--db-path", str(path), "--allow-demo-data"])  # flag order does not matter
 
     out = capsys.readouterr().out
     assert f"{len(demo_seed.DEMO_WORKERS)} demo workers created, 0 already present" in out
@@ -205,7 +205,82 @@ def test_seed_refuses_research_data_directories():
     from tests.test_marketplace_isolation import REPO_ROOT
 
     with pytest.raises(ValueError, match="research data directory"):
-        demo_seed.main(["--db-path", str(REPO_ROOT / "data" / "marketplace.db")])
+        demo_seed.main(["--allow-demo-data", "--db-path", str(REPO_ROOT / "data" / "marketplace.db")])
+
+
+def _refused(argv, capsys) -> str:
+    with pytest.raises(SystemExit) as exit_info:
+        demo_seed.main(argv)
+    assert exit_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    return captured.err
+
+
+def test_seed_cli_without_the_flag_refuses_and_creates_no_database(tmp_path, capsys):
+    path = tmp_path / "cli.db"
+    err = _refused(["--db-path", str(path)], capsys)
+    assert "--allow-demo-data" in err and "opt-in" in err
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_seed_cli_without_the_flag_leaves_an_existing_database_byte_identical(tmp_path, capsys):
+    path = tmp_path / "cli.db"
+    db.init_db(path)
+    before = path.read_bytes()
+    _refused(["--db-path", str(path)], capsys)
+    assert path.read_bytes() == before
+    assert _dump(path)["worker"] == []
+
+
+def test_seed_cli_without_the_flag_ignores_marketplace_db_path_too(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "env.db"
+    monkeypatch.setenv("MARKETPLACE_DB_PATH", str(path))
+    _refused([], capsys)
+    assert not path.exists()
+
+
+def test_seed_cli_without_the_flag_refuses_before_resolving_the_path(capsys):
+    from tests.test_marketplace_isolation import REPO_ROOT
+
+    # The guard comes first: no ValueError from the research-directory check.
+    _refused(["--db-path", str(REPO_ROOT / "data" / "marketplace.db")], capsys)
+
+
+def test_seed_cli_with_the_flag_uses_marketplace_db_path(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "env.db"
+    monkeypatch.setenv("MARKETPLACE_DB_PATH", str(path))
+    demo_seed.main(["--allow-demo-data"])
+    assert f"{path.resolve()}: {len(demo_seed.DEMO_WORKERS)} demo workers created" in capsys.readouterr().out
+    assert sorted(row[0] for row in _dump(path)["worker"]) == sorted(demo_seed.DEMO_WORKER_IDS)
+
+
+def test_seed_cli_ids_are_the_deterministic_demo_ids_in_every_database(tmp_path):
+    first, second = tmp_path / "a.db", tmp_path / "b.db"
+    for path in (first, second):
+        demo_seed.main(["--allow-demo-data", "--db-path", str(path)])
+    ids = [sorted(row[0] for row in _dump(path)["worker"]) for path in (first, second)]
+    assert ids[0] == ids[1] == sorted(demo_seed.DEMO_WORKER_IDS)
+
+
+@pytest.mark.parametrize("argv", [
+    ["--allow-demo-data=yes"],          # a switch, not an option with a value
+    ["--allow-demo-data", "--unknown"],
+    ["--allow-demo-data", "extra"],
+    ["--allow-demo-data", "--db-path"],  # --db-path needs a value
+])
+def test_seed_cli_rejects_malformed_arguments_without_seeding(tmp_path, monkeypatch, capsys, argv):
+    path = tmp_path / "env.db"
+    monkeypatch.setenv("MARKETPLACE_DB_PATH", str(path))
+    _refused(argv, capsys)
+    assert not path.exists()
+
+
+def test_seed_cli_help_documents_the_flag(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        demo_seed.main(["--help"])
+    assert exit_info.value.code == 0
+    assert "--allow-demo-data" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

@@ -1304,9 +1304,9 @@ function Recommendations({
           : 'No available worker offered this service in your area when this request was searched, and it is no longer open.'}
         {import.meta.env.DEV && recommendationSet.candidateCount === 0 ? (
           request.status === 'OPEN' ? (
-            <> For developers: the recommender ran and found no eligible workers. To add fictional demo workers, run <code>python -m marketplace.demo_seed</code>, then press Search again.</>
+            <> For developers: the recommender ran and found no eligible workers. To add fictional demo workers, run <code>python -m marketplace.demo_seed --allow-demo-data</code>, then press Search again.</>
           ) : (
-            <> For developers: the recommender ran and found no eligible workers. To add fictional demo workers, run <code>python -m marketplace.demo_seed</code> and send a new request.</>
+            <> For developers: the recommender ran and found no eligible workers. To add fictional demo workers, run <code>python -m marketplace.demo_seed --allow-demo-data</code> and send a new request.</>
           )
         ) : null}
       </EmptyState>
