@@ -29,6 +29,7 @@ owns the record it reads or edits (authorization arrives with identity).
     POST  /api/marketplace/service-requests/<request_id>/complete         worker:   ACCEPTED -> COMPLETED
     GET   /api/marketplace/workers/<worker_id>/service-requests           that worker's REQUESTED/ACCEPTED requests
     GET   /api/marketplace/dev/demo-workers                               DEVELOPMENT: the seeded demo profiles only
+                                                                          (404 unless MARKETPLACE_DEV_ENDPOINTS=1)
 
 Until identity exists, the acting worker is named by `worker_id` in the
 body of accept/decline/complete; it must be the request's assigned worker.
@@ -42,6 +43,7 @@ Records created here are marketplace records only: nothing here writes
 simulator tasks, interactions, exposure, ground truth or experiment data.
 """
 
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -53,6 +55,9 @@ from marketplace.recommender import FEATURE_SET, RecommenderContext, request_sna
 from marketplace.validation import ValidationError
 
 marketplace_bp = Blueprint("marketplace", __name__, url_prefix="/api/marketplace")
+
+# Development endpoints answer 404 unless this is exactly "1" (read per request).
+DEV_ENDPOINTS_ENV = "MARKETPLACE_DEV_ENDPOINTS"
 
 WORKER_REQUIRED = ("name", "phone", "zone_id", "service_radius_km", "category_id", "years_experience", "price")
 WORKER_OPTIONAL = ("bio", "skills", "availability", "verification_status")
@@ -612,7 +617,10 @@ def list_demo_workers():
     seeded, so the worker inbox has someone to open. Never a worker
     directory: any worker not in demo_seed.DEMO_WORKER_IDS is never
     returned, and only public profile fields are (no phone). Choosing one
-    proves nothing about who is calling."""
+    proves nothing about who is calling. A 404 unless
+    MARKETPLACE_DEV_ENDPOINTS is exactly "1"; the database is not opened."""
+    if os.environ.get(DEV_ENDPOINTS_ENV) != "1":
+        raise ApiError(404, "not_found", f"{request.path} is not available")
     db.init_db()
     with db.transaction() as conn:
         workers = [_public_worker(worker) for worker in demo_seed.list_demo_workers(conn)]

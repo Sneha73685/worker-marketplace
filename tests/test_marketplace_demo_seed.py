@@ -15,7 +15,7 @@ import yaml
 
 from marketplace import db, demo_seed
 from marketplace.recommender import eligible_worker_ids
-from marketplace.routes import RECOMMENDER_CONFIG_KEY, PUBLIC_WORKER_FIELDS, install_recommender
+from marketplace.routes import DEV_ENDPOINTS_ENV, RECOMMENDER_CONFIG_KEY, PUBLIC_WORKER_FIELDS, install_recommender
 from marketplace.validation import TAXONOMY_PATH, ZONES_PATH
 
 TAXONOMY = yaml.safe_load(TAXONOMY_PATH.read_text())
@@ -50,6 +50,12 @@ def app():
 @pytest.fixture
 def client(app, db_path):
     return app.test_client()
+
+
+@pytest.fixture
+def dev_endpoints(monkeypatch):
+    """Opt in to the development endpoints for one test (monkeypatch restores it)."""
+    monkeypatch.setenv(DEV_ENDPOINTS_ENV, "1")
 
 
 def _seed(path=None) -> dict:
@@ -294,13 +300,13 @@ def test_seeded_workers_are_ranked_by_the_real_m10_pipeline(client, app, db_path
 # GET /api/marketplace/dev/demo-workers
 # ---------------------------------------------------------------------------
 
-def test_demo_workers_endpoint_is_empty_before_seeding(client):
+def test_demo_workers_endpoint_is_empty_before_seeding(client, dev_endpoints):
     response = client.get(DEMO_WORKERS_URL)
     assert response.status_code == 200
     assert response.get_json() == {"count": 0, "workers": []}
 
 
-def test_demo_workers_endpoint_lists_only_seeded_profiles_without_private_fields(client):
+def test_demo_workers_endpoint_lists_only_seeded_profiles_without_private_fields(client, dev_endpoints):
     real = client.post("/api/marketplace/workers", json={
         "name": "Ravi", "phone": "9800000001", "zone_id": "koramangala", "service_radius_km": 8,
         "category_id": "electrical", "years_experience": 5, "price": 400,
@@ -314,6 +320,37 @@ def test_demo_workers_endpoint_lists_only_seeded_profiles_without_private_fields
     for worker in body["workers"]:
         assert set(worker) == set(PUBLIC_WORKER_FIELDS)
     assert not _all_keys(body) & FORBIDDEN_RESPONSE_KEYS
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true", "yes", "TRUE", " 1", "1 ", "01"])
+def test_demo_workers_endpoint_is_404_unless_explicitly_enabled(app, tmp_path, monkeypatch, value):
+    db_file = tmp_path / "marketplace.db"
+    monkeypatch.setenv("MARKETPLACE_DB_PATH", str(db_file))
+    if value is None:
+        monkeypatch.delenv(DEV_ENDPOINTS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(DEV_ENDPOINTS_ENV, value)
+
+    response = app.test_client().get(DEMO_WORKERS_URL)
+    assert response.status_code == 404
+    body = response.get_json()
+    assert body["error"] == "not_found" and "workers" not in body
+    assert not db_file.exists(), "a disabled development endpoint must not open the marketplace database"
+
+
+def test_demo_workers_endpoint_is_404_when_disabled_even_after_seeding(client, monkeypatch):
+    _seed()
+    monkeypatch.setenv(DEV_ENDPOINTS_ENV, "0")
+    response = client.get(DEMO_WORKERS_URL)
+    assert response.status_code == 404
+    assert not {w for w in demo_seed.DEMO_WORKER_IDS if w in response.get_data(as_text=True)}
+
+
+def test_the_dev_flag_gates_only_the_development_endpoint(client, monkeypatch):
+    monkeypatch.delenv(DEV_ENDPOINTS_ENV, raising=False)
+    assert client.get("/api/marketplace/health").status_code == 200
+    _seed()
+    assert client.get(f"/api/marketplace/workers/{demo_seed.DEMO_WORKER_IDS[0]}").status_code == 200
 
 
 def test_demo_workers_endpoint_is_read_only(client):
@@ -332,7 +369,7 @@ def test_post_workers_cannot_choose_an_id(client):
         assert response.status_code == 400
 
 
-def test_a_selected_demo_worker_sees_requests_sent_to_them(client, app):
+def test_a_selected_demo_worker_sees_requests_sent_to_them(client, app, dev_endpoints):
     import demo.app as demo
 
     context = demo.get_context()

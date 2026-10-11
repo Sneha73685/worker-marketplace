@@ -444,6 +444,18 @@ Inbox's development-only picker (rendered under `import.meta.env.DEV`)
 can open a demo worker's real inbox. It is not a worker directory, and
 choosing a worker is not signing in.
 
+The endpoint is **disabled by default**: it answers 404 (`not_found`, no
+worker data, and the database is not opened) unless the backend runs with
+`MARKETPLACE_DEV_ENDPOINTS` set to exactly `1`. Any other value,
+including `0`, `true` and `yes`, leaves it disabled. The variable is
+read on every request. To use the picker locally:
+
+    MARKETPLACE_DEV_ENDPOINTS=1 python demo/app.py
+
+Without it the picker reports that demo workers couldn't be loaded, and
+a worker ID can still be entered by hand. Other methods on the path still
+answer 405.
+
 Requests that already have a stored empty set keep it: Refresh reads the
 stored set and never re-ranks. After seeding, press **Search again** on an
 OPEN request's empty result: it POSTs a new set (the empty one stays
@@ -476,8 +488,10 @@ records and endpoints above, not on simulated research tasks:
   price medians and empty-history priors (see "Recommendations").
 
 **Before any deployment**, at minimum:
-- `GET /api/marketplace/dev/demo-workers` is registered unconditionally.
-  It must be gated or removed.
+- `GET /api/marketplace/dev/demo-workers` is gated behind
+  `MARKETPLACE_DEV_ENDPOINTS=1` (off by default). Never set it in a
+  deployed environment; the route is still registered and should be
+  removed before a real deployment.
 - `python -m marketplace.demo_seed` has no environment guard. It must never
   be run against a shared database: demo worker IDs are public in the
   source.
