@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -33,7 +34,8 @@ from typing import Iterator
 
 from marketplace import lifecycle
 from marketplace.validation import (  # noqa: F401 -- ValidationError re-exported for callers
-    ValidationError, validate_customer, validate_service_request, validate_worker,
+    ValidationError, canonical_login_phone, normalize_login_phone, require_role, validate_customer,
+    validate_service_request, validate_worker,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -658,3 +660,361 @@ def list_worker_service_requests(conn: sqlite3.Connection, worker_id: str) -> li
         (worker_id, *WORKER_INBOX_STATUSES),
     )
     return [dict(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Accounts and sessions (docs/marketplace.md, "Authentication"). An account
+# is created together with its own new profile, never attached to an
+# existing one: profiles created any other way stay account-less. Password
+# hashing and token generation belong to marketplace/auth.py -- this layer
+# stores the hash and the token's SHA-256 it is given, never a password or
+# a token.
+# ---------------------------------------------------------------------------
+
+# The profile fields a signup supplies, per role. The phone comes from the
+# login phone; id, verification_status and created_at are never accepted.
+ACCOUNT_PROFILE_REQUIRED = {
+    "customer": ("name", "zone_id"),
+    "worker": ("name", "zone_id", "service_radius_km", "category_id", "years_experience", "price"),
+}
+ACCOUNT_PROFILE_OPTIONAL = {
+    "customer": (),
+    "worker": ("bio", "skills", "availability"),
+}
+
+_TOKEN_SHA256 = re.compile(r"[0-9a-f]{64}")
+# Werkzeug's generate_password_hash encodings ("method$salt$hexdigest") for
+# the methods marketplace/auth.py may use -- exactly the shapes Werkzeug
+# itself parses, with positive integer parameters (no leading zeros):
+#   scrypt:<n>:<r>:<p>$<salt>$<hex>   pbkdf2:sha256|sha512:<iterations>$<salt>$<hex>
+# Anything else -- above all a plaintext password -- is refused.
+_PASSWORD_HASH = re.compile(
+    r"(?:scrypt:(?P<n>[1-9][0-9]{0,9}):(?P<r>[1-9][0-9]{0,9}):(?P<p>[1-9][0-9]{0,9})"
+    r"|pbkdf2:sha(?:256|512):(?P<iterations>[1-9][0-9]{0,9}))"
+    r"\$[A-Za-z0-9]+\$[0-9a-f]+"
+)
+# Cost ceilings, so a corrupted or hostile stored value cannot make one
+# verification arbitrarily slow or memory-hungry. Werkzeug's defaults --
+# scrypt:32768:8:1 (32 MiB) and pbkdf2 1,000,000 iterations -- sit well
+# inside them: at most 2x the default scrypt memory and 4x its work, 2x the
+# default pbkdf2 iterations.
+#
+# And a deliberate scrypt floor, for two reasons. Security: no stored hash
+# may be cheaper than half the production work factor. Compatibility:
+# Werkzeug verifies with maxmem = 132*n*r*p while scrypt needs about
+# 128*r*(n + p + 2) bytes, so small powers of two (n < 128 when p = 1) are
+# refused by hashlib with "memory limit exceeded" -- syntactically valid,
+# yet unverifiable. Every n from SCRYPT_MIN_N up verifies.
+SCRYPT_MIN_N = 2**14
+SCRYPT_MAX_N = 2**16
+SCRYPT_MAX_R = 8
+SCRYPT_MAX_P = 2
+PBKDF2_MAX_ITERATIONS = 2_000_000
+
+
+def _aware(name: str, moment) -> datetime:
+    """`moment` itself if it is a timezone-aware datetime; ValueError for
+    anything else (a naive datetime, a date, a string, None)."""
+    if not isinstance(moment, datetime) or moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError(f"{name} must be a timezone-aware datetime, got {moment!r}")
+    return moment
+
+
+def _moment(now: datetime | None) -> datetime:
+    """The caller's aware `now`, or the current UTC time when omitted."""
+    return datetime.now(timezone.utc) if now is None else _aware("now", now)
+
+
+def _timestamp(moment: datetime | None = None) -> str:
+    """UTC ISO-8601 with fixed microsecond precision, so stored session
+    times compare correctly as strings. ValueError unless `moment` (default:
+    now) is a timezone-aware datetime."""
+    return _moment(moment).astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _unique_violation(exc: sqlite3.IntegrityError, column: str) -> bool:
+    return str(exc) == f"UNIQUE constraint failed: {column}"
+
+
+def is_supported_password_hash(password_hash) -> bool:
+    """Whether a stored value is a Werkzeug scrypt or pbkdf2 hash this
+    marketplace may store and verify: one of the exact shapes above, with
+    parameters Werkzeug and hashlib can verify (scrypt: n a power of two from
+    SCRYPT_MIN_N to SCRYPT_MAX_N, n < 2**(16*r)) and within the cost
+    ceilings."""
+    match = _PASSWORD_HASH.fullmatch(password_hash) if isinstance(password_hash, str) else None
+    if match is None:
+        return False
+    if match["iterations"] is not None:
+        return int(match["iterations"]) <= PBKDF2_MAX_ITERATIONS
+    n, r, p = int(match["n"]), int(match["r"]), int(match["p"])
+    return (
+        SCRYPT_MIN_N <= n <= SCRYPT_MAX_N and n & (n - 1) == 0 and n < 2 ** (16 * r)
+        and r <= SCRYPT_MAX_R and p <= SCRYPT_MAX_P
+    )
+
+
+def _require_password_hash(password_hash) -> None:
+    if not is_supported_password_hash(password_hash):
+        raise ValidationError("password_hash must be a supported Werkzeug scrypt or pbkdf2 password hash")
+
+
+def create_account_with_profile(
+    conn: sqlite3.Connection, *, role: str, phone: str, password_hash: str, profile: dict,
+) -> dict:
+    """A new account and its new role-specific profile, all-or-nothing:
+    {"account": ..., "profile": ...}. The profile's phone is the normalized
+    login phone. A login phone already registered (by either role) raises
+    Conflict("phone_already_registered") and writes nothing.
+
+    The caller owns the transaction and must have opened it with
+    `transaction(immediate=True)`, so the registration check and the inserts
+    cannot interleave with another signup; the UNIQUE constraint backs it up."""
+    if not conn.in_transaction:
+        raise RuntimeError("create_account_with_profile needs the caller's transaction(immediate=True)")
+    require_role(role)
+    login_phone = normalize_login_phone(phone)
+    _require_password_hash(password_hash)
+    if not isinstance(profile, dict):
+        raise ValidationError("profile must be an object")
+    required, optional = ACCOUNT_PROFILE_REQUIRED[role], ACCOUNT_PROFILE_OPTIONAL[role]
+    unknown = sorted(set(profile) - set(required) - set(optional))
+    if unknown:
+        raise ValidationError(f"a {role} profile cannot set field(s) {unknown}")
+    missing = [field for field in required if field not in profile]
+    if missing:
+        raise ValidationError(f"a {role} profile needs field(s) {missing}")
+    if get_account_by_login_phone(conn, login_phone) is not None:
+        raise Conflict("phone_already_registered", "this phone number is already registered")
+
+    now = _timestamp()
+    try:
+        with _savepoint(conn, "create_account_with_profile"):
+            if role == "customer":
+                created = create_customer(conn, phone=login_phone, **profile)
+            else:
+                created = create_worker(conn, phone=login_phone, **profile)
+            account = {
+                "id": _new_id(), "role": role, "login_phone": login_phone, "password_hash": password_hash,
+                "customer_id": created["id"] if role == "customer" else None,
+                "worker_id": created["id"] if role == "worker" else None,
+                "created_at": now, "updated_at": now,
+            }
+            conn.execute(
+                """INSERT INTO account (id, role, login_phone, password_hash, customer_id, worker_id, created_at, updated_at)
+                   VALUES (:id, :role, :login_phone, :password_hash, :customer_id, :worker_id, :created_at, :updated_at)""",
+                account,
+            )
+    except sqlite3.IntegrityError as exc:
+        if _unique_violation(exc, "account.login_phone"):
+            raise Conflict("phone_already_registered", "this phone number is already registered") from None
+        raise
+    return {"account": get_account(conn, account["id"]), "profile": created}
+
+
+def get_account(conn: sqlite3.Connection, account_id: str) -> dict | None:
+    """The full account row, password_hash included -- never a response body."""
+    row = conn.execute("SELECT * FROM account WHERE id = ?", (account_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_account_by_login_phone(conn: sqlite3.Connection, phone) -> dict | None:
+    """The account whose login phone this phone normalizes to; None for an
+    unregistered or invalid phone."""
+    login_phone = canonical_login_phone(phone)
+    if login_phone is None:
+        return None
+    row = conn.execute("SELECT * FROM account WHERE login_phone = ?", (login_phone,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_account_for_profile(conn: sqlite3.Connection, role: str, profile_id: str) -> dict | None:
+    """The account that owns this customer or worker profile, if any."""
+    require_role(role)
+    column = "customer_id" if role == "customer" else "worker_id"  # fixed column names only
+    row = conn.execute(f"SELECT * FROM account WHERE {column} = ?", (profile_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def create_account_for_existing_worker(
+    conn: sqlite3.Connection, *, worker_id: str, phone: str, password_hash: str,
+) -> dict:
+    """A worker account for a worker profile that ALREADY exists. Only for
+    marketplace/demo_seed.py, which alone decides which profiles qualify
+    (its fixed demo profiles); no route calls it -- signup always creates a
+    new profile, so a user can never claim an existing one. Raises NotFound
+    for an unknown worker and Conflict if the profile already has an account
+    ("profile_has_account") or the phone is registered
+    ("phone_already_registered"). Needs the caller's
+    transaction(immediate=True), like create_account_with_profile."""
+    if not conn.in_transaction:
+        raise RuntimeError("create_account_for_existing_worker needs the caller's transaction(immediate=True)")
+    login_phone = normalize_login_phone(phone)
+    _require_password_hash(password_hash)
+    if get_worker(conn, worker_id) is None:
+        raise NotFound(f"no worker with id {worker_id!r}", code="worker_not_found")
+    if get_account_for_profile(conn, "worker", worker_id) is not None:
+        raise Conflict("profile_has_account", "this worker profile already has an account")
+    if get_account_by_login_phone(conn, login_phone) is not None:
+        raise Conflict("phone_already_registered", "this phone number is already registered")
+    now = _timestamp()
+    account = {
+        "id": _new_id(), "role": "worker", "login_phone": login_phone, "password_hash": password_hash,
+        "customer_id": None, "worker_id": worker_id, "created_at": now, "updated_at": now,
+    }
+    try:
+        conn.execute(
+            """INSERT INTO account (id, role, login_phone, password_hash, customer_id, worker_id, created_at, updated_at)
+               VALUES (:id, :role, :login_phone, :password_hash, :customer_id, :worker_id, :created_at, :updated_at)""",
+            account,
+        )
+    except sqlite3.IntegrityError as exc:
+        if _unique_violation(exc, "account.login_phone"):
+            raise Conflict("phone_already_registered", "this phone number is already registered") from None
+        if _unique_violation(exc, "account.worker_id"):
+            raise Conflict("profile_has_account", "this worker profile already has an account") from None
+        raise
+    return get_account(conn, account["id"])
+
+
+def set_account_password_hash(
+    conn: sqlite3.Connection, account_id: str, *, password_hash: str, now: datetime | None = None,
+) -> dict:
+    """Replace an account's password hash and revoke every live session it
+    has, all-or-nothing and at one moment (updated_at == every revoked_at).
+    The account's disabled state is left as it is."""
+    _require_password_hash(password_hash)
+    moment = _moment(now)
+    with _savepoint(conn, "set_account_password_hash"):
+        updated = conn.execute(
+            "UPDATE account SET password_hash = :hash, updated_at = :now WHERE id = :id",
+            {"hash": password_hash, "now": _timestamp(moment), "id": account_id},
+        )
+        if updated.rowcount != 1:
+            raise NotFound(f"no account with id {account_id!r}", code="account_not_found")
+        revoke_account_sessions(conn, account_id, now=moment)
+    return get_account(conn, account_id)
+
+
+def disable_account(conn: sqlite3.Connection, account_id: str, *, now: datetime | None = None) -> dict:
+    """Disable an account (idempotent: the first disabled_at is kept) and
+    revoke every session it has, all at one moment: disabled_at (when set
+    by this call), updated_at and every revoked_at are the same timestamp."""
+    moment = _moment(now)
+    stamp = _timestamp(moment)
+    with _savepoint(conn, "disable_account"):
+        updated = conn.execute(
+            "UPDATE account SET disabled_at = COALESCE(disabled_at, :now), updated_at = :now WHERE id = :id",
+            {"now": stamp, "id": account_id},
+        )
+        if updated.rowcount != 1:
+            raise NotFound(f"no account with id {account_id!r}", code="account_not_found")
+        revoke_account_sessions(conn, account_id, now=moment)
+    return get_account(conn, account_id)
+
+
+def create_session(
+    conn: sqlite3.Connection, *, account_id: str, token_sha256: str, expires_at: datetime,
+    now: datetime | None = None,
+) -> dict:
+    """A new session for an active account, identified by the SHA-256 (hex)
+    of its bearer token. `now` (default: the current time) and `expires_at`
+    must be timezone-aware datetimes -- ValueError otherwise, before anything
+    is read or written."""
+    if not isinstance(token_sha256, str) or not _TOKEN_SHA256.fullmatch(token_sha256):
+        raise ValidationError("token_sha256 must be 64 lowercase hex characters")
+    now = _moment(now)
+    expires_at = _aware("expires_at", expires_at)
+    if expires_at <= now:
+        raise ValidationError("a session must expire after it is created")
+    account = get_account(conn, account_id)
+    if account is None:
+        raise NotFound(f"no account with id {account_id!r}", code="account_not_found")
+    if account["disabled_at"] is not None:
+        raise Conflict("account_disabled", "a disabled account cannot sign in")
+    session = {
+        "id": _new_id(), "account_id": account_id, "token_sha256": token_sha256, "created_at": _timestamp(now),
+        "last_seen_at": _timestamp(now), "expires_at": _timestamp(expires_at), "revoked_at": None,
+    }
+    try:
+        conn.execute(
+            """INSERT INTO auth_session (id, account_id, token_sha256, created_at, last_seen_at, expires_at)
+               VALUES (:id, :account_id, :token_sha256, :created_at, :last_seen_at, :expires_at)""",
+            session,
+        )
+    except sqlite3.IntegrityError as exc:
+        if _unique_violation(exc, "auth_session.token_sha256"):
+            raise Conflict("session_token_conflict", "this session token is already in use") from None
+        raise
+    return session
+
+
+def get_session_by_token_hash(conn: sqlite3.Connection, token_sha256: str) -> dict | None:
+    """The stored session row, whatever its state: deciding whether it is
+    still valid (revoked, idle, expired, account disabled) is the caller's."""
+    row = conn.execute("SELECT * FROM auth_session WHERE token_sha256 = ?", (token_sha256,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_session_with_account(conn: sqlite3.Connection, token_sha256: str) -> dict | None:
+    """The session and its account's role, profile and disabled state, read
+    in one statement (so one consistent snapshot), whatever their state.
+    No password hash: only the fields session resolution needs."""
+    row = conn.execute(
+        """SELECT auth_session.id AS session_id, auth_session.account_id, auth_session.created_at,
+                  auth_session.last_seen_at, auth_session.expires_at, auth_session.revoked_at,
+                  account.role, account.customer_id, account.worker_id, account.disabled_at
+           FROM auth_session JOIN account ON account.id = auth_session.account_id
+           WHERE auth_session.token_sha256 = ?""",
+        (token_sha256,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def touch_session(conn: sqlite3.Connection, session_id: str, *, now: datetime, idle_cutoff: datetime) -> bool:
+    """Record activity at `now` on a session that is still valid then; False
+    (and nothing changes) if it is unknown, revoked, expired, idle or its
+    account is disabled. The boundaries are delete_stale_sessions': expired
+    when expires_at <= now, idle when last_seen_at < idle_cutoff. Both times
+    are explicit, so an invalid session can never be refreshed back to life.
+    last_seen_at never moves backwards: a `now` older than it (an
+    out-of-order request) leaves it as it is, and still returns True."""
+    updated = conn.execute(
+        """UPDATE auth_session SET last_seen_at = MAX(last_seen_at, :now)
+           WHERE id = :id AND revoked_at IS NULL AND expires_at > :now AND last_seen_at >= :idle_cutoff
+             AND account_id IN (SELECT id FROM account WHERE disabled_at IS NULL)""",
+        {
+            "now": _timestamp(_aware("now", now)),
+            "idle_cutoff": _timestamp(_aware("idle_cutoff", idle_cutoff)),
+            "id": session_id,
+        },
+    )
+    return updated.rowcount == 1
+
+
+def revoke_session(conn: sqlite3.Connection, session_id: str, *, now: datetime | None = None) -> bool:
+    """Revoke one session; False if it was already revoked or is unknown."""
+    updated = conn.execute(
+        "UPDATE auth_session SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (_timestamp(now), session_id),
+    )
+    return updated.rowcount == 1
+
+
+def revoke_account_sessions(conn: sqlite3.Connection, account_id: str, *, now: datetime | None = None) -> int:
+    """Revoke every live session of an account; the number revoked."""
+    updated = conn.execute(
+        "UPDATE auth_session SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL",
+        (_timestamp(now), account_id),
+    )
+    return updated.rowcount
+
+
+def delete_stale_sessions(conn: sqlite3.Connection, *, now: datetime, idle_cutoff: datetime) -> int:
+    """Delete sessions that can never be valid again: revoked, expired
+    (expires_at <= now) or idle (last_seen_at < idle_cutoff) -- exactly the
+    sessions touch_session refuses. Both times are explicit (no clock read)."""
+    deleted = conn.execute(
+        "DELETE FROM auth_session WHERE revoked_at IS NOT NULL OR expires_at <= ? OR last_seen_at < ?",
+        (_timestamp(_aware("now", now)), _timestamp(_aware("idle_cutoff", idle_cutoff))),
+    )
+    return deleted.rowcount

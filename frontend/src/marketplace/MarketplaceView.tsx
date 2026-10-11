@@ -1,11 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent, ReactNode, RefObject } from 'react'
 import { Link } from 'react-router-dom'
-import { WORKER_INBOX } from '../app/stages'
 import { EmptyState, ErrorState, LoadingState } from '../ui/StateViews'
 import {
   cancelServiceRequest,
-  createCustomer,
   createServiceRequest,
   getLatestRecommendations,
   getServiceRequest,
@@ -19,79 +17,20 @@ import type {
   Category,
   MarketplaceRecommendations,
   MarketplaceServiceRequest,
-  ServiceRequestUrgency,
   Zone,
 } from '../lib/types'
 import { useReference } from '../stages/shared/useReference'
 import { STATUS_LABEL, URGENCY_OPTIONS } from './labels'
+import { DESCRIPTION_MAX, FIELD_ORDER, initialForm, NOT_SURE, validate } from './requestForm'
+import type { FieldErrors, FormState, ValidRequest } from './requestForm'
 import { canSearchAgain, generateOnce, loadStoredSet, recommendationApi, resultAfterSearch, searchAgain } from './recommendationActions'
-import { persistResolution, resolveOrphanedSubmission, resolvePendingSubmission, submitAction } from './pendingSubmission'
+import { submitAction } from './pendingSubmission'
 import type { PendingState, Resolution, SubmissionApi } from './pendingSubmission'
-import { clearRecoveryRecord, newIdempotencyKey, readPendingSubmission, readRecoveryRecord, writePendingSubmission } from './requestRecovery'
-import type { PendingRead, PendingSubmission, RecoveryRecord } from './requestRecovery'
+import type { PendingRequestPayload } from './requestRecovery'
+import { readAccountRecovery, recoveryOwner, restoreOwnedRequest, settleOwnedPending, startSubmission } from './accountRecovery'
+import type { CustomerAccount, RestoreApi, SavedRequest, Settled } from './accountRecovery'
 import { WorkerCard } from './WorkerCard'
 import styles from './Marketplace.module.css'
-
-/** UI-only choice for "I don't know which service": sent as category_id null. */
-const NOT_SURE = 'not_sure'
-/** marketplace/validation.py: DESCRIPTION_MAX_LENGTH and the phone rule. */
-const DESCRIPTION_MAX = 1000
-const PHONE_PATTERN = /^\+?\d{10,15}$/
-
-interface FormState {
-  name: string
-  phone: string
-  description: string
-  /** '' (any), a taxonomy category id, or NOT_SURE. */
-  category: string
-  zoneId: string
-  budget: string
-  urgency: '' | ServiceRequestUrgency
-}
-
-type FieldName = 'name' | 'phone' | 'description' | 'zoneId' | 'budget'
-type FieldErrors = Partial<Record<FieldName, string>>
-const FIELD_ORDER: FieldName[] = ['name', 'phone', 'description', 'zoneId', 'budget']
-
-const EMPTY_FORM: FormState = { name: '', phone: '', description: '', category: '', zoneId: '', budget: '', urgency: '' }
-
-interface ValidRequest {
-  name: string
-  phone: string
-  description: string
-  categoryId: string | null
-  zoneId: string
-  budget: number | null
-  urgency: ServiceRequestUrgency | null
-}
-
-function validate(form: FormState): { errors: FieldErrors; input: ValidRequest | null } {
-  const errors: FieldErrors = {}
-  const name = form.name.trim()
-  const phone = form.phone.trim()
-  const description = form.description.trim()
-  const budget = form.budget.trim()
-  if (!name) errors.name = 'Enter your name.'
-  if (!phone) errors.phone = 'Enter a phone number.'
-  else if (!PHONE_PATTERN.test(phone.replace(/[ -]/g, ''))) errors.phone = 'Enter a phone number of 10–15 digits (a leading + is fine).'
-  if (!description) errors.description = 'Describe what you need done.'
-  else if (description.length > DESCRIPTION_MAX) errors.description = `Keep the description to ${DESCRIPTION_MAX} characters or fewer.`
-  if (!form.zoneId) errors.zoneId = 'Choose the area where the work is.'
-  if (budget && !/^\d+$/.test(budget)) errors.budget = 'Enter the budget in whole rupees, or leave it blank.'
-  if (Object.keys(errors).length > 0) return { errors, input: null }
-  return {
-    errors,
-    input: {
-      name,
-      phone,
-      description,
-      categoryId: form.category === '' || form.category === NOT_SURE ? null : form.category,
-      zoneId: form.zoneId,
-      budget: budget ? Number(budget) : null,
-      urgency: form.urgency || null,
-    },
-  }
-}
 
 type RecommendationsState =
   | { status: 'idle' }
@@ -107,6 +46,15 @@ type RecoveryState =
   | { status: 'failed'; message: string; offline: boolean }
   /** The saved request no longer exists or isn't this customer's: record cleared. */
   | { status: 'lost' }
+
+/** This account's own pending record can't be read, and is never overwritten. */
+/** This tab's request records can't be read or written: the page fails
+ * closed. Fixed wording — never a stored value or a raw error. */
+const STORAGE_MESSAGE =
+  'This tab can’t read or save your request records right now, so sending is paused to avoid a duplicate request. Don’t send this request again from this tab until that’s fixed: allow this site’s storage in your browser, then reload the page.'
+
+const BLOCKED_MESSAGE =
+  'New requests are paused in this tab: an unfinished request saved here couldn’t be read, and it won’t be replaced. Open the marketplace in a new tab to start over.'
 
 const OFFLINE_HINT = 'For developers: start the backend from the repository root with python -m demo.app.'
 
@@ -146,9 +94,11 @@ function requestErrorMessage(error: unknown): string {
   }
 }
 
-/** The backend no longer has the customer the request named (400). */
-function isMissingCustomer(error: unknown): boolean {
-  return error instanceof MarketplaceApiError && error.code === 'unknown_customer'
+/** Why a submission was refused for good, in words a customer can act on. */
+function rejectionMessage(error: MarketplaceApiError): string {
+  // The signed-in customer's profile is gone from the marketplace (400).
+  if (error.code === 'unknown_customer') return 'The marketplace no longer has your customer profile, so the request wasn’t sent. Sign out and back in, or contact support.'
+  return error.message
 }
 
 function isOffline(error: unknown): boolean {
@@ -157,13 +107,8 @@ function isOffline(error: unknown): boolean {
 
 /** The backend calls the submission protocol makes (pendingSubmission.ts). */
 const SUBMISSION_API: SubmissionApi = { lookup: getServiceRequestByIdempotencyKey, create: createServiceRequest }
-
-/** This tab's stored pending submission, as page state. */
-function pendingFromStorage(read: PendingRead): PendingState | null {
-  if (read.kind === 'record') return { kind: 'record', record: read.record, persisted: true }
-  if (read.kind === 'orphaned') return { kind: 'orphaned', idempotencyKey: read.idempotencyKey, customerId: read.customerId }
-  return null
-}
+/** The one read that restores a saved request (accountRecovery.ts). */
+const RESTORE_API: RestoreApi = { getRequest: getServiceRequest }
 
 /** Why a submission is still unconfirmed, in words a customer can act on. */
 function unresolvedMessage(resolution: Extract<Resolution, { kind: 'unresolved' }>): { message: string; offline: boolean } {
@@ -172,6 +117,15 @@ function unresolvedMessage(resolution: Extract<Resolution, { kind: 'unresolved' 
       return {
         message:
           'An unfinished request saved in this tab could not be read, and the marketplace hasn’t received it yet. To avoid sending a duplicate, this tab won’t send a new request until it is found. Press “Check again” in a moment, or open the marketplace in a new tab to start over.',
+        offline: false,
+      }
+    case 'storage-unavailable':
+      // The notice above the form explains; this only says what happened.
+      return { message: 'Nothing was sent: this tab can’t save request records right now.', offline: false }
+    case 'not-owned':
+      return {
+        message:
+          'An unfinished request saved in this tab couldn’t be confirmed as yours, so it hasn’t been shown or sent again. It has been left as it was.',
         offline: false,
       }
     case 'inconsistent':
@@ -188,7 +142,7 @@ function unresolvedMessage(resolution: Extract<Resolution, { kind: 'unresolved' 
   }
 }
 
-function samePayload(a: PendingSubmission['request'], b: PendingSubmission['request']): boolean {
+function samePayload(a: PendingRequestPayload, b: PendingRequestPayload): boolean {
   return a.description === b.description && a.zoneId === b.zoneId && a.categoryId === b.categoryId && a.budget === b.budget && a.urgency === b.urgency
 }
 
@@ -196,27 +150,37 @@ function samePayload(a: PendingSubmission['request'], b: PendingSubmission['requ
 /**
  * The Marketplace — the customer-facing product surface, on REAL
  * marketplace records (marketplace.db), not the research world's simulated
- * tasks. Submitting creates a customer and a service request, then asks
+ * tasks, for the signed-in customer (`account`, from RequireRole).
+ * Submitting creates a service request for that customer, then asks
  * the backend for a new stored recommendation set; Refresh re-reads the
  * request and the latest stored set (it does not re-rank). Requesting a
  * worker sends them the request (REQUESTED); it is not an acceptance.
  *
- * IDs live in component state — never in the URL, and no personal data
- * either. The current request's two IDs are also kept in this tab's
- * sessionStorage (requestRecovery.ts) so a reload restores it from the
- * backend. There is no sign-in yet: these are unauthenticated development
- * endpoints, and nothing here verifies who the customer is.
+ * The customer ID sent is ALWAYS the session's customer profile ID — never
+ * one typed or read from storage. IDs live in component state — never in
+ * the URL. The current request is also kept in this tab's sessionStorage
+ * so a reload restores it from the backend, and so is an unconfirmed
+ * submission; both are scoped to the signed-in account
+ * (accountRecovery.ts): another account's records are never read, used,
+ * replaced or removed here. The page is keyed by account, so nothing in
+ * memory carries over from one account to the next.
  *
  * Creation is idempotent (pendingSubmission.ts): each new submission gets
- * an Idempotency-Key, stored with its exact payload (never the name or
- * phone) before the POST is sent. Until its outcome is known it stays
- * pending — across failures and reloads — and Submit (and recovery after a
- * reload) re-sends that same key and payload instead of anything new, so a
- * lost response or a retry can never create a second request.
+ * an Idempotency-Key, stored with its exact payload before the POST is
+ * sent. Until its outcome is known it stays pending — across failures,
+ * reloads and sign-outs — and Submit (and recovery after a reload)
+ * re-sends that same key and payload instead of anything new, so a lost
+ * response or a retry can never create a second request.
+ *
+ * Binding the page to the signed-in customer is not authorization: the
+ * business endpoints don't check who is calling yet.
  */
-export function MarketplaceView() {
+export function MarketplaceView({ account }: { account: CustomerAccount }) {
   const { zones, categories } = useReference()
-  const [form, setForm] = useState<FormState>(EMPTY_FORM)
+  // Who this page acts for: from the session, fixed for this mount (the
+  // page is keyed by account).
+  const [owner] = useState(() => recoveryOwner(account))
+  const [form, setForm] = useState<FormState>(() => initialForm(account.profile.zoneId, zones.map((z) => z.zoneId)))
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   // 'confirming': finishing an earlier, unconfirmed submission.
   const [submitting, setSubmitting] = useState<null | 'request' | 'confirming' | 'recommendations'>(null)
@@ -237,18 +201,24 @@ export function MarketplaceView() {
   // 'cancelling' while the backend call is in flight.
   const [cancelStep, setCancelStep] = useState<'idle' | 'confirming' | 'cancelling'>('idle')
   const [cancelError, setCancelError] = useState<string | null>(null)
-  // This tab's saved request, read once on mount (a malformed record is
-  // removed by the read). Cleared from the ref once restored or found gone.
-  const [savedRequest] = useState(() => readRecoveryRecord())
-  const pendingRecovery = useRef<RecoveryRecord | null>(savedRequest.kind === 'record' ? savedRequest.record : null)
-  // This tab's unconfirmed submission (pendingSubmission.ts), if any: read
-  // from sessionStorage on mount, then kept here — in memory too, so it
-  // still works when storage is unavailable. The ref is what the async
-  // operations read; the state re-renders the notice and the button.
-  const [pending, setPendingState] = useState<PendingState | null>(() => pendingFromStorage(readPendingSubmission()))
+  // What this tab holds for THIS account, read once on mount — reading
+  // changes nothing. Other accounts' records and unlinked legacy ones are
+  // not in it (at most `unlinked` says some exist).
+  const [stored] = useState(() => readAccountRecovery(owner))
+  // This account's saved request; cleared from the ref once restored or found gone.
+  const pendingRecovery = useRef<SavedRequest | null>(stored.current)
+  // This account's unconfirmed submission (pendingSubmission.ts), if any:
+  // kept here — in memory too, so it still works when storage is
+  // unavailable. The ref is what the async operations read; the state
+  // re-renders the notice and the button.
+  const [pending, setPendingState] = useState<PendingState | null>(stored.pending)
+  // This tab's records can't be read or written: nothing is sent or
+  // recovered (fail closed) until the page is reloaded with storage
+  // working. Any submission already pending stays in memory, same key.
+  const [storageDown, setStorageDown] = useState(stored.storageUnavailable)
   const pendingRef = useRef<PendingState | null>(pending)
   const [recovery, setRecovery] = useState<RecoveryState>(() =>
-    savedRequest.kind === 'record' || pending !== null ? { status: 'restoring' } : { status: 'none' },
+    stored.current !== null || pending !== null ? { status: 'restoring' } : { status: 'none' },
   )
   const statusRef = useRef<HTMLDivElement>(null)
   const keepRequestRef = useRef<HTMLButtonElement>(null)
@@ -259,9 +229,6 @@ export function MarketplaceView() {
 
   const resultsRef = useRef<HTMLHeadingElement>(null)
   const focusResults = useRef(false)
-  // The customer created this session (with the details it was created
-  // from), reused while those details are unchanged. Memory only.
-  const customerRef = useRef<{ id: string; name: string; phone: string; zoneId: string } | null>(null)
   // The one backend operation in flight (submit, refresh/retry, request
   // worker, cancel). A new operation is refused while one runs — it never
   // aborts it: an aborted POST may already have committed, and the aborted
@@ -269,8 +236,6 @@ export function MarketplaceView() {
   const opRef = useRef<AbortController | null>(null)
 
   const ids = {
-    name: useId(),
-    phone: useId(),
     description: useId(),
     category: useId(),
     zoneId: useId(),
@@ -351,46 +316,50 @@ export function MarketplaceView() {
     if (key in fieldErrors) setFieldErrors((e) => ({ ...e, [key]: undefined }))
   }
 
-  async function createCachedCustomer(input: ValidRequest, signal: AbortSignal) {
-    const created = await createCustomer({ name: input.name, phone: input.phone, zoneId: input.zoneId }, signal)
-    const customer = { id: created.id, name: input.name, phone: input.phone, zoneId: input.zoneId }
-    customerRef.current = customer
-    return customer
-  }
-
   function setPending(next: PendingState | null) {
     pendingRef.current = next
     setPendingState(next)
   }
 
-  /** Start a NEW logical submission: a fresh Idempotency-Key, stored with
-   * its exact payload before the POST goes out. Only ever called with no
-   * submission pending — an unresolved one is resolved, never replaced. */
-  async function sendNew(customerId: string, input: ValidRequest, signal: AbortSignal): Promise<Resolution> {
-    if (pendingRef.current) throw new Error('An earlier request is still unconfirmed; it must be resolved first.')
-    const record: PendingSubmission = {
-      version: 1,
-      idempotencyKey: newIdempotencyKey(),
-      customerId,
-      request: { description: input.description, zoneId: input.zoneId, categoryId: input.categoryId, budget: input.budget, urgency: input.urgency },
+  /** Start a NEW logical submission for the signed-in customer: a fresh
+   * Idempotency-Key, stored as this account's record with its exact
+   * payload before the POST goes out. Only ever called with no submission
+   * pending — an unresolved one is resolved, never replaced. If it can't
+   * be stored first, nothing is sent. Null if the page went away mid-way
+   * (it stays pending). */
+  async function sendNew(input: ValidRequest, signal: AbortSignal): Promise<Resolution | null> {
+    if (pendingRef.current || stored.pendingSlotBlocked) throw new Error('An earlier request is still unconfirmed; it must be resolved first.')
+    const begun = startSubmission(owner, input)
+    if (!begun.ok) {
+      setStorageDown(true)
+      return { kind: 'unresolved', reason: 'storage-unavailable', error: null }
     }
-    setPending({ kind: 'record', record, persisted: writePendingSubmission(record) })
-    return resolvePendingSubmission(record, SUBMISSION_API, signal, { lookupFirst: false })
+    const started = begun.pending
+    setPending(started)
+    const settled = await settleOwnedPending(owner, started, SUBMISSION_API, signal, { lookupFirst: false })
+    if (!settled) return null
+    applySettled(settled)
+    return settled.resolution
   }
 
-  /** Apply a resolution to storage and page state. Adopted: the request
-   * becomes this tab's request (recovery record first, then the pending
-   * record is removed — persistResolution) and the submission is over.
-   * Rejected: the submission is over and nothing was created. Unresolved:
-   * nothing changes — the same key and payload are kept for the next try. */
-  function applyResolution(resolution: Resolution) {
-    if (resolution.kind === 'unresolved') return
-    persistResolution(resolution)
-    setPending(null)
+  /** Apply a settled submission to page state (accountRecovery.ts has
+   * already updated this account's records). Adopted: the request becomes
+   * this account's current request. Rejected: the submission is over and
+   * nothing was created. Unresolved: the same key and payload are kept for
+   * the next try (unless an adopted legacy record turned out not to be
+   * this customer's: it is no longer this page's to resolve). */
+  function applySettled(settled: Settled) {
+    setPending(settled.pending)
+    const { resolution } = settled
+    // Storage failed on the way (a copy that couldn't be stored, or an
+    // adopted request that couldn't be saved): pause until reloaded.
+    if ((resolution.kind === 'unresolved' && resolution.reason === 'storage-unavailable') || (resolution.kind === 'adopted' && !settled.recoveryWritten)) {
+      setStorageDown(true)
+    }
     if (resolution.kind === 'adopted') {
       pendingRecovery.current = null
       setRecovery({ status: 'none' })
-      setSession({ customerId: resolution.request.customerId, request: resolution.request })
+      setSession({ customerId: owner.customerId, request: resolution.request })
     }
   }
 
@@ -400,13 +369,10 @@ export function MarketplaceView() {
   async function settlePending(signal: AbortSignal): Promise<Resolution | null> {
     const current = pendingRef.current
     if (!current) return null
-    const resolution =
-      current.kind === 'record'
-        ? await resolvePendingSubmission(current.record, SUBMISSION_API, signal, { lookupFirst: true })
-        : await resolveOrphanedSubmission(current, SUBMISSION_API, signal)
-    if (signal.aborted) return null
-    applyResolution(resolution)
-    return resolution
+    const settled = await settleOwnedPending(owner, current, SUBMISSION_API, signal, { lookupFirst: true })
+    if (!settled) return null
+    applySettled(settled)
+    return settled.resolution
   }
 
   /** The workers for an adopted request: its latest stored set, or — only
@@ -440,10 +406,17 @@ export function MarketplaceView() {
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (opRef.current) return
+    // Fail closed: neither a new submission nor a retry while this tab's
+    // records can't be read or written.
+    if (storageDown) return
     // While an earlier submission is unconfirmed, Submit finishes THAT one
     // — whatever the form now says. A new submission waits until it is.
     if (submitAction(pendingRef.current) !== 'new-submission') {
       void finishPending()
+      return
+    }
+    if (stored.pendingSlotBlocked) {
+      setFormError({ message: BLOCKED_MESSAGE, offline: false })
       return
     }
     const { errors, input } = validate(form)
@@ -467,26 +440,10 @@ export function MarketplaceView() {
     setSubmitting('request')
     setAnnouncement('Sending your request…')
     try {
-      const cached = customerRef.current
-      const reused =
-        cached !== null && cached.name === input.name && cached.phone === input.phone && cached.zoneId === input.zoneId ? cached : null
-      let customer = reused ?? (await createCachedCustomer(input, signal))
-      let resolution = await sendNew(customer.id, input, signal)
-      if (resolution.kind === 'rejected' && reused && isMissingCustomer(resolution.error)) {
-        // Only a reused customer is recreated, and only once. The backend
-        // rejects an unknown customer (400) after finding no request under
-        // the key and before writing anything, so that submission is over
-        // and nothing exists for it: a new one (new key) cannot duplicate it.
-        applyResolution(resolution)
-        customerRef.current = null
-        customer = await createCachedCustomer(input, signal)
-        resolution = await sendNew(customer.id, input, signal)
-      }
-      if (signal.aborted) return
-      applyResolution(resolution)
+      const resolution = await sendNew(input, signal)
+      if (!resolution || signal.aborted) return
       if (resolution.kind === 'rejected') {
-        if (isMissingCustomer(resolution.error)) customerRef.current = null
-        setFormError({ message: errorMessage(resolution.error), offline: false })
+        setFormError({ message: rejectionMessage(resolution.error), offline: false })
         setAnnouncement('')
         return
       }
@@ -496,7 +453,7 @@ export function MarketplaceView() {
         return
       }
       // The request now exists and is this tab's request to restore after a
-      // reload (applyResolution) — before workers are asked for, so a failed
+      // reload (applySettled) — before workers are asked for, so a failed
       // generation still leaves it recoverable.
       setRecs({ status: 'loading' })
       setSubmitting('recommendations')
@@ -524,9 +481,8 @@ export function MarketplaceView() {
         setAnnouncement('Your request was created, but workers could not be loaded.')
       }
     } catch (error) {
-      // Creating the customer failed (or the guard in sendNew): no request
-      // was sent for this attempt beyond what is still pending, if anything.
-      if (isMissingCustomer(error)) customerRef.current = null
+      // The guard in sendNew: no request was sent for this attempt beyond
+      // what is still pending, if anything.
       if (signal.aborted) return
       setFormError({ message: errorMessage(error), offline: isOffline(error) })
       setAnnouncement('')
@@ -564,7 +520,7 @@ export function MarketplaceView() {
         return
       }
       if (resolution.kind === 'rejected') {
-        setFormError({ message: `Your earlier request wasn’t accepted: ${errorMessage(resolution.error)} You can send a new request now.`, offline: false })
+        setFormError({ message: `Your earlier request wasn’t accepted: ${rejectionMessage(resolution.error)} You can send a new request now.`, offline: false })
         setAnnouncement('Your earlier request wasn’t accepted.')
         // It never created anything; the request saved before it (if this
         // page has not restored it yet) is still this tab's latest.
@@ -578,7 +534,7 @@ export function MarketplaceView() {
       const formChanged =
         earlier.kind === 'record' &&
         typed !== null &&
-        !samePayload(earlier.record.request, {
+        !samePayload(earlier.submission.request, {
           description: typed.description,
           zoneId: typed.zoneId,
           categoryId: typed.categoryId,
@@ -618,7 +574,7 @@ export function MarketplaceView() {
    * one owned by another customer, clears its record; any other failure
    * keeps it so the customer can retry. */
   async function recover() {
-    if (!pendingRef.current && !pendingRecovery.current) return
+    if (storageDown || (!pendingRef.current && !pendingRecovery.current)) return
     const op = begin()
     if (!op) return
     const { signal } = op
@@ -641,19 +597,24 @@ export function MarketplaceView() {
           return
         }
         if (resolution.kind === 'unresolved') {
-          // Kept, key and payload unchanged; Submit retries it. The older
-          // saved request stays saved and is restored once this resolves.
-          setRecovery({ status: 'none' })
           setFormError(unresolvedMessage(resolution))
           setAnnouncement('Your last request could not be confirmed yet.')
-          return
-        }
-        // Rejected: it never created anything. Fall back to the request
-        // saved before it, if there is one.
-        setFormError({ message: `Your last request wasn’t accepted: ${errorMessage(resolution.error)}`, offline: false })
-        if (!pendingRecovery.current) {
-          setRecovery({ status: 'none' })
-          return
+          // Kept, key and payload unchanged; Submit retries it. The older
+          // saved request stays saved and is restored once this resolves —
+          // unless it was an adopted legacy record that turned out not to
+          // be this customer's: that is set aside, so go on.
+          if (pendingRef.current || !pendingRecovery.current) {
+            setRecovery({ status: 'none' })
+            return
+          }
+        } else {
+          // Rejected: it never created anything. Fall back to the request
+          // saved before it, if there is one.
+          setFormError({ message: `Your last request wasn’t accepted: ${rejectionMessage(resolution.error)}`, offline: false })
+          if (!pendingRecovery.current) {
+            setRecovery({ status: 'none' })
+            return
+          }
         }
       }
       await restoreSaved(signal)
@@ -666,52 +627,54 @@ export function MarketplaceView() {
     }
   }
 
-  /** Restore the saved request — GETs only: never creates a customer or a
-   * request and never generates recommendations. */
+  /** Restore this account's saved request — GETs only: never creates a
+   * request and never generates recommendations. Nothing about it is shown
+   * until the backend says it is this customer's (accountRecovery.ts). A
+   * missing one, or one that isn't this customer's, is released; any other
+   * failure keeps it so the customer can retry. */
   async function restoreSaved(signal: AbortSignal) {
-    const record = pendingRecovery.current
-    if (!record) return
-    const forget = () => {
-      clearRecoveryRecord()
+    const saved = pendingRecovery.current
+    if (!saved) return
+    const outcome = await restoreOwnedRequest(owner, saved, RESTORE_API, signal)
+    if (!outcome || signal.aborted) return
+    if (outcome.kind === 'lost') {
       pendingRecovery.current = null
       setRecovery({ status: 'lost' })
       setAnnouncement('Your previous request could not be recovered.')
+      return
     }
-    try {
-      const request = await getServiceRequest(record.serviceRequestId, signal)
-      if (request.customerId !== record.customerId) {
-        forget()
-        return
-      }
-      pendingRecovery.current = null
-      setSession({ customerId: record.customerId, request })
+    if (outcome.kind === 'storage-unavailable') {
+      setStorageDown(true)
       setRecovery({ status: 'none' })
-      setRecs({ status: 'loading' })
-      try {
-        const latest = await getLatestRecommendations(request.id, signal)
-        setServiceRequest(latest.request)
-        setRecs({ status: 'ready', data: latest })
-        setAnnouncement(`Restored your saved request. Status: ${STATUS_LABEL[latest.request.status].toLowerCase()}.`)
-      } catch (error) {
-        if (signal.aborted) return
-        const noneStored = error instanceof MarketplaceApiError && error.code === 'recommendation_not_found'
-        if (noneStored && request.status !== 'OPEN') {
-          // Never recommended and no longer open: only its status to show.
-          setRecs({ status: 'idle' })
-          setAnnouncement(`Restored your saved request. Status: ${STATUS_LABEL[request.status].toLowerCase()}.`)
-        } else {
-          // Retry is refresh(): it reads the stored set before generating one.
-          setRecs({ status: 'error', message: noneStored ? 'No workers have been loaded for this request yet.' : recommendationErrorMessage(error) })
-          setAnnouncement('Restored your saved request, but its workers could not be loaded.')
-        }
-      }
+      setAnnouncement('')
+      return
+    }
+    if (outcome.kind === 'failed') {
+      setRecovery({ status: 'failed', message: errorMessage(outcome.error), offline: isOffline(outcome.error) })
+      setAnnouncement('Your saved request could not be restored right now.')
+      return
+    }
+    const request = outcome.request
+    pendingRecovery.current = null
+    setSession({ customerId: owner.customerId, request })
+    setRecovery({ status: 'none' })
+    setRecs({ status: 'loading' })
+    try {
+      const latest = await getLatestRecommendations(request.id, signal)
+      setServiceRequest(latest.request)
+      setRecs({ status: 'ready', data: latest })
+      setAnnouncement(`Restored your saved request. Status: ${STATUS_LABEL[latest.request.status].toLowerCase()}.`)
     } catch (error) {
       if (signal.aborted) return
-      if (error instanceof MarketplaceApiError && error.code === 'service_request_not_found') {
-        forget()
+      const noneStored = error instanceof MarketplaceApiError && error.code === 'recommendation_not_found'
+      if (noneStored && request.status !== 'OPEN') {
+        // Never recommended and no longer open: only its status to show.
+        setRecs({ status: 'idle' })
+        setAnnouncement(`Restored your saved request. Status: ${STATUS_LABEL[request.status].toLowerCase()}.`)
       } else {
-        setRecovery({ status: 'failed', message: errorMessage(error), offline: isOffline(error) })
-        setAnnouncement('Your saved request could not be restored right now.')
+        // Retry is refresh(): it reads the stored set before generating one.
+        setRecs({ status: 'error', message: noneStored ? 'No workers have been loaded for this request yet.' : recommendationErrorMessage(error) })
+        setAnnouncement('Restored your saved request, but its workers could not be loaded.')
       }
     }
   }
@@ -900,9 +863,6 @@ export function MarketplaceView() {
           <div className={styles.heroTop}>
             <span className={styles.demoBadge}>Development preview</span>
             <nav className={styles.heroLinks} aria-label="Other views">
-              <Link to={WORKER_INBOX.path} className={styles.workbenchLink}>
-                Worker inbox <span aria-hidden="true">→</span>
-              </Link>
               <Link to="/brief" className={styles.workbenchLink}>
                 Research Workbench <span aria-hidden="true">→</span>
               </Link>
@@ -913,37 +873,6 @@ export function MarketplaceView() {
         </header>
 
         <form className={styles.requestForm} onSubmit={submit} noValidate aria-label="Request a service">
-          <div className={styles.contactRow}>
-            <Field id={ids.name} label="Your name" error={fieldErrors.name}>
-              <input
-                id={ids.name}
-                className={styles.input}
-                type="text"
-                autoComplete="name"
-                value={form.name}
-                onChange={(e) => update('name', e.target.value)}
-                aria-invalid={fieldErrors.name ? true : undefined}
-                aria-describedby={fieldErrors.name ? `${ids.name}-error` : undefined}
-                required
-              />
-            </Field>
-            <Field id={ids.phone} label="Phone number" error={fieldErrors.phone}>
-              <input
-                id={ids.phone}
-                className={styles.input}
-                type="tel"
-                autoComplete="tel"
-                inputMode="tel"
-                placeholder="98765 43210"
-                value={form.phone}
-                onChange={(e) => update('phone', e.target.value)}
-                aria-invalid={fieldErrors.phone ? true : undefined}
-                aria-describedby={fieldErrors.phone ? `${ids.phone}-error` : undefined}
-                required
-              />
-            </Field>
-          </div>
-
           <Field id={ids.description} label="What do you need done?" error={fieldErrors.description}>
             <textarea
               id={ids.description}
@@ -1017,8 +946,10 @@ export function MarketplaceView() {
           </div>
 
           <div className={styles.formFoot}>
-            <p className={styles.formNote}>There’s no sign-in yet: this preview doesn’t verify who you are. Your phone number is saved with your request and isn’t shown to anyone on this page.</p>
-            <button type="submit" className={styles.submit} disabled={busy} aria-busy={submitting !== null}>
+            <p className={styles.formNote}>
+              Requested as {account.profile.name}. Your phone number stays with your account and isn’t shown to workers on this page.
+            </p>
+            <button type="submit" className={styles.submit} disabled={busy || storageDown} aria-busy={submitting !== null}>
               {submitting === 'request'
                 ? 'Sending request…'
                 : submitting === 'confirming'
@@ -1033,14 +964,23 @@ export function MarketplaceView() {
             </button>
           </div>
 
-          {pending && submitting === null && recovery.status !== 'restoring' ? (
+          {pending && !storageDown && submitting === null && recovery.status !== 'restoring' ? (
             <p className={styles.notice}>
               {pending.kind === 'orphaned'
                 ? 'New requests are paused in this tab until an earlier, unfinished request is found.'
                 : 'Your last request hasn’t been confirmed yet. “Retry sending request” sends it again exactly as it was — changes in the form above aren’t sent until it’s confirmed.'}
-              {pending.kind === 'record' && !pending.persisted
-                ? ' This browser isn’t letting the page save it in this tab, so if you reload or close the page before it’s confirmed, it can’t be recovered.'
-                : null}
+            </p>
+          ) : null}
+
+          {storageDown ? (
+            <p className={styles.notice} role="status">
+              {STORAGE_MESSAGE}
+            </p>
+          ) : null}
+          {stored.pendingSlotBlocked && !pending && submitting === null ? <p className={styles.notice}>{BLOCKED_MESSAGE}</p> : null}
+          {stored.unlinked ? (
+            <p className={styles.notice}>
+              This tab also holds an earlier unfinished request that isn’t linked to your account. It hasn’t been opened or sent, and it has been left as it was.
             </p>
           ) : null}
 

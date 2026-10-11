@@ -51,14 +51,173 @@ simulator, whose worlds remain Parquet under `data/`.
   `marketplace/routes.py`, registered by `demo/app.py`). That is the only
   namespace that will accept writes; research routes stay GET-only.
 
-## No authentication or authorization yet
+## Authentication exists; business endpoints are not protected yet
 
-Every endpoint below is an **unauthenticated development endpoint**. The
-client supplies `customer_id` itself when creating a request, and nothing
-checks that a caller owns the customer, worker or request it reads or
-edits — anyone with an id can read or change that record.
-Authentication and per-record authorization arrive together with identity
-(e.g. phone OTP); until then these endpoints are for local development only.
+Customers and workers can now create accounts and sign in (see
+"Authentication" below), but **no business endpoint uses the session
+yet**. Every customer, worker, service-request, recommendation and hiring
+endpoint is still an **unauthenticated development endpoint**: the client
+supplies `customer_id` itself when creating a request, and nothing checks
+that a caller owns the customer, worker or request it reads or edits —
+anyone with an id can read or change that record. Customer ownership
+checks and worker ownership/assignment checks come in later milestones.
+Until then the marketplace is for local development only and **must not be
+deployed publicly or on a shared network**.
+
+## Authentication
+
+Accounts (`account` table) and server-side sessions (`auth_session`) live in
+the marketplace database. Each account has one role, `customer` or
+`worker`, and exactly one profile of that role, created with it; profiles
+created through `POST /customers` or `POST /workers`, and every profile that
+existed before accounts, have no account and cannot be claimed.
+
+| Method | Path | |
+|---|---|---|
+| POST | `/api/marketplace/auth/signup` | create an account and its profile, signed in → 201 |
+| POST | `/api/marketplace/auth/login` | sign in → 200 |
+| POST | `/api/marketplace/auth/logout` | sign out (no body, or `{}`) → 200 `{"signed_out": true}` |
+| GET | `/api/marketplace/auth/me` | the signed-in account and profile → 200, or 401 |
+
+- **Signup** takes `role`, `phone`, `password` and the role's own profile
+  fields: a customer's `name`, `zone_id`; a worker's `name`, `zone_id`,
+  `service_radius_km`, `category_id`, `years_experience`, `price` and
+  optionally `bio`, `skills`, `availability` — the same rules as the profile
+  APIs. Ids, ownership fields, `verification_status` (workers start
+  `unverified`), account state and anything else are refused (400). Every
+  field is validated before the password is hashed, the hash is computed
+  before the database write lock is taken, and the account, its profile
+  and the session are created in one transaction. A phone already
+  registered, by either role, is 409 `phone_already_registered`.
+- **Phones** are the login identifier, normalized by removing surrounding
+  whitespace, spaces and hyphens (a leading `+` is kept; no country code is
+  inferred, so `+919800000000` and `9800000000` are different logins; digits
+  must be ASCII). **A phone is not verified** by signing up with it — any
+  number can be registered by anyone — and responses say
+  `"phone_verified": false`.
+- **Passwords** are 12–128 characters, never trimmed, with no composition
+  rules, and stored only as Werkzeug scrypt hashes.
+- **Login** takes `phone` and `password`. An unknown phone, a wrong password
+  and a disabled account all get the same 401 `invalid_credentials`, after
+  the same password-hashing work, so the response does not reveal whether a
+  phone is registered. (Signup's 409 still does: an accepted limitation
+  until verification and rate limits exist.) Signing in while a session
+  cookie is presented rotates it: the old session is revoked in the same
+  transaction that creates the new one, so a failed sign-in leaves it
+  untouched.
+- **Logout** revokes the presented session and clears the cookie, even when
+  nothing valid was presented; repeating it is fine. If the database fails,
+  the answer is a 500, never a false `signed_out` (the cookie is still
+  cleared). A logout refused before it runs — by the CSRF check, a non-JSON
+  body or an oversized one — changes nothing, the cookie included.
+- **Responses** carry only `{"account": {id, role, phone_verified,
+  created_at}, "profile": {...}}` — the profile's id, name and zone (and a
+  worker's category, availability and verification status). Never a
+  password hash, a token or its digest, or the phone. Every
+  `/auth/` response, errors included, is `Cache-Control: no-store`.
+
+**Sessions** last at most 14 days from sign-in and end after 72 hours
+without use; activity is recorded at most every 5 minutes. Only the
+SHA-256 of the session token is stored. A revoked session, or any session
+of a disabled account, never signs anyone in again. A database failure
+while checking a session is a 500, never "signed out".
+
+**The session cookie** is `mp_session`: the raw token, `HttpOnly`,
+`SameSite=Strict`, `Path=/`, `Max-Age` 14 days, and `Secure` only when the
+request itself arrived over HTTPS. Forwarded headers such as
+`X-Forwarded-Proto` are not trusted, and there is no proxy configuration
+yet: local development uses plain HTTP on loopback, where the cookie is not
+`Secure`. The frontend never stores the token in `localStorage` or
+`sessionStorage`; the browser holds it as a cookie it cannot read from
+script. **Shared or public deployment is not allowed** until a later
+milestone establishes the trusted TLS reverse proxy, forces `Secure` and
+moves to a `__Host-` cookie name.
+
+### Sign-in in the frontend
+
+`/marketplace/sign-in` (`frontend/src/marketplace/SignInView.tsx`) has two
+modes. **Sign in** takes a phone and password. **Create account** asks
+whether you need work done (customer: name, phone, password, area) or
+offer a service (worker: those plus service, travel distance, years of
+experience, price per visit and an optional description; `skills` and
+`availability` are left to the backend's defaults). Areas and services
+come from the frontend's reference copies of `config/zones.yaml` and
+`config/taxonomy.yaml`; no other ids can be submitted.
+
+- The form checks the backend's limits first (`authForm.ts`: phone 10–15
+  ASCII digits with an optional `+`, spaces and hyphens ignored; a new
+  password 12–128 characters, never trimmed; name ≤ 100; travel distance
+  above 0 and ≤ 50 km; experience 0–60 whole years; price 1–100,000 whole
+  rupees; description ≤ 1,000), counting characters as the backend does.
+  This is for usability only: **the backend validates everything again
+  and is the authority.** Sign-in checks only that a password was entered,
+  so a wrong one always gets the server's single answer.
+- Errors are the frontend's own wording, never the server's message (which
+  can echo input): a wrong phone or password, a phone already registered,
+  an unreachable backend and a server failure each read differently.
+- Passwords live only in the form's component state: never stored, logged
+  or put in a URL, and cleared after success, after a rejected password
+  and when switching modes. The session is the HttpOnly cookie; no script
+  can read it and the page never shows it.
+- Success goes to the account's own screen: customers to `/marketplace`,
+  workers to `/marketplace/worker-inbox`. There is no `next` parameter, so
+  no redirect can be steered elsewhere. A signed-in visitor to the page
+  sees who they are and a link onward instead of the form.
+
+Both sign-in and signup go through the one marketplace session
+(`session.ts`, `useMarketplaceSession`). It checks `/auth/me` only when a
+marketplace screen needs it, once however many parts of the page ask, and
+never on research pages. "Checking", "signed out" and "couldn't check"
+are distinct: a network or server error is never shown as signed out, and
+retrying is the visitor's choice (never automatic).
+
+**The header** on marketplace pages shows "Checking sign-in…", a **Sign
+in** link, or the profile name and role with **Sign out**. Sign-out is
+reported as done only when the server confirms it. If it fails, the header
+says so and shows what `/auth/me` says now (usually signed out, as the
+backend clears the cookie even when it fails). If the sign-in can't be
+checked, the header says so and offers **Retry**.
+
+**Role-aware navigation.** `/marketplace` needs a signed-in customer and
+`/marketplace/worker-inbox` a signed-in worker (`RequireRole.tsx`). Other
+visitors see a screen in place of the page, never a redirect: sign-in for
+an anonymous visitor; for the other role, an explanation with a link to
+their own screen; "checking" while the session loads; and, when it can't
+be checked, the error with **Retry** (not a sign-in prompt).
+
+**These guards are not security.** They only choose what the browser
+shows. The marketplace's business endpoints still accept any caller, so
+anyone can call them directly with any customer or worker id, whatever the
+UI shows. Public or shared deployment remains prohibited.
+
+**The pages use the signed-in identity.** Each guarded page gets its
+account from the session and is remounted for a different account, so
+nothing in memory carries over between accounts.
+- The customer Marketplace makes requests for the signed-in customer: the
+  customer ID sent is always the session's customer profile ID. It no
+  longer asks for a name and phone or creates customer records, and the
+  area defaults to the customer's own zone.
+- The Worker Inbox opens the signed-in worker's own inbox. Every inbox
+  read and accept / decline / complete call carries the session's worker
+  profile ID. There is no worker-ID field and no demo picker; demo workers
+  sign in like anyone else.
+- The tab's saved request and unconfirmed submission are scoped to the
+  account that made them (see "The Marketplace page (frontend)"). Another
+  account signing in in the same tab never sees, sends, restores or
+  changes them, and they are never removed by signing out.
+
+**Frontend migration is complete; backend authorization is not.** The
+frontend now uses the signed-in customer and worker, but that binds only
+what this browser sends. The backend still trusts the IDs it is given:
+- **customer ownership is not enforced** — any caller can create, read,
+  cancel or request a worker for any customer's request by ID (M3);
+- **worker ownership and assignment are not enforced against the
+  session** — any caller can read any worker's inbox and accept, decline
+  or complete as any worker by passing that worker's ID (M4).
+
+Direct callers bypass the frontend entirely. Public or shared deployment
+remains prohibited: the marketplace must stay on loopback until those
+milestones are complete.
 
 ## Worker API
 
@@ -84,11 +243,14 @@ replaces the whole set (`[]` clears it); the update is all-or-nothing. `phone` f
 All marketplace endpoints return `{"error", "message"}`: 400
 (`malformed_request`, `missing_fields`, `invalid_field`, `unknown_field`,
 `read_only_field`, `empty_update`, `unknown_customer`,
-`invalid_idempotency_key`, `missing_idempotency_key`), 404
+`invalid_idempotency_key`, `missing_idempotency_key`), 401
+(`not_authenticated`, `invalid_credentials`), 403 (`wrong_role`,
+`cross_origin_request`), 404
 (`worker_not_found`, `customer_not_found`, `service_request_not_found`,
 `recommendation_not_found`, `idempotency_key_not_found`),
 405 (`method_not_allowed`, with an `Allow` header), 409
-(`request_not_open`, `invalid_transition`, `idempotency_key_reused`), 500
+(`request_not_open`, `invalid_transition`, `idempotency_key_reused`,
+`phone_already_registered`), 500
 (`internal_error`, never SQLite's own text), 413 (`request_too_large`),
 415 (`unsupported_media_type`, below), 503 (`recommender_unavailable`).
 
@@ -114,6 +276,25 @@ one on every POST) must declare it — otherwise 415
 `unsupported_media_type`. The other marketplace writes already require a
 JSON body. A non-browser client may still POST to these actions with no
 body and no headers.
+
+**Cross-site request forgery.** Every unsafe marketplace request (POST,
+PUT, PATCH, DELETE) is checked against the browser's Fetch Metadata before
+anything else runs, without touching the database:
+- with a `Sec-Fetch-Site` header, only `same-origin` (the marketplace's own
+  page, through the same-origin Vite proxy) and `none` (user-initiated) are
+  accepted — `cross-site` and `same-site` are refused (every localhost port
+  is the same *site*), as is any other value; values are matched exactly;
+- with an `Origin` header but no `Sec-Fetch-Site`, the request is refused (a
+  browser the policy cannot vouch for);
+- with neither header, the caller is not a browser and carries no ambient
+  cookies, so the request proceeds.
+Refusals are 403 `cross_origin_request` and change nothing. `SameSite=Strict`
+on the session cookie is a second layer, not the only one. GET requests and
+research routes are not affected. The Vite proxy was checked to forward
+`Origin`, `Sec-Fetch-Site`/`-Mode`/`-Dest` and `Cookie` unchanged (it rewrites
+only `Host`, adds no `X-Forwarded-*` header, and passes `Set-Cookie` back
+unchanged); that check sent browser-like headers with curl, so it shows
+header forwarding, not a browser's own cookie handling.
 
 These measures only stop *other websites* from using a visitor's browser
 against the API. They are not authentication or authorization: the
@@ -243,13 +424,56 @@ duplicate.
 
 ### The Marketplace page (frontend)
 
-`frontend/src/marketplace/` — `requestRecovery.ts` (stored records),
-`pendingSubmission.ts` (the protocol), `MarketplaceView.tsx` (the page):
+`frontend/src/marketplace/` — `requestRecovery.ts` (record formats),
+`accountRecovery.ts` (which records an account may use, and every write),
+`pendingSubmission.ts` (the protocol), `MarketplaceView.tsx` (the page).
+
+**Records are scoped to the signed-in account.** Each record is version 2,
+names its owner account and customer, and lives under that account's own
+key: `worker-marketplace.pending-submission:<account id>` and
+`worker-marketplace.current-request:<account id>`.
+- A record is looked up, re-sent, restored, shown or acted on only when its
+  owner account **and** its customer are the signed-in account's own.
+- The customer ID sent always comes from the session; a stored one is only
+  compared with it.
+- Opening the page only reads; nothing is written or removed until a
+  request is made.
+- A record is removed only when it still holds the very submission or
+  request being released.
+- Another account's records are never read, replaced or removed. Sign-out
+  removes nothing, so an unconfirmed submission waits, with its key and
+  payload, until its owner signs in again in this tab.
+
+**Legacy records** (version 1, at the unsuffixed keys, written before
+sign-in) have no owner.
+- **Adoption:** one is adopted only when its stored customer ID is exactly
+  the signed-in customer's profile ID. It is first copied into this
+  account's own record (so it is scoped before any request is made with
+  it). The legacy record is removed only once the backend confirms it:
+  - the request is found and belongs to this customer;
+  - or the submission was definitively refused.
+- **Not this customer's:** if the backend says the request under the key
+  belongs to someone else, or refuses the lookup (403), the copy is
+  removed and the legacy record is left as it was.
+- **Every other legacy record** stays inert and untouched: never looked
+  up, sent, shown, cancelled or acted on. This covers another customer's
+  record, one with no customer, and one that can't be read. The page shows
+  only a neutral notice that an unlinked request exists in the tab.
+
+**Ownership denials are never "missing".**
+- A request found under the key that belongs to another customer is never
+  adopted, and no POST follows. The same holds for a lookup the backend
+  refuses (403).
+- Only the backend's own 404 `idempotency_key_not_found` leads to the
+  same-key POST.
+- If this account's own pending record's key turns out to hold someone
+  else's request, the record stays pending and inert. New submissions in
+  this tab wait: start over in a new tab.
 
 - **New submission.** Only when nothing is pending: a new key
   (`crypto.randomUUID`, with a `getRandomValues` fallback outside secure
-  contexts) and the exact payload are written to this tab's sessionStorage
-  (`worker-marketplace.pending-submission`, version 1) **before** the POST
+  contexts) and the exact payload are written to this account's record in
+  this tab's sessionStorage **before** the POST
   is sent. Retries always re-send that stored payload, never one rebuilt
   from the form.
 - **Outcomes.** 2xx with a valid body → adopted. 2xx with an unreadable
@@ -271,24 +495,47 @@ duplicate.
 - **A damaged record** that still has a usable key is never discarded:
   the page looks the key up, and until it is found it blocks new
   submissions in this tab and says so ("Check again", or start over in a
-  new tab). A record with no usable key is removed.
+  new tab). A record in this account's slot that can't be read at all is
+  never overwritten or removed either: new submissions in this tab wait
+  (start over in a new tab).
 
 **Privacy trade-off.** Unlike the recovery record (two IDs only), the
 pending record holds the request's own fields — including the free-text
 **description**, which a customer may have typed an address or phone
-number into — plus the customer and key IDs. It never holds the
-customer's name or phone. It lives in this tab's sessionStorage only
+number into — plus the owner account, customer and key IDs. It never
+holds a name, a phone or anything about the session. It lives in this tab's sessionStorage only
 (readable by scripts on this origin; browsers may restore or copy it with
 the tab), and is removed as soon as the submission is resolved.
 
-**Limitation.** When sessionStorage is unavailable (blocked, quota), the
-key and payload are kept in memory only: retries in the same page are
-still safe, but a reload or closed tab before the submission is resolved
-loses them, and a later new submission could duplicate a request whose
-delayed original then commits. The page says so while such a submission
-is pending. Customer creation (`POST /customers`) is not idempotent: a lost
-response there can leave an unused customer record (never a duplicate
-request).
+**Storage failures fail closed.** A storage read that fails is never
+treated as an empty slot.
+- **Unreadable slots or no storage:** if any slot this account's recovery
+  depends on can't be read, the page sends nothing, makes no lookup or
+  restore, and writes or removes nothing. That covers its own two slots and
+  the two legacy ones it might adopt, and also the case where
+  `sessionStorage` isn't available at all. It shows a fixed notice: sending
+  is paused in this tab; allow the site's storage, then reload.
+- **New submissions:** one is sent only after its record is stored. If that
+  write fails, nothing is sent, so no key is ever in flight without a
+  stored record.
+- **Adopting legacy records:** if the scoped copy can't be written, nothing
+  is sent or looked up and the legacy record stays as it was.
+- **Saved request not written after adoption:** if the request is adopted
+  but its saved-request record can't be written, the pending record (and
+  any legacy record) is kept, so a later load finds the request by the
+  same key. Sending is paused until the page is reloaded.
+- **Storage failing mid-session:** a submission already pending keeps its
+  key and payload in memory.
+- **Removal:** nothing is removed from a slot that can't be read.
+
+Browsers that refuse `sessionStorage` for the site therefore can't send
+requests from the Marketplace page. Previously such a submission was sent
+and kept in memory only, at the risk of a duplicate after a reload.
+
+A legacy saved request that can't be confirmed — the backend no longer has
+it, or says it isn't this customer's — is left untouched and is checked
+again, and reported as not recoverable, each time the page opens in that
+tab.
 
 ## Service-request lifecycle
 
@@ -437,6 +684,7 @@ set of fictional workers **explicitly**. Nothing seeds on startup.
 
     python -m marketplace.demo_seed --allow-demo-data                    # MARKETPLACE_DB_PATH or instance/marketplace.db
     python -m marketplace.demo_seed --allow-demo-data --db-path other.db
+    python -m marketplace.demo_seed --allow-demo-data --reset-demo-passwords
 
 `--allow-demo-data` is required: without it the command prints why and
 exits with status 2 before opening, creating or changing any database. It
@@ -456,23 +704,46 @@ skipped, and no other record is read, changed or deleted. Profiles go
 through `db.create_worker` and its validation, and are ranked by the same
 candidate filter and served ranker as any other worker. No score is seeded.
 
+**Demo sign-ins.** The seed also gives every demo profile an ordinary
+worker account, with the profile's fictional phone as its login phone, so a
+demo worker signs in through the normal `POST /api/marketplace/auth/login`
+— there is no demo login route or bypass. Each **new** account gets its own
+random password (24 characters from `secrets`), printed once on stdout as
+`phone=… password=…` and stored nowhere except as its hash; copy what you
+need when it is printed. A rerun creates only missing accounts and never
+changes or reprints an existing password. To get fresh passwords, run with
+`--reset-demo-passwords` (only together with `--allow-demo-data`, which is
+checked before any database or path is touched): every demo account gets a
+new random password, printed once, and every session it had is signed out.
+A disabled demo account stays disabled.
+
+Only a demo profile's own account is ever created or reset: the profile
+must have one of the fixed demo ids (no API can choose an id), still carry
+its demo phone and bio prefix, and the account found through the profile
+must be the account registered under that phone. If anything is ambiguous —
+someone signed up with a demo phone, a demo profile's phone or bio was
+edited, an account's phone no longer matches — the command changes nothing
+and exits with status 1. Passwords are hashed before the database write
+lock is taken, and all accounts are created or reset in one transaction,
+so a failure leaves no partial batch. Demo credentials, like demo ids,
+belong in a local development database only.
+
 `GET /api/marketplace/dev/demo-workers` returns only those seeded
-profiles, with public fields only (no phone, no scores), so the Worker
-Inbox's development-only picker (rendered under `import.meta.env.DEV`)
-can open a demo worker's real inbox. It is not a worker directory, and
-choosing a worker is not signing in.
+profiles, with public fields only (no phone, no scores). The frontend no
+longer uses it: the Worker Inbox opens only the signed-in worker's own
+inbox, so a demo worker signs in with the phone and password the seed
+command printed. It is not a worker directory, and listing a worker is
+not signing in.
 
 The endpoint is **disabled by default**: it answers 404 (`not_found`, no
 worker data, and the database is not opened) unless the backend runs with
 `MARKETPLACE_DEV_ENDPOINTS` set to exactly `1`. Any other value,
 including `0`, `true` and `yes`, leaves it disabled. The variable is
-read on every request. To use the picker locally:
+read on every request. To enable it locally:
 
     MARKETPLACE_DEV_ENDPOINTS=1 python demo/app.py
 
-Without it the picker reports that demo workers couldn't be loaded, and
-a worker ID can still be entered by hand. Other methods on the path still
-answer 405.
+Other methods on the path still answer 405.
 
 Requests that already have a stored empty set keep it: Refresh reads the
 stored set and never re-ranks. After seeding, press **Search again** on an
@@ -494,13 +765,25 @@ records and endpoints above, not on simulated research tasks:
   complete the job.
 - Fictional demo workers can be seeded and discovered for local
   development (see "Demo workers").
+- Customer and worker accounts with server-side sessions: signup, login,
+  logout and `/auth/me` (see "Authentication"), with CSRF protection on
+  every unsafe marketplace request.
+- A frontend sign-in and signup page, a header showing who is signed in,
+  and role-aware screens for the customer Marketplace and the Worker
+  Inbox, which act for the signed-in customer and worker, with
+  account-scoped request recovery.
 
 **Not built.**
-- **Authentication and authorization.** Every endpoint is unauthenticated.
-  Customer and worker IDs are supplied by the client and prove nothing
-  about who is calling. Anyone with a worker ID can open that worker's
-  inbox and act as them. `GET /workers/<id>` and `GET /customers/<id>`
-  return phone numbers.
+- **Authorization.** Accounts exist but no business endpoint uses them:
+  every customer, worker, request and hiring endpoint is still
+  unauthenticated. Customer and worker IDs are supplied by the client and
+  prove nothing about who is calling. The frontend sends only the signed-in
+  customer's and worker's own IDs, but a direct caller can pass any ID:
+  anyone with a worker ID can open that worker's inbox and act as them.
+  Backend customer ownership (M3) and worker ownership and assignment
+  (M4) enforcement are outstanding. `GET /workers/<id>` and
+  `GET /customers/<id>` return phone numbers.
+- Phone verification: a registered phone proves nothing.
 - Payments and ratings.
 - Marketplace-derived ranking statistics: the ranker still uses synthetic
   price medians and empty-history priors (see "Recommendations").
@@ -513,7 +796,13 @@ records and endpoints above, not on simulated research tasks:
 - `python -m marketplace.demo_seed` needs `--allow-demo-data`, an
   accidental-use guard only, not an environment check. It must never be
   run against a shared database: demo worker IDs are public in the source.
-- Identity and authorization must exist.
+- Ownership and authorization must be enforced on every business endpoint;
+  accounts alone protect nothing.
+- A trusted TLS reverse proxy must exist, the session cookie must be forced
+  `Secure` with a `__Host-` name, and forwarded headers trusted only from
+  that proxy. Until then the marketplace runs on loopback HTTP only.
+- Rate limits for signup and login (password hashing is deliberately
+  expensive).
 - The research app's `Access-Control-Allow-Origin: *` on its GET responses
   must be revisited (marketplace responses no longer carry it). The
   browser-access measures above do not make the unauthenticated marketplace

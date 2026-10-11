@@ -1,4 +1,7 @@
 import type {
+  AccountRole,
+  CustomerSessionProfile,
+  MarketplaceAccount,
   MarketplaceCustomer,
   MarketplaceRecommendations,
   MarketplaceServiceRequest,
@@ -8,7 +11,10 @@ import type {
   WorkerInbox,
   ServiceRequestStatus,
   ServiceRequestUrgency,
+  SignedInAccount,
+  SignUpInput,
   WorkerAvailability,
+  WorkerSessionProfile,
   WorkerVerificationStatus,
 } from '../types'
 import { shapeReader } from './liveShape'
@@ -21,9 +27,14 @@ import type { Raw } from './liveShape'
  * /api/marketplace to VITE_DEMO_API_BASE, because the demo backend's CORS
  * headers only allow cross-origin GETs and these endpoints POST.
  *
- * The endpoints are unauthenticated development endpoints: nothing here
- * proves who the customer is. Request bodies (which include the customer's
- * phone number) are never logged.
+ * The business endpoints are unauthenticated development endpoints:
+ * nothing there proves who the customer is. Request bodies (which include
+ * phone numbers and, for sign-in, passwords) are never logged.
+ *
+ * Accounts (signUp / signIn / signOut / getCurrentAccount) use a session
+ * cookie the backend sets HttpOnly: the browser sends it on these
+ * same-origin requests (credentials: 'same-origin'), and no code here ever
+ * reads, stores or passes the token.
  */
 
 const BASE = '/api/marketplace'
@@ -57,6 +68,9 @@ async function send(
   try {
     response = await fetch(`${BASE}${path}`, {
       method,
+      // Same-origin only: the session cookie goes to the marketplace API
+      // through the Vite proxy and never to another origin.
+      credentials: 'same-origin',
       headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
@@ -104,6 +118,14 @@ const STATUSES: readonly ServiceRequestStatus[] = ['OPEN', 'REQUESTED', 'ACCEPTE
 const URGENCIES: readonly ServiceRequestUrgency[] = ['flexible', 'soon', 'urgent']
 const VERIFICATION: readonly WorkerVerificationStatus[] = ['unverified', 'verified']
 const AVAILABILITY: readonly WorkerAvailability[] = ['available', 'unavailable']
+const ROLES: readonly AccountRole[] = ['customer', 'worker']
+
+// The exact fields the auth endpoints return (marketplace/routes.py
+// _account_json / _profile_json), sorted. Anything more is refused, so
+// nothing unexpected -- a phone number, say -- can slip into session state.
+const ACCOUNT_KEYS = ['created_at', 'id', 'phone_verified', 'role']
+const CUSTOMER_PROFILE_KEYS = ['id', 'name', 'zone_id']
+const WORKER_PROFILE_KEYS = ['availability', 'category_id', 'id', 'name', 'verification_status', 'zone_id']
 
 function mapper(route: string) {
   const read = shapeReader(route)
@@ -199,7 +221,48 @@ function mapper(route: string) {
     return read.arr(r.workers, 'workers').map((entry, i) => worker(entry, `workers[${i}]`))
   }
 
-  return { customer, serviceRequest, recommendations, inbox, demoWorkers }
+  const exactly = (r: Raw, keys: readonly string[], path: string) => {
+    const actual = Object.keys(r).sort()
+    if (actual.length !== keys.length || actual.some((key, i) => key !== keys[i])) fail(path, `an object with exactly ${keys.join(', ')}`)
+  }
+
+  const signedIn = (raw: unknown): SignedInAccount => {
+    const r = obj(raw, 'response')
+    exactly(r, ['account', 'profile'], 'response')
+    const a = obj(r.account, 'account')
+    exactly(a, ACCOUNT_KEYS, 'account')
+    if (typeof a.phone_verified !== 'boolean') fail('account.phone_verified', 'a boolean')
+    const account: MarketplaceAccount = {
+      id: str(a, 'id', 'account'),
+      role: oneOf(ROLES, a, 'role', 'account'),
+      phoneVerified: a.phone_verified as boolean,
+      createdAt: str(a, 'created_at', 'account'),
+    }
+    const p = obj(r.profile, 'profile')
+    if (account.role === 'customer') {
+      exactly(p, CUSTOMER_PROFILE_KEYS, 'profile')
+      const profile: CustomerSessionProfile = { id: str(p, 'id', 'profile'), name: str(p, 'name', 'profile'), zoneId: str(p, 'zone_id', 'profile') }
+      return { role: 'customer', account, profile }
+    }
+    exactly(p, WORKER_PROFILE_KEYS, 'profile')
+    const profile: WorkerSessionProfile = {
+      id: str(p, 'id', 'profile'),
+      name: str(p, 'name', 'profile'),
+      zoneId: str(p, 'zone_id', 'profile'),
+      categoryId: str(p, 'category_id', 'profile'),
+      availability: oneOf(AVAILABILITY, p, 'availability', 'profile'),
+      verificationStatus: oneOf(VERIFICATION, p, 'verification_status', 'profile'),
+    }
+    return { role: 'worker', account, profile }
+  }
+
+  const signedOut = (raw: unknown): void => {
+    const r = obj(raw, 'response')
+    exactly(r, ['signed_out'], 'response')
+    if (r.signed_out !== true) fail('response.signed_out', 'true')
+  }
+
+  return { customer, serviceRequest, recommendations, inbox, demoWorkers, signedIn, signedOut }
 }
 
 /** Runs a mapper; a shape error becomes a MarketplaceApiError like any other. */
@@ -305,6 +368,68 @@ export async function requestWorker(requestId: string, workerId: string, signal?
 export async function cancelServiceRequest(requestId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
   const raw = await call('POST', `/service-requests/${encodeURIComponent(requestId)}/cancel`, {}, signal)
   return mapped(() => mapper('POST /api/marketplace/service-requests/<id>/cancel').serviceRequest(raw, 'response'))
+}
+
+// ---------------------------------------------------------------------------
+// Accounts and sessions (/api/marketplace/auth/*). The session is the
+// HttpOnly mp_session cookie: set by signUp / signIn, cleared by signOut,
+// sent automatically -- never seen here. Every 4xx/5xx is a
+// MarketplaceApiError carrying the backend's status and `error` code
+// (e.g. 409 phone_already_registered, 401 invalid_credentials).
+// ---------------------------------------------------------------------------
+
+/** The `error` code /auth/me answers with when nobody is signed in. */
+export const NOT_AUTHENTICATED = 'not_authenticated'
+
+function signUpBody(input: SignUpInput): Record<string, unknown> {
+  const body: Record<string, unknown> = { role: input.role, phone: input.phone, password: input.password, name: input.name, zone_id: input.zoneId }
+  if (input.role === 'worker') {
+    body.service_radius_km = input.serviceRadiusKm
+    body.category_id = input.categoryId
+    body.years_experience = input.yearsExperience
+    body.price = input.price
+    if (input.bio !== undefined) body.bio = input.bio
+    if (input.skills !== undefined) body.skills = input.skills
+    if (input.availability !== undefined) body.availability = input.availability
+  }
+  return body
+}
+
+/** POST /api/marketplace/auth/signup — a new account and its profile,
+ * signed in (201). 409 `phone_already_registered`; 400 for invalid or
+ * refused fields. */
+export async function signUp(input: SignUpInput, signal?: AbortSignal): Promise<SignedInAccount> {
+  const raw = await call('POST', '/auth/signup', signUpBody(input), signal)
+  return mapped(() => mapper('POST /api/marketplace/auth/signup').signedIn(raw))
+}
+
+/** POST /api/marketplace/auth/login — 401 `invalid_credentials` for any
+ * failed sign-in (unknown phone, wrong password, disabled account alike). */
+export async function signIn(phone: string, password: string, signal?: AbortSignal): Promise<SignedInAccount> {
+  const raw = await call('POST', '/auth/login', { phone, password }, signal)
+  return mapped(() => mapper('POST /api/marketplace/auth/login').signedIn(raw))
+}
+
+/** POST /api/marketplace/auth/logout — `{}` in, `{"signed_out": true}` out.
+ * Idempotent; a 500 means the server could not confirm the sign-out (the
+ * browser cookie is cleared regardless). */
+export async function signOut(signal?: AbortSignal): Promise<void> {
+  const raw = await call('POST', '/auth/logout', {}, signal)
+  mapped(() => mapper('POST /api/marketplace/auth/logout').signedOut(raw))
+}
+
+/** GET /api/marketplace/auth/me — who is signed in, or null when nobody is
+ * (exactly the 401 `not_authenticated` answer). Any other failure throws:
+ * an unreachable or failing backend is not "signed out". */
+export async function getCurrentAccount(signal?: AbortSignal): Promise<SignedInAccount | null> {
+  let raw: unknown
+  try {
+    raw = await call('GET', '/auth/me', undefined, signal)
+  } catch (error) {
+    if (error instanceof MarketplaceApiError && error.status === 401 && error.code === NOT_AUTHENTICATED) return null
+    throw error
+  }
+  return mapped(() => mapper('GET /api/marketplace/auth/me').signedIn(raw))
 }
 
 // ---------------------------------------------------------------------------

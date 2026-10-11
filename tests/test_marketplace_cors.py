@@ -15,7 +15,11 @@ from marketplace import db
 
 CUSTOMERS = "/api/marketplace/customers"
 REQUESTS = "/api/marketplace/service-requests"
-ORIGIN = {"Origin": "http://localhost:5173"}
+# What a browser sends from the marketplace's own page (same-origin through
+# the Vite proxy): an Origin and Sec-Fetch-Site: same-origin. Requests a
+# browser marks cross-site, or an Origin without Fetch Metadata, are refused
+# before any of these checks (tests/test_marketplace_auth_api.py).
+ORIGIN = {"Origin": "http://localhost:5173", "Sec-Fetch-Site": "same-origin"}
 CORS_HEADERS = ("Access-Control-Allow-Origin", "Access-Control-Allow-Methods", "Access-Control-Allow-Headers")
 
 

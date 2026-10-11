@@ -1,13 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import {
-  clearPendingSubmission,
-  newIdempotencyKey,
-  parsePendingSubmission,
-  PENDING_SUBMISSION_KEY,
-  readPendingSubmission,
-  writePendingSubmission,
-} from './requestRecovery'
-import type { PendingSubmission, RecoveryStorage } from './requestRecovery'
+import { newIdempotencyKey, parsePendingSubmission, parseRecoveryRecord } from './requestRecovery'
+import type { PendingSubmission } from './requestRecovery'
 
 const KEY = '3f1c2b9a-7d4e-4a1b-9c3d-2e5f6a7b8c9d'
 const CUSTOMER = 'a1b2c3d4-e5f6-4789-8abc-def012345678'
@@ -20,26 +13,6 @@ function validRecord(overrides: Partial<PendingSubmission> = {}): PendingSubmiss
     request: { description: 'Kitchen tap is leaking', zoneId: 'koramangala', categoryId: 'plumbing', budget: 500, urgency: 'soon' },
     ...overrides,
   }
-}
-
-/** A Map-backed Storage stub that can be told to throw. */
-function stubStorage(initial: Record<string, string> = {}, fail: { get?: boolean; set?: boolean; remove?: boolean } = {}) {
-  const items = new Map(Object.entries(initial))
-  const storage: RecoveryStorage = {
-    getItem: (key) => {
-      if (fail.get) throw new Error('SecurityError')
-      return items.get(key) ?? null
-    },
-    setItem: (key, value) => {
-      if (fail.set) throw new Error('QuotaExceededError')
-      items.set(key, value)
-    },
-    removeItem: (key) => {
-      if (fail.remove) throw new Error('SecurityError')
-      items.delete(key)
-    },
-  }
-  return { storage, items }
 }
 
 describe('parsePendingSubmission', () => {
@@ -96,59 +69,24 @@ describe('parsePendingSubmission', () => {
   })
 })
 
-describe('readPendingSubmission', () => {
-  it('reads a stored record', () => {
-    const { storage } = stubStorage({ [PENDING_SUBMISSION_KEY]: JSON.stringify(validRecord()) })
-    expect(readPendingSubmission(storage)).toEqual({ kind: 'record', record: validRecord() })
+describe('parseRecoveryRecord (legacy current request)', () => {
+  const REQUEST = '0f0e0d0c-0b0a-4908-8706-050403020100'
+
+  it('reads a version-1 record', () => {
+    expect(parseRecoveryRecord(JSON.stringify({ version: 1, customerId: CUSTOMER, serviceRequestId: REQUEST }))).toEqual({
+      kind: 'record',
+      record: { version: 1, customerId: CUSTOMER, serviceRequestId: REQUEST },
+    })
+    expect(parseRecoveryRecord(null)).toEqual({ kind: 'none' })
   })
 
-  it('removes a record with no usable key', () => {
-    const { storage, items } = stubStorage({ [PENDING_SUBMISSION_KEY]: '{oops' })
-    expect(readPendingSubmission(storage)).toEqual({ kind: 'malformed' })
-    expect(items.has(PENDING_SUBMISSION_KEY)).toBe(false)
-  })
-
-  it('keeps an orphaned record: it must be resolved, not discarded', () => {
-    const raw = JSON.stringify({ ...validRecord(), request: { broken: true } })
-    const { storage, items } = stubStorage({ [PENDING_SUBMISSION_KEY]: raw })
-    expect(readPendingSubmission(storage)).toEqual({ kind: 'orphaned', idempotencyKey: KEY, customerId: CUSTOMER })
-    expect(items.get(PENDING_SUBMISSION_KEY)).toBe(raw)
-  })
-
-  it('reports unreadable or missing storage as unavailable without throwing', () => {
-    expect(readPendingSubmission(stubStorage({}, { get: true }).storage)).toEqual({ kind: 'unavailable' })
-    expect(readPendingSubmission(null)).toEqual({ kind: 'unavailable' })
-  })
-})
-
-describe('writePendingSubmission / clearPendingSubmission', () => {
-  it('stores exactly the record — IDs and payload, never name or phone', () => {
-    const { storage, items } = stubStorage()
-    expect(writePendingSubmission(validRecord(), storage)).toBe(true)
-    const stored = JSON.parse(items.get(PENDING_SUBMISSION_KEY)!)
-    expect(stored).toEqual(validRecord())
-    expect(Object.keys(stored).sort()).toEqual(['customerId', 'idempotencyKey', 'request', 'version'])
-    expect(Object.keys(stored.request).sort()).toEqual(['budget', 'categoryId', 'description', 'urgency', 'zoneId'])
-  })
-
-  it('refuses to store a record it could not read back', () => {
-    const { storage, items } = stubStorage()
-    const bad = validRecord({ request: { ...validRecord().request, description: ' untrimmed ' } })
-    expect(writePendingSubmission(bad, storage)).toBe(false)
-    expect(items.size).toBe(0)
-  })
-
-  it('reports a refused write instead of throwing', () => {
-    expect(writePendingSubmission(validRecord(), stubStorage({}, { set: true }).storage)).toBe(false)
-    expect(writePendingSubmission(validRecord(), null)).toBe(false)
-  })
-
-  it('clears, and tolerates storage that refuses', () => {
-    const { storage, items } = stubStorage({ [PENDING_SUBMISSION_KEY]: JSON.stringify(validRecord()) })
-    clearPendingSubmission(storage)
-    expect(items.size).toBe(0)
-    expect(() => clearPendingSubmission(stubStorage({}, { remove: true }).storage)).not.toThrow()
-    expect(() => clearPendingSubmission(null)).not.toThrow()
+  it.each([
+    ['not JSON', '{oops'],
+    ['a version-2 record', JSON.stringify({ version: 2, customerId: CUSTOMER, serviceRequestId: REQUEST })],
+    ['an extra field', JSON.stringify({ version: 1, customerId: CUSTOMER, serviceRequestId: REQUEST, ownerAccountId: CUSTOMER })],
+    ['a non-UUID request', JSON.stringify({ version: 1, customerId: CUSTOMER, serviceRequestId: 'x' })],
+  ])('is malformed: %s', (_label, raw) => {
+    expect(parseRecoveryRecord(raw)).toEqual({ kind: 'malformed' })
   })
 })
 

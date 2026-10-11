@@ -3,6 +3,9 @@ import { AppShell } from '../shell/AppShell'
 import { ALL_STAGES, MARKETPLACE, WORKER_INBOX } from './stages'
 import { MarketplaceView } from '../marketplace/MarketplaceView'
 import { WorkerInboxView } from '../marketplace/WorkerInboxView'
+import { RequireRole } from '../marketplace/RequireRole'
+import { SignInView } from '../marketplace/SignInView'
+import { SIGN_IN_PATH } from '../marketplace/access'
 import { BriefStage } from '../stages/brief/BriefStage'
 import { WorldStage } from '../stages/world/WorldStage'
 import { RankingStage } from '../stages/ranking/RankingStage'
@@ -36,8 +39,27 @@ export function AppRouter() {
     <Routes>
       <Route element={<AppShell />}>
         <Route index element={<LegacyRedirect to={MARKETPLACE.path} />} />
-        <Route path={MARKETPLACE.path.slice(1)} element={<MarketplaceView />} />
-        <Route path={WORKER_INBOX.path.slice(1)} element={<WorkerInboxView />} />
+        {/* Role guards choose what the browser shows and hand each page the
+            signed-in account; they do not secure the marketplace API, whose
+            business endpoints accept any caller. Keyed by account, so a
+            different account always gets a fresh page (no state carries over). */}
+        <Route
+          path={MARKETPLACE.path.slice(1)}
+          element={
+            <RequireRole role="customer" title="Worker Marketplace">
+              {(account) => <MarketplaceView key={account.account.id} account={account} />}
+            </RequireRole>
+          }
+        />
+        <Route
+          path={WORKER_INBOX.path.slice(1)}
+          element={
+            <RequireRole role="worker" title="Worker inbox">
+              {(account) => <WorkerInboxView key={account.account.id} account={account} />}
+            </RequireRole>
+          }
+        />
+        <Route path={SIGN_IN_PATH.slice(1)} element={<SignInView />} />
         {ALL_STAGES.map((stage) => (
           <Route key={stage.id} path={stage.path.slice(1)} element={STAGE_ELEMENT[stage.id]} />
         ))}

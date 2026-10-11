@@ -6,9 +6,16 @@ demo/app.py -- the only namespace that accepts writes; research routes stay
 GET-only. Errors use the research API's `{"error", "message"}` shape, but
 are handled here, never by changing demo/app.py's handlers.
 
-Intentionally UNAUTHENTICATED development endpoints until identity exists:
-clients supply customer_id themselves, and nothing checks that the caller
-owns the record it reads or edits (authorization arrives with identity).
+Accounts and sessions exist (the /auth endpoints below; docs/marketplace.md,
+"Authentication"), but the business endpoints do not use them yet: they are
+still UNAUTHENTICATED development endpoints -- clients supply customer_id
+themselves, and nothing checks that the caller owns the record it reads or
+edits (ownership checks arrive in later milestones).
+
+    POST  /api/marketplace/auth/signup                              create an account + its profile, sign in
+    POST  /api/marketplace/auth/login                               sign in (generic 401 on any failure)
+    POST  /api/marketplace/auth/logout                              sign out (idempotent)
+    GET   /api/marketplace/auth/me                                  the signed-in account and profile
 
     POST  /api/marketplace/workers                                  create a worker profile
     GET   /api/marketplace/workers/<worker_id>                      read one profile
@@ -48,12 +55,16 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 
-from flask import Blueprint, current_app, jsonify, request, url_for
+from functools import wraps
+
+from flask import Blueprint, current_app, g, jsonify, request, url_for
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from marketplace import db, demo_seed, lifecycle
+from marketplace import auth, db, demo_seed, lifecycle
 from marketplace.recommender import FEATURE_SET, RecommenderContext, request_snapshot
-from marketplace.validation import ValidationError
+from marketplace.validation import (
+    ValidationError, normalize_login_phone, require_role, validate_customer, validate_worker,
+)
 
 marketplace_bp = Blueprint("marketplace", __name__, url_prefix="/api/marketplace")
 
@@ -87,6 +98,28 @@ HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
 # The largest request body any marketplace route reads; bigger ones are 413.
 MAX_REQUEST_BYTES = 16 * 1024
+
+# The sign-in session cookie: the raw token, HttpOnly, SameSite=Strict,
+# Path=/, Max-Age = the session's absolute lifetime, and Secure only when
+# the request itself arrived over HTTPS (request.is_secure -- forwarded
+# headers are NOT trusted; no proxy configuration exists yet). A plain name
+# for local HTTP development: a deployment needs M7's TLS/proxy setup,
+# forced Secure and a __Host- name first.
+SESSION_COOKIE = "mp_session"
+
+# Unsafe methods are checked against browser Fetch Metadata (_check_fetch_metadata).
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+ALLOWED_FETCH_SITES = ("same-origin", "none")
+
+# Signup bodies, per role: the account fields plus the role's own profile
+# fields (db.ACCOUNT_PROFILE_*). Everything the marketplace owns -- ids,
+# ownership, verification and account state -- is read-only.
+SIGNUP_ACCOUNT_FIELDS = ("role", "phone", "password")
+SIGNUP_READ_ONLY = (
+    "id", "account_id", "customer_id", "worker_id", "verification_status", "disabled_at", "created_at",
+    "updated_at", "password_hash", "login_phone", "phone_verified", "session_id",
+)
+LOGIN_FIELDS = ("phone", "password")
 
 # Names the logical submission a POST /service-requests belongs to
 # (docs/marketplace.md, "Idempotent creation"). Header only: keys never
@@ -131,6 +164,31 @@ class ApiError(Exception):
 def _limit_request_body():
     # Per request (Flask >= 3.1), so the research routes are unaffected.
     request.max_content_length = MAX_REQUEST_BYTES
+
+
+@marketplace_bp.before_request
+def _check_fetch_metadata():
+    """CSRF defence for every unsafe marketplace request, from headers alone
+    (no database access). Browsers send Sec-Fetch-Site on every request: only
+    "same-origin" (our own page, through the same-origin proxy) and "none"
+    (typed by the user) are accepted -- "same-site" is refused too, since
+    every localhost port is the same site. A request with an Origin but no
+    Sec-Fetch-Site is a browser this policy cannot vouch for, so it is
+    refused. With neither header the caller is not a browser and carries no
+    ambient cookies. Values are matched exactly: no trimming or case folding.
+    CORS is unchanged and is not authorization."""
+    if request.method in SAFE_METHODS:
+        return None
+    site = request.headers.get("Sec-Fetch-Site")
+    if site is None and "Origin" not in request.headers:
+        return None
+    if site in ALLOWED_FETCH_SITES:
+        return None
+    response = jsonify({
+        "error": "cross_origin_request",
+        "message": "this request must come from the marketplace's own pages",
+    })
+    return response, 403
 
 
 @marketplace_bp.errorhandler(RequestEntityTooLarge)
@@ -495,6 +553,221 @@ def _never_cache_key_lookups(response):
     return response
 
 
+# Authentication -----------------------------------------------------------------
+
+_UNRESOLVED = object()
+
+
+def current_identity() -> auth.Identity | None:
+    """The signed-in identity behind this request's session cookie, or None.
+    Resolved lazily -- only routes that ask open the database -- and once per
+    request (cached on flask.g). A missing cookie or a malformed token is
+    anonymous without any database access; a database error propagates (a
+    500), it never reads as anonymous. A presented cookie that does not
+    resolve is cleared on the way out."""
+    identity = g.get("_mp_identity", _UNRESOLVED)
+    if identity is not _UNRESOLVED:
+        return identity
+    token = request.cookies.get(SESSION_COOKIE)
+    identity = None
+    if auth.is_well_formed_token(token):
+        db.init_db()
+        with db.transaction() as conn:
+            identity = auth.resolve_session(conn, token, now=auth.utc_now())
+    if token is not None and identity is None:
+        g._mp_clear_session_cookie = True
+    g._mp_identity = identity
+    return identity
+
+
+def _auth_error(status: int, error: str, message: str):
+    response = jsonify({"error": error, "message": message})
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
+def require_account(*roles: str):
+    """Route decorator: 401 not_authenticated without a valid session, 403
+    wrong_role when `roles` are given and the account has another role.
+    Returns its own responses (no blueprint error handler needed). The
+    business routes do not use it yet -- ownership checks come later."""
+    for role in roles:
+        require_role(role)
+
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            identity = current_identity()
+            if identity is None:
+                return _auth_error(401, "not_authenticated", "sign in to continue")
+            if roles and identity.role not in roles:
+                return _auth_error(403, "wrong_role", f"this needs a {' or '.join(roles)} account")
+            return view(*args, **kwargs)
+        return wrapped
+    return decorator
+
+
+def _set_session_cookie(response, token: str) -> None:
+    response.set_cookie(
+        SESSION_COOKIE, token, max_age=int(auth.SESSION_LIFETIME.total_seconds()), path="/",
+        secure=request.is_secure, httponly=True, samesite="Strict",
+    )
+
+
+def _clear_session_cookie(response) -> None:
+    response.delete_cookie(SESSION_COOKIE, path="/", secure=request.is_secure, httponly=True, samesite="Strict")
+
+
+@marketplace_bp.after_request
+def _authentication_response_headers(response):
+    """No authentication response is ever cached (errors included); a logout
+    that passed its body check clears the cookie -- even when the database
+    then failed and the response says so; and a presented cookie that did
+    not resolve is cleared, unless this response sets a new one. A request
+    refused before the logout view's body check (CSRF, content type, size)
+    is never one of these: it changes nothing, the cookie included."""
+    if request.path.startswith(f"{marketplace_bp.url_prefix}/auth/"):
+        response.headers["Cache-Control"] = "no-store"
+    sets_cookie = any(header.startswith(f"{SESSION_COOKIE}=") for header in response.headers.getlist("Set-Cookie"))
+    if not sets_cookie and (g.get("_mp_logout_accepted") or g.get("_mp_clear_session_cookie")):
+        _clear_session_cookie(response)
+    return response
+
+
+def _account_json(account: dict) -> dict:
+    """The account as the client may see it: no password hash, no login
+    phone (the client already knows it, and it is not verified), no state."""
+    return {"id": account["id"], "role": account["role"], "phone_verified": False, "created_at": account["created_at"]}
+
+
+def _profile_json(conn, account: dict) -> dict:
+    """Only what the signed-in UI needs to show; never the phone."""
+    if account["role"] == "customer":
+        customer = db.get_customer(conn, account["customer_id"])
+        return {field: customer[field] for field in ("id", "name", "zone_id")}
+    worker = db.get_worker(conn, account["worker_id"])
+    fields = ("id", "name", "zone_id", "category_id", "availability", "verification_status")
+    return {field: worker[field] for field in fields}
+
+
+def _signed_in(conn, account_id: str) -> dict:
+    account = db.get_account(conn, account_id)
+    return {"account": _account_json(account), "profile": _profile_json(conn, account)}
+
+
+def _signup_profile(role: str, login_phone: str, body: dict) -> dict:
+    """The role's profile fields from a signup body, fully validated before
+    any password hashing (invalid input must not cost a hash)."""
+    fields = db.ACCOUNT_PROFILE_REQUIRED[role] + db.ACCOUNT_PROFILE_OPTIONAL[role]
+    profile = {field: body[field] for field in fields if field in body}
+    if role == "customer":
+        validate_customer({"phone": login_phone, **profile})
+    else:
+        worker = {"bio": None, "verification_status": "unverified", "availability": "available", "phone": login_phone}
+        worker |= {field: value for field, value in profile.items() if field != "skills"}
+        validate_worker(worker, profile.get("skills", []))
+    return profile
+
+
+@marketplace_bp.post("/auth/signup")
+def signup():
+    """A new customer or worker account with its new profile, signed in.
+    Every field is validated first; the password is hashed before the write
+    lock is taken; account, profile and session are created in one
+    transaction; the cookie is set only after it commits."""
+    body = _json_object()
+    _require_fields(body, ("role",))
+    require_role(body["role"])
+    role = body["role"]
+    allowed = SIGNUP_ACCOUNT_FIELDS + db.ACCOUNT_PROFILE_REQUIRED[role] + db.ACCOUNT_PROFILE_OPTIONAL[role]
+    _reject_unknown_fields(body, allowed, SIGNUP_READ_ONLY)
+    _require_fields(body, SIGNUP_ACCOUNT_FIELDS + db.ACCOUNT_PROFILE_REQUIRED[role])
+    login_phone = normalize_login_phone(body["phone"])
+    profile = _signup_profile(role, login_phone, body)
+    password_hash = auth.hash_password(body["password"])  # validated and hashed outside any transaction
+
+    db.init_db()
+    with db.transaction(immediate=True) as conn:
+        created = db.create_account_with_profile(
+            conn, role=role, phone=login_phone, password_hash=password_hash, profile=profile,
+        )
+        issued = auth.create_authenticated_session(
+            conn, created["account"]["id"], now=auth.utc_now(), replacing_token=request.cookies.get(SESSION_COOKIE),
+        )
+        body = _signed_in(conn, created["account"]["id"])
+    response = jsonify(body)
+    _set_session_cookie(response, issued.token)  # only after the commit
+    return response, 201
+
+
+def _invalid_credentials():
+    return ApiError(401, "invalid_credentials", "the phone number or password is incorrect")
+
+
+@marketplace_bp.post("/auth/login")
+def login():
+    """Sign in. An unknown phone, a wrong password and a disabled account
+    all get the same 401 after the same hashing work. Signing in rotates a
+    presented session: the old one is revoked in the same transaction that
+    creates the new one, so if that fails the old session is untouched."""
+    body = _json_object()
+    _reject_unknown_fields(body, LOGIN_FIELDS, ())
+    _require_fields(body, LOGIN_FIELDS)
+    db.init_db()
+    with db.transaction() as conn:
+        account = db.get_account_by_login_phone(conn, body["phone"])
+    if account is None:
+        auth.verify_dummy_password(body["password"])
+        raise _invalid_credentials()
+    if not auth.verify_password(account["password_hash"], body["password"]) or account["disabled_at"] is not None:
+        raise _invalid_credentials()
+
+    now = auth.utc_now()
+    try:
+        with db.transaction(immediate=True) as conn:
+            auth.purge_stale_sessions(conn, now=now)
+            issued = auth.create_authenticated_session(
+                conn, account["id"], now=now, replacing_token=request.cookies.get(SESSION_COOKIE),
+            )
+            body = _signed_in(conn, account["id"])
+    except db.NotFound:
+        raise _invalid_credentials() from None
+    except db.Conflict as exc:
+        if exc.code != "account_disabled":  # disabled since the password check: still the generic answer
+            raise
+        raise _invalid_credentials() from None
+    response = jsonify(body)
+    _set_session_cookie(response, issued.token)  # only after the commit
+    return response, 200
+
+
+@marketplace_bp.post("/auth/logout")
+def logout():
+    """Sign out: revoke the presented session, if it is live. Once the body
+    check passes, the cookie is always cleared (after_request), whatever was
+    presented -- and also when the database fails, in which case the 500
+    says so: success is reported only once the revocation is committed. A
+    refused request (CSRF, content type, size) never gets this far and
+    clears nothing. Idempotent."""
+    _no_body_fields()
+    g._mp_logout_accepted = True  # from here on, the response clears the cookie
+    token = request.cookies.get(SESSION_COOKIE)
+    if auth.is_well_formed_token(token):
+        db.init_db()
+        with db.transaction() as conn:
+            auth.revoke_session_token(conn, token, now=auth.utc_now())
+    return jsonify({"signed_out": True}), 200
+
+
+@marketplace_bp.get("/auth/me")
+@require_account()
+def me():
+    identity = current_identity()
+    db.init_db()
+    with db.transaction() as conn:
+        return jsonify(_signed_in(conn, identity.account_id))
+
+
 @marketplace_bp.get("/service-requests/<request_id>")
 def get_service_request(request_id: str):
     """Readable by anyone with the id for now -- no authorization exists yet."""
@@ -662,3 +935,7 @@ _only("/service-requests/<request_id>/decline", ("POST",))
 _only("/service-requests/<request_id>/complete", ("POST",))
 _only("/workers/<worker_id>/service-requests", ("GET",))
 _only("/dev/demo-workers", ("GET",))
+_only("/auth/signup", ("POST",))
+_only("/auth/login", ("POST",))
+_only("/auth/logout", ("POST",))
+_only("/auth/me", ("GET",))

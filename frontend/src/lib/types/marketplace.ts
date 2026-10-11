@@ -99,3 +99,71 @@ export interface WorkerInbox {
   count: number
   serviceRequests: MarketplaceServiceRequest[]
 }
+
+// ---------------------------------------------------------------------------
+// Accounts (POST /api/marketplace/auth/signup | login, GET /auth/me). The
+// session itself is an HttpOnly cookie the browser holds: no token ever
+// appears in these types or in JavaScript.
+// ---------------------------------------------------------------------------
+
+export type AccountRole = 'customer' | 'worker'
+
+/** The signed-in account as the backend shows it: no phone, no password
+ * hash, no session data. `phoneVerified` is always false until the
+ * marketplace verifies phone numbers. */
+export interface MarketplaceAccount {
+  id: string
+  role: AccountRole
+  phoneVerified: boolean
+  createdAt: string
+}
+
+/** A signed-in customer's own profile, as much as the session UI needs. */
+export interface CustomerSessionProfile {
+  id: string
+  name: string
+  zoneId: string
+}
+
+/** A signed-in worker's own profile, as much as the session UI needs. */
+export interface WorkerSessionProfile {
+  id: string
+  name: string
+  zoneId: string
+  categoryId: string
+  availability: WorkerAvailability
+  verificationStatus: WorkerVerificationStatus
+}
+
+/** Who is signed in: the role decides the profile's shape. */
+export type SignedInAccount =
+  | { role: 'customer'; account: MarketplaceAccount; profile: CustomerSessionProfile }
+  | { role: 'worker'; account: MarketplaceAccount; profile: WorkerSessionProfile }
+
+/** Signup for a customer: the account fields plus the customer's profile. */
+export interface CustomerSignUp {
+  role: 'customer'
+  phone: string
+  password: string
+  name: string
+  zoneId: string
+}
+
+/** Signup for a worker: the account fields plus the worker's profile. The
+ * optional fields are left to the backend's defaults when omitted. */
+export interface WorkerSignUp {
+  role: 'worker'
+  phone: string
+  password: string
+  name: string
+  zoneId: string
+  serviceRadiusKm: number
+  categoryId: string
+  yearsExperience: number
+  price: number
+  bio?: string | null
+  skills?: string[]
+  availability?: WorkerAvailability
+}
+
+export type SignUpInput = CustomerSignUp | WorkerSignUp

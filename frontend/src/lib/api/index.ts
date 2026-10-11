@@ -33,6 +33,11 @@ export {
   acceptServiceRequest,
   declineServiceRequest,
   completeServiceRequest,
+  signUp,
+  signIn,
+  signOut,
+  getCurrentAccount,
+  NOT_AUTHENTICATED,
   MarketplaceApiError,
 } from './marketplace'
 

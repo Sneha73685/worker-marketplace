@@ -58,13 +58,17 @@ functions (not `Resource` loaders — they create records) and throw
 | `POST /api/marketplace/service-requests/<id>/accept` | `acceptServiceRequest` (REQUESTED → ACCEPTED) |
 | `POST /api/marketplace/service-requests/<id>/decline` | `declineServiceRequest` (REQUESTED → OPEN) |
 | `POST /api/marketplace/service-requests/<id>/complete` | `completeServiceRequest` (ACCEPTED → COMPLETED) |
+| `POST /api/marketplace/auth/signup` | `signUp` (a new customer or worker account and its profile, signed in) |
+| `POST /api/marketplace/auth/login` | `signIn` (401 `invalid_credentials` for any failed sign-in) |
+| `POST /api/marketplace/auth/logout` | `signOut` (`{}` in, `{"signed_out": true}` out; idempotent) |
+| `GET /api/marketplace/auth/me` | `getCurrentAccount` (`null` only for 401 `not_authenticated`; any other failure throws) |
 
 The worker actions send `{"worker_id": …}`; the backend refuses a worker
 that is not the request's assigned worker (409 `worker_not_assigned`) or a
-request in the wrong state (409 `invalid_request_state`). There is no
-worker sign-in: the Worker Inbox page (`/marketplace/worker-inbox`) asks
-for a worker ID, which is a temporary, unauthenticated development
-mechanism.
+request in the wrong state (409 `invalid_request_state`). The Worker Inbox
+page (`/marketplace/worker-inbox`) sends only the signed-in worker's own
+profile ID (`marketplace/workerInbox.ts`); the backend does not yet check
+that the caller is that worker.
 
 They are **same-origin** (`/api/marketplace/…`): `vite.config.ts` proxies
 that prefix to `VITE_DEMO_API_BASE` for `npm run dev` and `npm run
@@ -77,6 +81,18 @@ is authentication: anyone who can reach the backend directly can still
 call these unauthenticated endpoints.
 The customer's phone number is sent to `createCustomer` but never mapped
 into the returned record, and request bodies are never logged.
+
+**Accounts.** The session is the backend's `mp_session` cookie, set
+HttpOnly by `signUp`/`signIn` and cleared by `signOut`: JavaScript never
+sees, stores or passes the token. Every marketplace request is sent with
+`credentials: 'same-origin'`, so the cookie only ever goes to the
+same-origin `/api/marketplace` proxy. The four account functions return
+`SignedInAccount` — `{ role, account: {id, role, phoneVerified, createdAt},
+profile }`, the profile's shape decided by the role — and refuse any
+response that is not exactly the documented shape (an unknown role, a
+missing or extra field such as a phone), so nothing unexpected reaches
+session state. Signing in does not yet protect anything: the business
+routes above are still unauthenticated on the backend.
 
 ## Fixtures
 

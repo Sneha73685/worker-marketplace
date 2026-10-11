@@ -41,9 +41,19 @@ SERVICE_RADIUS_KM_MAX = 50
 YEARS_EXPERIENCE_MAX = 60
 PRICE_MAX = 100_000  # rupees per visit
 BUDGET_MAX = 1_000_000  # rupees
-# 10-15 digits, optional leading "+"; spaces and hyphens between digits are
-# allowed. Not a carrier check -- phone verification arrives with identity.
-_PHONE_PATTERN = re.compile(r"\+?\d{10,15}")
+# 10-15 ASCII digits, optional leading "+"; spaces and hyphens between
+# digits are allowed. [0-9], not \d: \d also matches other scripts' digits
+# (fullwidth, Devanagari, ...), which would let one number register as
+# several distinct login phones. Not a carrier check -- phone verification
+# arrives with identity.
+_PHONE_PATTERN = re.compile(r"\+?[0-9]{10,15}")
+_PHONE_SEPARATORS = re.compile(r"[ -]")
+
+ROLES = ("customer", "worker")
+# Length is the only password rule (no composition rules); the maximum also
+# bounds the work a single hash costs.
+PASSWORD_MIN_LENGTH = 12
+PASSWORD_MAX_LENGTH = 128
 
 
 class ValidationError(ValueError):
@@ -89,8 +99,39 @@ def require_int(field: str, value, *, minimum: int = 0, maximum: int, nullable: 
 
 
 def require_phone(value) -> None:
-    if not isinstance(value, str) or not _PHONE_PATTERN.fullmatch(re.sub(r"[ -]", "", value.strip())):
+    if canonical_login_phone(value) is None:
         raise ValidationError(f"phone must be 10-15 digits (optional leading +), got {value!r}")
+
+
+def canonical_login_phone(value) -> str | None:
+    """The account login form of a phone: surrounding whitespace, spaces and
+    hyphens removed, a leading "+" kept, no country code inferred (so
+    "+919800000000" and "9800000000" are different logins). None if it is
+    not a valid phone. Normalizing proves nothing about who owns it."""
+    if not isinstance(value, str):
+        return None
+    canonical = _PHONE_SEPARATORS.sub("", value.strip())
+    return canonical if _PHONE_PATTERN.fullmatch(canonical) else None
+
+
+def normalize_login_phone(value) -> str:
+    """canonical_login_phone, raising ValidationError for an invalid phone."""
+    require_phone(value)
+    return canonical_login_phone(value)
+
+
+def require_role(value) -> None:
+    if value not in ROLES:
+        raise ValidationError(f"role must be one of {list(ROLES)}, got {value!r}")
+
+
+def validate_password(value) -> None:
+    """A password as typed: never trimmed or normalized."""
+    if not isinstance(value, str):
+        raise ValidationError("password must be a string")
+    if not PASSWORD_MIN_LENGTH <= len(value) <= PASSWORD_MAX_LENGTH:
+        raise ValidationError(f"password must be {PASSWORD_MIN_LENGTH} to {PASSWORD_MAX_LENGTH} characters")
+    require_encodable("password", value)
 
 
 def require_zone(value) -> None:

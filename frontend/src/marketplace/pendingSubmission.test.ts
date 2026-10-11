@@ -3,21 +3,18 @@ import { MarketplaceApiError } from '../lib/api'
 import type { MarketplaceServiceRequest, NewServiceRequest } from '../lib/types'
 import {
   classifyCreateFailure,
-  persistResolution,
+  classifyLookupFailure,
   resolveOrphanedSubmission,
   resolvePendingSubmission,
   submitAction,
 } from './pendingSubmission'
-import type { PendingState, Resolution, SubmissionApi } from './pendingSubmission'
-import { PENDING_SUBMISSION_KEY, readPendingSubmission, RECOVERY_KEY, writePendingSubmission } from './requestRecovery'
-import type { PendingSubmission, RecoveryStorage } from './requestRecovery'
+import type { PendingState, Submission, SubmissionApi } from './pendingSubmission'
 
 const KEY = '3f1c2b9a-7d4e-4a1b-9c3d-2e5f6a7b8c9d'
 const CUSTOMER = 'a1b2c3d4-e5f6-4789-8abc-def012345678'
 const REQUEST_ID = '0f0e0d0c-0b0a-4908-8706-050403020100'
 
-const RECORD: PendingSubmission = {
-  version: 1,
+const RECORD: Submission = {
   idempotencyKey: KEY,
   customerId: CUSTOMER,
   request: { description: 'Kitchen tap is leaking', zoneId: 'koramangala', categoryId: 'plumbing', budget: 500, urgency: 'soon' },
@@ -49,6 +46,7 @@ function serviceRequest(overrides: Partial<MarketplaceServiceRequest> = {}): Mar
 const notFound = () => new MarketplaceApiError('no request under this key', 404, 'idempotency_key_not_found')
 const offline = () => new MarketplaceApiError('We couldn’t reach the marketplace.', null, null)
 const serverError = () => new MarketplaceApiError('an unexpected server error occurred', 500, 'internal_error')
+const forbidden = () => new MarketplaceApiError('not yours', 403, 'forbidden')
 
 type Step<T> = T | Error
 
@@ -67,25 +65,6 @@ function scriptedApi(lookups: Step<MarketplaceServiceRequest>[], creates: Step<M
 }
 
 const signal = () => new AbortController().signal
-
-/** A Map-backed Storage stub logging every call; `failSet` keys refuse writes. */
-function stubStorage(initial: Record<string, string> = {}, failSet: string[] = []) {
-  const items = new Map(Object.entries(initial))
-  const log: string[] = []
-  const storage: RecoveryStorage = {
-    getItem: (key) => items.get(key) ?? null,
-    setItem: (key, value) => {
-      log.push(`set ${key}`)
-      if (failSet.includes(key)) throw new Error('QuotaExceededError')
-      items.set(key, value)
-    },
-    removeItem: (key) => {
-      log.push(`remove ${key}`)
-      items.delete(key)
-    },
-  }
-  return { storage, items, log }
-}
 
 describe('classifyCreateFailure', () => {
   it.each([
@@ -191,9 +170,30 @@ describe('resolvePendingSubmission', () => {
     expect(await resolvePendingSubmission(RECORD, api, signal(), { lookupFirst: false })).toMatchObject({ kind: 'unresolved', reason: 'inconsistent' })
   })
 
-  it('a request owned by another customer is not adopted', async () => {
+  it('a request owned by another customer is not adopted, and no POST follows', async () => {
     const api = scriptedApi([serviceRequest({ customerId: 'ffffffff-ffff-4fff-8fff-ffffffffffff' })], [])
-    expect(await resolvePendingSubmission(RECORD, api, signal(), { lookupFirst: true })).toMatchObject({ kind: 'unresolved', reason: 'inconsistent' })
+    expect(await resolvePendingSubmission(RECORD, api, signal(), { lookupFirst: true })).toMatchObject({ kind: 'unresolved', reason: 'not-owned' })
+    expect(api.create).not.toHaveBeenCalled()
+  })
+
+  it('a POST answered with another customer’s request is not adopted', async () => {
+    const api = scriptedApi([], [serviceRequest({ customerId: 'ffffffff-ffff-4fff-8fff-ffffffffffff' })])
+    expect(await resolvePendingSubmission(RECORD, api, signal(), { lookupFirst: false })).toMatchObject({ kind: 'unresolved', reason: 'not-owned' })
+  })
+
+  it('a refused lookup (403) is an ownership denial: never "missing", never followed by a POST', async () => {
+    const api = scriptedApi([forbidden()], [])
+    expect(await resolvePendingSubmission(RECORD, api, signal(), { lookupFirst: true })).toMatchObject({ kind: 'unresolved', reason: 'not-owned' })
+    expect(api.create).not.toHaveBeenCalled()
+  })
+
+  it('a refused lookup after an unreadable success or a key conflict is a denial too', async () => {
+    const unreadable = scriptedApi([forbidden()], [new MarketplaceApiError('x', 201, null)])
+    expect(await resolvePendingSubmission(RECORD, unreadable, signal(), { lookupFirst: false })).toMatchObject({ reason: 'not-owned' })
+    const conflict = scriptedApi([forbidden()], [new MarketplaceApiError('x', 409, 'idempotency_key_reused')])
+    expect(await resolvePendingSubmission(RECORD, conflict, signal(), { lookupFirst: false })).toMatchObject({ reason: 'not-owned' })
+    expect(unreadable.create).toHaveBeenCalledTimes(1)
+    expect(conflict.create).toHaveBeenCalledTimes(1)
   })
 
   it('an aborted POST is unresolved, even if the error looks definite', async () => {
@@ -210,7 +210,13 @@ describe('resolvePendingSubmission', () => {
 describe('resolveOrphanedSubmission', () => {
   it('adopts the request found by key', async () => {
     const api = scriptedApi([serviceRequest()], [])
-    expect(await resolveOrphanedSubmission({ idempotencyKey: KEY, customerId: null }, api, signal())).toMatchObject({ kind: 'adopted', via: 'lookup' })
+    expect(await resolveOrphanedSubmission({ idempotencyKey: KEY, customerId: CUSTOMER }, api, signal())).toMatchObject({ kind: 'adopted', via: 'lookup' })
+  })
+
+  it('a refused lookup is a denial and never POSTs', async () => {
+    const api = scriptedApi([forbidden()], [])
+    expect(await resolveOrphanedSubmission({ idempotencyKey: KEY, customerId: CUSTOMER }, api, signal())).toMatchObject({ reason: 'not-owned' })
+    expect(api.create).not.toHaveBeenCalled()
   })
 
   it('stays unresolved on a 404 and never POSTs', async () => {
@@ -224,151 +230,26 @@ describe('resolveOrphanedSubmission', () => {
   })
 })
 
-describe('persistResolution', () => {
-  const adopted: Resolution = { kind: 'adopted', request: serviceRequest(), via: 'retried', payloadMismatch: false }
-
-  it('writes the recovery record before removing the pending record', () => {
-    const { storage, items, log } = stubStorage({ [PENDING_SUBMISSION_KEY]: JSON.stringify(RECORD) })
-    expect(persistResolution(adopted, storage)).toEqual({ recoveryWritten: true, pendingCleared: true })
-    expect(log).toEqual([`set ${RECOVERY_KEY}`, `remove ${PENDING_SUBMISSION_KEY}`])
-    expect(JSON.parse(items.get(RECOVERY_KEY)!)).toEqual({ version: 1, customerId: CUSTOMER, serviceRequestId: REQUEST_ID })
-    expect(items.has(PENDING_SUBMISSION_KEY)).toBe(false)
-  })
-
-  it('keeps the pending record if the recovery record cannot be written', () => {
-    const { storage, items, log } = stubStorage({ [PENDING_SUBMISSION_KEY]: JSON.stringify(RECORD) }, [RECOVERY_KEY])
-    expect(persistResolution(adopted, storage)).toEqual({ recoveryWritten: false, pendingCleared: false })
-    expect(log).toEqual([`set ${RECOVERY_KEY}`])
-    expect(items.get(PENDING_SUBMISSION_KEY)).toBe(JSON.stringify(RECORD))
-  })
-
-  it('removes the pending record after a definite rejection', () => {
-    const { storage, items } = stubStorage({ [PENDING_SUBMISSION_KEY]: JSON.stringify(RECORD) })
-    persistResolution({ kind: 'rejected', error: new MarketplaceApiError('x', 400, 'invalid_field') }, storage)
-    expect(items.has(PENDING_SUBMISSION_KEY)).toBe(false)
-    expect(items.has(RECOVERY_KEY)).toBe(false)
-  })
-
-  it('touches nothing while unresolved', () => {
-    const { storage, log } = stubStorage({ [PENDING_SUBMISSION_KEY]: JSON.stringify(RECORD) })
-    persistResolution({ kind: 'unresolved', reason: 'ambiguous', error: offline() }, storage)
-    expect(log).toEqual([])
-  })
-})
-
 describe('submitAction — when a new key may be made', () => {
-  const record: PendingState = { kind: 'record', record: RECORD, persisted: true }
+  const record: PendingState = { kind: 'record', submission: RECORD, source: 'scoped', persisted: true }
 
   it('only with nothing pending', () => {
     expect(submitAction(null)).toBe('new-submission')
     expect(submitAction(record)).toBe('resolve-pending')
-    expect(submitAction({ ...record, persisted: false })).toBe('resolve-pending')
-    expect(submitAction({ kind: 'orphaned', idempotencyKey: KEY, customerId: null })).toBe('check-orphan')
+    expect(submitAction({ kind: 'record', submission: RECORD, source: 'legacy', persisted: false })).toBe('resolve-pending')
+    expect(submitAction({ kind: 'orphaned', idempotencyKey: KEY, customerId: CUSTOMER, source: 'scoped' })).toBe('check-orphan')
   })
 })
 
-describe('the protocol across reloads', () => {
-  /** One page load: read this tab's storage, resolve what is pending, persist the outcome. */
-  async function pageLoad(storage: RecoveryStorage, api: SubmissionApi) {
-    const read = readPendingSubmission(storage)
-    if (read.kind !== 'record') throw new Error(`expected a pending record, got ${read.kind}`)
-    expect(submitAction({ kind: 'record', record: read.record, persisted: true })).toBe('resolve-pending')
-    const resolution = await resolvePendingSubmission(read.record, api, signal(), { lookupFirst: true })
-    persistResolution(resolution, storage)
-    return resolution
-  }
-
-  it('reload → lookup 404 → same-key POST → adopted, recovery written, pending removed', async () => {
-    const { storage, items, log } = stubStorage()
-    expect(writePendingSubmission(RECORD, storage)).toBe(true) // written before the original POST
-    const api = scriptedApi([notFound()], [serviceRequest()])
-
-    expect(await pageLoad(storage, api)).toMatchObject({ kind: 'adopted', via: 'retried' })
-    expect(api.create).toHaveBeenCalledWith(SENT, KEY, expect.anything())
-    expect(log.slice(-2)).toEqual([`set ${RECOVERY_KEY}`, `remove ${PENDING_SUBMISSION_KEY}`])
-    expect(items.has(PENDING_SUBMISSION_KEY)).toBe(false)
-  })
-
-  it('repeated ambiguous failures keep the same key and payload — no fresh key', async () => {
-    const { storage, items } = stubStorage()
-    writePendingSubmission(RECORD, storage)
-    const stored = items.get(PENDING_SUBMISSION_KEY)
-    const api = scriptedApi(
-      [notFound(), offline(), notFound(), notFound(), serviceRequest()],
-      [serverError(), new MarketplaceApiError('x', 502, null), offline()],
-    )
-
-    for (let attempt = 0; attempt < 4; attempt++) {
-      expect(await pageLoad(storage, api)).toMatchObject({ kind: 'unresolved', reason: 'ambiguous' })
-      expect(items.get(PENDING_SUBMISSION_KEY)).toBe(stored) // byte-identical
-      expect(items.has(RECOVERY_KEY)).toBe(false)
-    }
-    // Every POST carried the one key and the one stored payload.
-    expect(api.create).toHaveBeenCalledTimes(3)
-    for (const [input, key] of api.create.mock.calls) {
-      expect(input).toEqual(SENT)
-      expect(key).toBe(KEY)
-    }
-
-    // The original finally committed; the next load finds it by key.
-    expect(await pageLoad(storage, api)).toMatchObject({ kind: 'adopted', via: 'lookup' })
-    expect(api.create).toHaveBeenCalledTimes(3)
-    expect(items.has(PENDING_SUBMISSION_KEY)).toBe(false)
-  })
-
-  it('a description that is not valid Unicode text ends in a definite rejection, not a permanently ambiguous retry', async () => {
-    // An unpaired surrogate: the backend now rejects it in validation (400
-    // invalid_field, nothing written) instead of failing the insert with a 500.
-    const record: PendingSubmission = { ...RECORD, request: { ...RECORD.request, description: 'Kitchen tap \ud800 is leaking' } }
-    const { storage, items } = stubStorage()
-    expect(writePendingSubmission(record, storage)).toBe(true)
-    const error = new MarketplaceApiError('description contains characters that are not valid Unicode text', 400, 'invalid_field')
-    const api = scriptedApi([notFound()], [error])
-
-    const read = readPendingSubmission(storage)
-    if (read.kind !== 'record') throw new Error(`expected a pending record, got ${read.kind}`)
-    const resolution = await resolvePendingSubmission(read.record, api, signal(), { lookupFirst: true })
-    persistResolution(resolution, storage)
-
-    expect(resolution).toEqual({ kind: 'rejected', error })
-    expect(api.create).toHaveBeenCalledTimes(1)
-    expect(api.create.mock.calls[0][1]).toBe(KEY)
-    expect(items.has(PENDING_SUBMISSION_KEY)).toBe(false)
-    expect(submitAction(null)).toBe('new-submission') // the tab is no longer blocked
-  })
-
-  it('a form edit while unresolved does not change what is sent', async () => {
-    // The form now says something else; the pending record is what goes out.
-    const edited = { ...SENT, description: 'Bathroom tap is leaking', budget: 900 }
-    const { storage } = stubStorage()
-    writePendingSubmission(RECORD, storage)
-    const api = scriptedApi([notFound()], [serviceRequest()])
-    await pageLoad(storage, api)
-    expect(api.create.mock.calls[0][0]).toEqual(SENT)
-    expect(api.create.mock.calls[0][0]).not.toEqual(edited)
-  })
-
-  it('a malformed record with a usable key blocks new submissions and survives a 404', async () => {
-    const raw = JSON.stringify({ ...RECORD, request: { description: '' } })
-    const { storage, items } = stubStorage({ [PENDING_SUBMISSION_KEY]: raw })
-    const read = readPendingSubmission(storage)
-    expect(read).toEqual({ kind: 'orphaned', idempotencyKey: KEY, customerId: CUSTOMER })
-    if (read.kind !== 'orphaned') return
-    const pending: PendingState = { kind: 'orphaned', idempotencyKey: read.idempotencyKey, customerId: read.customerId }
-    expect(submitAction(pending)).toBe('check-orphan')
-
-    const api = scriptedApi([notFound(), serviceRequest()], [])
-    const first = await resolveOrphanedSubmission(pending, api, signal())
-    persistResolution(first, storage)
-    expect(first).toMatchObject({ kind: 'unresolved', reason: 'orphaned' })
-    expect(items.get(PENDING_SUBMISSION_KEY)).toBe(raw) // not silently cleared
-    expect(submitAction(pending)).toBe('check-orphan') // still blocked
-
-    // The delayed original arrives; checking again adopts it.
-    const second = await resolveOrphanedSubmission(pending, api, signal())
-    persistResolution(second, storage)
-    expect(second).toMatchObject({ kind: 'adopted' })
-    expect(items.has(PENDING_SUBMISSION_KEY)).toBe(false)
-    expect(api.create).not.toHaveBeenCalled()
+describe('classifyLookupFailure — only the backend’s own 404 may lead to a POST', () => {
+  it('reads each answer', () => {
+    expect(classifyLookupFailure(notFound())).toBe('missing')
+    expect(classifyLookupFailure(new MarketplaceApiError('x', 404, 'not_found'))).toBe('failed')
+    expect(classifyLookupFailure(new MarketplaceApiError('x', 404, null))).toBe('failed')
+    expect(classifyLookupFailure(forbidden())).toBe('denied')
+    expect(classifyLookupFailure(new MarketplaceApiError('x', 403, null))).toBe('denied')
+    expect(classifyLookupFailure(offline())).toBe('failed')
+    expect(classifyLookupFailure(serverError())).toBe('failed')
+    expect(classifyLookupFailure(new Error('x'))).toBe('failed')
   })
 })

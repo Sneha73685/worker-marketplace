@@ -1,26 +1,15 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import type { FormEvent, KeyboardEvent } from 'react'
-import { Link } from 'react-router-dom'
+import type { KeyboardEvent } from 'react'
 import { EmptyState, ErrorState, LoadingState } from '../ui/StateViews'
-import {
-  acceptServiceRequest,
-  completeServiceRequest,
-  declineServiceRequest,
-  getServiceRequest,
-  getWorkerInbox,
-  listDemoWorkers,
-  MarketplaceApiError,
-} from '../lib/api'
+import { MarketplaceApiError } from '../lib/api'
 import { categoryLabel, zoneName } from '../lib/derive'
 import { dateTime, rupees } from '../lib/format'
-import type { Category, MarketplaceServiceRequest, PublicWorkerProfile, ServiceRequestStatus, Zone } from '../lib/types'
+import type { Category, MarketplaceServiceRequest, ServiceRequestStatus, Zone } from '../lib/types'
 import { useReference } from '../stages/shared/useReference'
-import { MARKETPLACE } from '../app/stages'
 import { STATUS_LABEL, URGENCY_OPTIONS } from './labels'
+import { bindWorkerActions } from './workerInbox'
+import type { WorkerAccount } from './workerInbox'
 import styles from './Marketplace.module.css'
-
-/** Marketplace worker IDs are UUIDs (marketplace/db.py). */
-const WORKER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** The statuses the backend's inbox query returns (db.WORKER_INBOX_STATUSES). */
 const INBOX_STATUSES: readonly ServiceRequestStatus[] = ['REQUESTED', 'ACCEPTED']
@@ -48,13 +37,12 @@ const CONFIRM: Record<ConfirmedAction, { question: string; detail: string; confi
 }
 
 const ACTION = {
-  accept: { call: acceptServiceRequest, label: 'Accept', pending: 'Accepting…', verb: 'accepted' },
-  decline: { call: declineServiceRequest, label: 'Decline', pending: 'Declining…', verb: 'declined' },
-  complete: { call: completeServiceRequest, label: 'Mark as completed', pending: 'Completing…', verb: 'completed' },
+  accept: { label: 'Accept', pending: 'Accepting…', verb: 'accepted' },
+  decline: { label: 'Decline', pending: 'Declining…', verb: 'declined' },
+  complete: { label: 'Mark as completed', pending: 'Completing…', verb: 'completed' },
 } as const
 
 type InboxState =
-  | { status: 'idle' }
   | { status: 'loading' }
   | { status: 'ready'; requests: MarketplaceServiceRequest[] }
   | { status: 'error'; message: string; notFound: boolean; offline: boolean }
@@ -84,17 +72,18 @@ function successText(action: Action, request: MarketplaceServiceRequest): string
  * the backend allows them from; the page shows a change only once the
  * backend returns the updated request.
  *
- * TEMPORARY, UNAUTHENTICATED: there is no worker sign-in. The worker is
- * chosen by typing their worker ID, which is kept in component state only
- * (never in the URL), and nothing verifies that the person typing it is
- * that worker.
+ * It is the signed-in worker's own inbox (`account`, from RequireRole):
+ * every call carries the session's worker profile ID (workerInbox.ts),
+ * never one typed, stored or picked. The page is keyed by account, so
+ * nothing carries over from one account to the next.
+ *
+ * Binding the page to the signed-in worker is not authorization: the
+ * backend does not yet check that the caller is the worker it names.
  */
-export function WorkerInboxView() {
+export function WorkerInboxView({ account }: { account: WorkerAccount }) {
   const { zones, categories } = useReference()
-  const [idInput, setIdInput] = useState('')
-  const [idError, setIdError] = useState<string | null>(null)
-  const [workerId, setWorkerId] = useState<string | null>(null)
-  const [inbox, setInbox] = useState<InboxState>({ status: 'idle' })
+  const [actions] = useState(() => bindWorkerActions(account))
+  const [inbox, setInbox] = useState<InboxState>({ status: 'loading' })
   const [refreshing, setRefreshing] = useState(false)
   const [acting, setActing] = useState<{ requestId: string; action: Action } | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
@@ -106,9 +95,15 @@ export function WorkerInboxView() {
   const controllerRef = useRef<AbortController | null>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const focusHeading = useRef(false)
-  const ids = { workerId: useId(), hint: useId(), error: useId() }
 
   useEffect(() => () => controllerRef.current?.abort(), [])
+
+  // Open the signed-in worker's inbox. Focus stays where it is on first
+  // load (the shell's skip link), as on any page.
+  useEffect(() => {
+    void load({ keepList: false, focus: false })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // After an action or a newly opened inbox, move focus to the inbox
   // heading (the acted-on buttons may have just disappeared).
@@ -126,15 +121,15 @@ export function WorkerInboxView() {
     return controller.signal
   }
 
-  async function load(id: string, { keepList }: { keepList: boolean }) {
+  async function load({ keepList, focus }: { keepList: boolean; focus: boolean }) {
     const signal = begin()
     setConfirming(null)
     if (keepList) setRefreshing(true)
     else setInbox({ status: 'loading' })
     try {
-      const result = await getWorkerInbox(id, signal)
+      const result = await actions.loadInbox(signal)
       setInbox({ status: 'ready', requests: result.serviceRequests })
-      if (!keepList) focusHeading.current = true
+      if (focus) focusHeading.current = true
       setAnnouncement(
         result.count === 0 ? 'Your inbox is empty.' : `${result.count} ${result.count === 1 ? 'request' : 'requests'} in your inbox.`,
       )
@@ -153,33 +148,14 @@ export function WorkerInboxView() {
     }
   }
 
-  function openInbox(event: FormEvent) {
-    event.preventDefault()
-    const id = idInput.trim()
-    if (!WORKER_ID_PATTERN.test(id)) {
-      setIdError('Enter a worker ID like 3f2b8c1e-4a5d-4e6f-9a7b-1c2d3e4f5a6b (32 letters and digits with hyphens).')
-      document.getElementById(ids.workerId)?.focus()
-      return
-    }
-    openFor(id)
-  }
-
-  function openFor(id: string) {
-    setIdInput(id)
-    setIdError(null)
-    setFeedback(null)
-    setWorkerId(id)
-    void load(id, { keepList: false })
-  }
-
   /** Re-read the inbox and the acted-on request after a refused action, and
    * say what state the request is actually in now. */
-  async function explainConflict(request: MarketplaceServiceRequest, action: Action, signal: AbortSignal, id: string) {
+  async function explainConflict(request: MarketplaceServiceRequest, action: Action, signal: AbortSignal) {
     let text = `This request can’t be ${ACTION[action].verb} any more.`
     try {
-      const current = await getServiceRequest(request.id, signal)
+      const current = await actions.getRequest(request.id, signal)
       text =
-        current.requestedWorkerId !== id
+        current.requestedWorkerId !== actions.workerId
           ? `This request is no longer assigned to you (its status is now “${STATUS_LABEL[current.status]}”).`
           : `This request is now “${STATUS_LABEL[current.status]}”, so it can’t be ${ACTION[action].verb}.`
     } catch (error) {
@@ -187,7 +163,7 @@ export function WorkerInboxView() {
       if (error instanceof MarketplaceApiError && error.code === 'service_request_not_found') text = 'This request no longer exists.'
     }
     try {
-      const fresh = await getWorkerInbox(id, signal)
+      const fresh = await actions.loadInbox(signal)
       setInbox({ status: 'ready', requests: fresh.serviceRequests })
       text += ' Your inbox has been updated.'
     } catch {
@@ -198,7 +174,7 @@ export function WorkerInboxView() {
   }
 
   async function act(request: MarketplaceServiceRequest, action: Action) {
-    if (!workerId || actingRef.current) return
+    if (actingRef.current) return
     if (action !== 'accept') {
       // Only an open, still-valid confirmation for this exact request may submit.
       const current = inbox.status === 'ready' ? inbox.requests.find((r) => r.id === request.id) : undefined
@@ -210,13 +186,12 @@ export function WorkerInboxView() {
       setConfirming(null)
     }
     actingRef.current = true
-    const id = workerId
     const signal = begin()
     setActing({ requestId: request.id, action })
     setFeedback(null)
     setAnnouncement(`${ACTION[action].pending.replace('…', '')} request…`)
     try {
-      const updated = await ACTION[action].call(request.id, id, signal)
+      const updated = await actions.act(action, request.id, signal)
       // Apply the server's record the way the backend inbox would: keep it
       // while REQUESTED/ACCEPTED, drop it otherwise (declined → OPEN,
       // completed → COMPLETED).
@@ -240,7 +215,7 @@ export function WorkerInboxView() {
       const api = error instanceof MarketplaceApiError ? error : null
       if (api && (api.status === 409 || api.code === 'service_request_not_found')) {
         focusHeading.current = true
-        await explainConflict(request, action, signal, id)
+        await explainConflict(request, action, signal)
       } else {
         setFeedback({ kind: 'error', text: `Couldn’t ${ACTION[action].label.toLowerCase()} “${shortText(request.description)}”: ${errorMessage(error)}` })
       }
@@ -268,199 +243,62 @@ export function WorkerInboxView() {
         <header className={styles.hero}>
           <div className={styles.heroTop}>
             <span className={styles.demoBadge}>Development preview</span>
-            <Link to={MARKETPLACE.path} className={styles.workbenchLink}>
-              <span aria-hidden="true">← </span>Customer marketplace
-            </Link>
           </div>
           <h1 className={styles.title}>Worker inbox</h1>
           <p className={styles.lede}>Requests customers have sent you, and the jobs you’ve accepted.</p>
         </header>
 
-        {import.meta.env.DEV ? (
-          <DemoWorkerPicker zones={zones} categories={categories} selectedId={workerId} disabled={busy} onSelect={openFor} />
-        ) : null}
-
-        <form className={styles.requestForm} onSubmit={openInbox} noValidate aria-label="Open a worker inbox">
-          <div className={styles.field}>
-            <label htmlFor={ids.workerId} className={styles.label}>
-              Worker ID
-            </label>
-            <div className={styles.inlineForm}>
-              <input
-                id={ids.workerId}
-                className={styles.input}
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                value={idInput}
-                onChange={(e) => {
-                  setIdInput(e.target.value)
-                  if (idError) setIdError(null)
-                }}
-                aria-invalid={idError ? true : undefined}
-                aria-describedby={idError ? `${ids.error} ${ids.hint}` : ids.hint}
-                required
-              />
-              <button type="submit" className={styles.submit} disabled={busy}>
-                Open inbox
-              </button>
-            </div>
-            {idError ? (
-              <p className={styles.fieldError} id={ids.error}>
-                {idError}
-              </p>
-            ) : null}
-            <p className={styles.fieldHint} id={ids.hint}>
-              Temporary: there’s no worker sign-in yet, so the inbox is opened with the worker ID returned when the worker profile was created. It isn’t
-              verified — anyone with an ID can open that inbox. The ID isn’t saved or put in the page address.
-            </p>
-          </div>
-        </form>
-
         <p className="visually-hidden" role="status" aria-live="polite">
           {announcement}
         </p>
 
-        {workerId && inbox.status !== 'idle' ? (
-          <section className={styles.results} aria-labelledby="wi-heading">
-            <div className={styles.resultsHead}>
-              <h2 className={styles.resultsTitle} id="wi-heading" ref={headingRef} tabIndex={-1}>
-                Your requests
-              </h2>
-              <p className={styles.resultsSub}>
-                Worker <span className="num">{workerId.slice(0, 8)}…</span>
-              </p>
+        <section className={styles.results} aria-labelledby="wi-heading">
+          <div className={styles.resultsHead}>
+            <h2 className={styles.resultsTitle} id="wi-heading" ref={headingRef} tabIndex={-1}>
+              Your requests
+            </h2>
+            <p className={styles.resultsSub}>Signed in as {account.profile.name}</p>
+          </div>
+
+          {feedback ? (
+            <p className={feedback.kind === 'error' ? styles.cardError : styles.statusPanel} role={feedback.kind === 'error' ? 'alert' : undefined}>
+              {feedback.text}
+            </p>
+          ) : null}
+
+          <InboxBody
+            inbox={inbox}
+            zones={zones}
+            categories={categories}
+            acting={acting}
+            busy={busy}
+            onAct={act}
+            confirming={confirming}
+            onOpenConfirm={openConfirm}
+            onCloseConfirm={() => setConfirming(null)}
+            onRetry={() => void load({ keepList: false, focus: true })}
+          />
+
+          {inbox.status === 'ready' ? (
+            <div className={styles.resultsActions}>
+              <button
+                type="button"
+                className={styles.secondaryButton}
+                onClick={() => {
+                  setFeedback(null)
+                  void load({ keepList: true, focus: false })
+                }}
+                disabled={busy}
+                aria-busy={refreshing}
+              >
+                {refreshing ? 'Refreshing…' : 'Refresh'}
+              </button>
+              <span className={styles.poolNote}>Only requests waiting for you and jobs you’ve accepted are shown.</span>
             </div>
-
-            {feedback ? (
-              <p className={feedback.kind === 'error' ? styles.cardError : styles.statusPanel} role={feedback.kind === 'error' ? 'alert' : undefined}>
-                {feedback.text}
-              </p>
-            ) : null}
-
-            <InboxBody
-              inbox={inbox}
-              zones={zones}
-              categories={categories}
-              acting={acting}
-              busy={busy}
-              onAct={act}
-              confirming={confirming}
-              onOpenConfirm={openConfirm}
-              onCloseConfirm={() => setConfirming(null)}
-              onRetry={() => void load(workerId, { keepList: false })}
-            />
-
-            {inbox.status === 'ready' ? (
-              <div className={styles.resultsActions}>
-                <button
-                  type="button"
-                  className={styles.secondaryButton}
-                  onClick={() => {
-                    setFeedback(null)
-                    void load(workerId, { keepList: true })
-                  }}
-                  disabled={busy}
-                  aria-busy={refreshing}
-                >
-                  {refreshing ? 'Refreshing…' : 'Refresh'}
-                </button>
-                <span className={styles.poolNote}>Only requests waiting for you and jobs you’ve accepted are shown.</span>
-              </div>
-            ) : null}
-          </section>
-        ) : null}
+          ) : null}
+        </section>
       </div>
     </>
-  )
-}
-
-type DemoWorkersState =
-  | { status: 'loading' }
-  | { status: 'ready'; workers: PublicWorkerProfile[] }
-  | { status: 'error'; message: string }
-
-/**
- * DEVELOPMENT ONLY (rendered under import.meta.env.DEV): the fictional
- * demo workers seeded by
- * `python -m marketplace.demo_seed --allow-demo-data`, from the backend's
- * /dev/demo-workers — so their inboxes can be opened without copying a
- * UUID. Choosing one is not signing in as them.
- */
-function DemoWorkerPicker({
-  zones,
-  categories,
-  selectedId,
-  disabled,
-  onSelect,
-}: {
-  zones: Zone[]
-  categories: Category[]
-  selectedId: string | null
-  disabled: boolean
-  onSelect: (workerId: string) => void
-}) {
-  const [state, setState] = useState<DemoWorkersState>({ status: 'loading' })
-  const ids = { select: useId(), hint: useId() }
-
-  useEffect(() => {
-    const controller = new AbortController()
-    listDemoWorkers(controller.signal).then(
-      (workers) => setState({ status: 'ready', workers }),
-      (error) => {
-        if (!controller.signal.aborted) setState({ status: 'error', message: errorMessage(error) })
-      },
-    )
-    return () => controller.abort()
-  }, [])
-
-  let body
-  if (state.status === 'loading') {
-    body = <p className={styles.fieldHint}>Loading demo workers…</p>
-  } else if (state.status === 'error') {
-    body = <p className={styles.fieldHint}>Demo workers couldn’t be loaded ({state.message}). You can still enter a worker ID below.</p>
-  } else if (state.workers.length === 0) {
-    body = (
-      <p className={styles.fieldHint}>
-        No demo workers in this database yet. From the repository root run <code>python -m marketplace.demo_seed --allow-demo-data</code>, then reload this page.
-      </p>
-    )
-  } else {
-    const selected = state.workers.some((w) => w.id === selectedId) ? selectedId! : ''
-    body = (
-      <>
-        <select
-          id={ids.select}
-          className={styles.select}
-          value={selected}
-          disabled={disabled}
-          aria-describedby={ids.hint}
-          onChange={(e) => {
-            if (e.target.value) onSelect(e.target.value)
-          }}
-        >
-          <option value="">Choose a demo worker…</option>
-          {state.workers.map((w) => (
-            <option key={w.id} value={w.id}>
-              {w.name} — {categoryLabel(categories, w.categoryId)}, {zoneName(zones, w.zoneId)}
-              {w.availability === 'unavailable' ? ' (unavailable)' : ''}
-            </option>
-          ))}
-        </select>
-        <p className={styles.fieldHint} id={ids.hint}>
-          Fictional profiles from the development seed. Choosing one opens their real inbox; it doesn’t sign you in as them.
-        </p>
-      </>
-    )
-  }
-
-  return (
-    <div className={styles.field}>
-      <label htmlFor={state.status === 'ready' && state.workers.length > 0 ? ids.select : undefined} className={styles.label}>
-        Demo worker <span className={styles.demoBadge}>Development only</span>
-      </label>
-      {body}
-    </div>
   )
 }
 
@@ -487,13 +325,12 @@ function InboxBody({
   onOpenConfirm: (request: MarketplaceServiceRequest, action: ConfirmedAction) => void
   onCloseConfirm: () => void
 }) {
-  if (inbox.status === 'idle') return null
   if (inbox.status === 'loading') return <LoadingState label="Loading your inbox…" minHeight={160} />
   if (inbox.status === 'error') {
     if (inbox.notFound) {
       return (
-        <EmptyState title="No worker has this ID.">
-          Check the worker ID and try again. Worker IDs are returned when a worker profile is created.
+        <EmptyState title="Your worker profile wasn’t found.">
+          The marketplace no longer has the worker profile for this account. Sign out and back in, or contact support.
         </EmptyState>
       )
     }

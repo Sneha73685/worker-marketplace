@@ -288,9 +288,12 @@ def test_search_again_after_an_empty_set_appends_a_new_set(client, ranker, open_
 
 def test_frontend_style_post_generates_without_cors_headers(client, ranker, open_request):
     # What frontend/src/lib/api/marketplace.ts sends through the Vite proxy:
-    # `{}` as application/json, with the browser's Origin header.
+    # `{}` as application/json, with the browser's Origin and Fetch Metadata
+    # (Sec-Fetch-Site: same-origin) headers.
     _worker(client)
-    response = client.post(_recs(open_request["id"]), json={}, headers={"Origin": "http://localhost:5173"})
+    response = client.post(
+        _recs(open_request["id"]), json={}, headers={"Origin": "http://localhost:5173", "Sec-Fetch-Site": "same-origin"},
+    )
     assert response.status_code == 201, response.get_json()
     assert len(response.get_json()["workers"]) == 1
     assert "Access-Control-Allow-Origin" not in response.headers

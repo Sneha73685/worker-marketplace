@@ -1,21 +1,32 @@
 import type { ServiceRequestUrgency } from '../lib/types'
 
 /**
- * Same-tab recovery of the customer's current service request across page
- * reloads (sessionStorage: this tab only, gone when it closes). The record
- * holds two backend IDs and nothing else — no name, phone, description,
- * worker or recommendation data; the page always restores from the
- * backend. It is development-stage convenience, not authentication: anyone
- * holding the IDs can read the request through the unauthenticated API.
- * (The pending-submission record below, for a request not yet confirmed,
- * does hold the request's own fields — see there.)
+ * This tab's stored marketplace records (sessionStorage: this tab only,
+ * gone when it closes) — the record FORMATS and their parsing. Where each
+ * record lives and who may use it is accountRecovery.ts: every record is
+ * scoped to the signed-in account that made it.
  *
- * Every storage access is guarded: when sessionStorage is unavailable
- * (blocked, private mode, quota) recovery is simply off.
+ * Two kinds:
+ *   - the current request: two backend IDs, nothing else (the page always
+ *     restores from the backend);
+ *   - a pending submission: a request sent (or about to be) whose outcome
+ *     is not known yet — its Idempotency-Key and exact payload.
+ *
+ * Version 1 records (the unsuffixed keys below) are LEGACY: written before
+ * sign-in existed, with no owner. They are only ever parsed here; nothing
+ * writes them any more (accountRecovery.ts decides whether one may be
+ * adopted). Version 2 records name their owner account and live under a
+ * per-account key.
+ *
+ * Every storage access is guarded. A storage failure is never read as an
+ * empty slot: the customer page fails closed (accountRecovery.ts).
  */
 
+/** The LEGACY (version 1, ownerless) current-request key; version 2
+ * records use `${RECOVERY_KEY}:<account id>`. */
 export const RECOVERY_KEY = 'worker-marketplace.current-request'
 
+/** A LEGACY current-request record: no owner. */
 export interface RecoveryRecord {
   version: 1
   customerId: string
@@ -34,7 +45,7 @@ export type RecoveryStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'
 /** Marketplace IDs are UUIDs (marketplace/db.py). */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-/** Validate a stored value. Pure: no storage access. */
+/** Validate a stored LEGACY current-request record. Pure: no storage access. */
 export function parseRecoveryRecord(raw: string | null): RecoveryRead {
   if (raw === null) return { kind: 'none' }
   let value: unknown
@@ -53,7 +64,7 @@ export function parseRecoveryRecord(raw: string | null): RecoveryRead {
 }
 
 /** This tab's sessionStorage, or null if the browser refuses access. */
-function sessionStore(): RecoveryStorage | null {
+export function sessionStore(): RecoveryStorage | null {
   try {
     return window.sessionStorage
   } catch {
@@ -61,38 +72,8 @@ function sessionStore(): RecoveryStorage | null {
   }
 }
 
-/** Read the record; a malformed one is removed. Unavailable storage reads as 'none'. */
-export function readRecoveryRecord(storage: RecoveryStorage | null = sessionStore()): RecoveryRead {
-  if (!storage) return { kind: 'none' }
-  let raw: string | null
-  try {
-    raw = storage.getItem(RECOVERY_KEY)
-  } catch {
-    return { kind: 'none' }
-  }
-  const read = parseRecoveryRecord(raw)
-  if (read.kind === 'malformed') clearRecoveryRecord(storage)
-  return read
-}
-
-/** Store the current request (replacing any previous one). False if it could not be stored. */
-export function writeRecoveryRecord(ids: { customerId: string; serviceRequestId: string }, storage: RecoveryStorage | null = sessionStore()): boolean {
-  if (!storage || !UUID.test(ids.customerId) || !UUID.test(ids.serviceRequestId)) return false
-  const record: RecoveryRecord = { version: 1, customerId: ids.customerId, serviceRequestId: ids.serviceRequestId }
-  try {
-    storage.setItem(RECOVERY_KEY, JSON.stringify(record))
-    return true
-  } catch {
-    return false
-  }
-}
-
-export function clearRecoveryRecord(storage: RecoveryStorage | null = sessionStore()): void {
-  try {
-    storage?.removeItem(RECOVERY_KEY)
-  } catch {
-    // unavailable storage: nothing to clear
-  }
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID.test(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -101,7 +82,7 @@ export function clearRecoveryRecord(storage: RecoveryStorage | null = sessionSto
 // the exact payload, so every retry — in this page or after a reload — is
 // the SAME logical submission (same key, same body) and the backend creates
 // at most one request for it. It is written before the POST and removed
-// only once the outcome is known (see pendingSubmission.ts).
+// only once the outcome is known (pendingSubmission.ts, accountRecovery.ts).
 //
 // Privacy: unlike the recovery record it holds the request's own text — the
 // free-text description (which a customer may have typed an address or
@@ -111,6 +92,8 @@ export function clearRecoveryRecord(storage: RecoveryStorage | null = sessionSto
 // submission is resolved.
 // ---------------------------------------------------------------------------
 
+/** The LEGACY (version 1, ownerless) pending-submission key; version 2
+ * records use `${PENDING_SUBMISSION_KEY}:<account id>`. */
 export const PENDING_SUBMISSION_KEY = 'worker-marketplace.pending-submission'
 
 /** The request fields exactly as sent (validate() in MarketplaceView has
@@ -123,6 +106,7 @@ export interface PendingRequestPayload {
   urgency: ServiceRequestUrgency | null
 }
 
+/** A LEGACY pending submission: no owner. */
 export interface PendingSubmission {
   version: 1
   /** Lowercase canonical UUID, the request's Idempotency-Key. */
@@ -139,8 +123,6 @@ export type PendingRead =
   | { kind: 'orphaned'; idempotencyKey: string; customerId: string | null }
   /** Present but unusable, with no key to resolve. */
   | { kind: 'malformed' }
-  /** Storage could not be read. */
-  | { kind: 'unavailable' }
 
 /** crypto.randomUUID() output: lowercase, version 4. */
 const IDEMPOTENCY_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
@@ -148,15 +130,20 @@ const IDEMPOTENCY_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}
 const DESCRIPTION_MAX = 1000
 const URGENCIES: readonly ServiceRequestUrgency[] = ['flexible', 'soon', 'urgent']
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isIdempotencyKey(value: unknown): value is string {
+  return typeof value === 'string' && IDEMPOTENCY_KEY.test(value)
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function hasExactKeys(r: Record<string, unknown>, keys: string): boolean {
+export function hasExactKeys(r: Record<string, unknown>, keys: string): boolean {
   return Object.keys(r).sort().join(',') === keys
 }
 
-function parsePayload(value: unknown): PendingRequestPayload | null {
+/** A stored payload, exactly as validate() in MarketplaceView produces it; null if not. */
+export function parsePendingPayload(value: unknown): PendingRequestPayload | null {
   if (!isRecord(value) || !hasExactKeys(value, 'budget,categoryId,description,urgency,zoneId')) return null
   const { description, zoneId, categoryId, budget, urgency } = value
   if (typeof description !== 'string' || !description || description !== description.trim() || description.length > DESCRIPTION_MAX) return null
@@ -167,7 +154,7 @@ function parsePayload(value: unknown): PendingRequestPayload | null {
   return { description, zoneId, categoryId, budget, urgency: urgency as ServiceRequestUrgency | null }
 }
 
-/** Validate a stored pending submission. Pure: no storage access. */
+/** Validate a stored LEGACY pending submission. Pure: no storage access. */
 export function parsePendingSubmission(raw: string | null): PendingRead {
   if (raw === null) return { kind: 'none' }
   let value: unknown
@@ -180,47 +167,11 @@ export function parsePendingSubmission(raw: string | null): PendingRead {
   const key = typeof value.idempotencyKey === 'string' && IDEMPOTENCY_KEY.test(value.idempotencyKey) ? value.idempotencyKey : null
   const customerId = typeof value.customerId === 'string' && UUID.test(value.customerId) ? value.customerId : null
   if (key === null) return { kind: 'malformed' }
-  const request = parsePayload(value.request)
+  const request = parsePendingPayload(value.request)
   if (value.version !== 1 || !hasExactKeys(value, 'customerId,idempotencyKey,request,version') || customerId === null || request === null) {
     return { kind: 'orphaned', idempotencyKey: key, customerId }
   }
   return { kind: 'record', record: { version: 1, idempotencyKey: key, customerId, request } }
-}
-
-/** Read the pending submission. Only a record with no usable key is
- * removed; an orphaned one is kept until it is resolved. */
-export function readPendingSubmission(storage: RecoveryStorage | null = sessionStore()): PendingRead {
-  if (!storage) return { kind: 'unavailable' }
-  let raw: string | null
-  try {
-    raw = storage.getItem(PENDING_SUBMISSION_KEY)
-  } catch {
-    return { kind: 'unavailable' }
-  }
-  const read = parsePendingSubmission(raw)
-  if (read.kind === 'malformed') clearPendingSubmission(storage)
-  return read
-}
-
-/** Store the pending submission (replacing a resolved one). False — and
- * nothing written — if the record is invalid or storage refuses it. */
-export function writePendingSubmission(record: PendingSubmission, storage: RecoveryStorage | null = sessionStore()): boolean {
-  const raw = JSON.stringify(record)
-  if (!storage || parsePendingSubmission(raw).kind !== 'record') return false
-  try {
-    storage.setItem(PENDING_SUBMISSION_KEY, raw)
-    return true
-  } catch {
-    return false
-  }
-}
-
-export function clearPendingSubmission(storage: RecoveryStorage | null = sessionStore()): void {
-  try {
-    storage?.removeItem(PENDING_SUBMISSION_KEY)
-  } catch {
-    // unavailable storage: nothing to clear
-  }
 }
 
 /** A new Idempotency-Key. crypto.randomUUID needs a secure context
