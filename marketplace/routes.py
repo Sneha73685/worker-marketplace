@@ -22,9 +22,17 @@ exist (404); an action on a request not assigned to the signed-in worker is
 404 service_request_not_found, before its status is looked at. Their
 responses are never cached. POST /workers is development-only.
 
+Abuse controls (docs/marketplace.md, "Abuse controls"): sign-in and signup
+attempt limits and bounded password hashing (process-local), durable
+per-customer quotas counted from the database (open and daily requests,
+recommendation runs; live sessions in marketplace/auth.py), and a
+process-local daily worker-request count and decline cooldown -- all in
+marketplace/security.py or below. demo/app.py adds the app-wide Host and
+loopback checks, security headers and the catch-all error log.
+
 None of this makes the marketplace safe to deploy: it stays loopback-only
-until TLS/proxy hardening, rate limits and the other deployment controls
-in docs/marketplace.md exist.
+until TLS/proxy hardening, a shared limiter and the other deployment
+controls in docs/marketplace.md exist.
 
     POST  /api/marketplace/auth/signup                              create an account + its profile, sign in
     POST  /api/marketplace/auth/login                               sign in (generic 401 on any failure)
@@ -35,15 +43,15 @@ in docs/marketplace.md exist.
                                                                     (404 unless MARKETPLACE_DEV_ENDPOINTS=1)
 [W] GET   /api/marketplace/workers/<worker_id>                      the signed-in worker's own profile
 [W] PATCH /api/marketplace/workers/<worker_id>                      update the signed-in worker's own profile
-    POST  /api/marketplace/customers                                LEGACY: create an account-less customer profile
-                                                                    (no session can ever act for it)
+    POST  /api/marketplace/customers                                DEVELOPMENT: an account-less customer profile
+                                                                    (404 unless MARKETPLACE_DEV_ENDPOINTS=1; never cached)
 [C] GET   /api/marketplace/customers/<customer_id>                  the signed-in customer's own profile
 [C] GET   /api/marketplace/customers/<customer_id>/service-requests the signed-in customer's own requests
 [C] POST  /api/marketplace/service-requests                         create an OPEN request (optionally idempotent)
 [C] GET   /api/marketplace/service-request-by-key                   own request created under an Idempotency-Key
 [C] GET   /api/marketplace/service-requests/<request_id>            read one own request
 [C] PATCH /api/marketplace/service-requests/<request_id>            edit an own OPEN request
-[C] POST  /api/marketplace/service-requests/<request_id>/cancel     OPEN -> CANCELLED
+[C] POST  /api/marketplace/service-requests/<request_id>/cancel     OPEN | REQUESTED | ACCEPTED -> CANCELLED
 [C] POST  /api/marketplace/service-requests/<request_id>/recommendations  rank real workers (new set)
 [C] GET   /api/marketplace/service-requests/<request_id>/recommendations  latest stored set
 [C] POST  /api/marketplace/service-requests/<request_id>/request-worker   customer: OPEN -> REQUESTED
@@ -70,17 +78,18 @@ simulator tasks, interactions, exposure, ground truth or experiment data.
 import os
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from functools import wraps
 
 from flask import Blueprint, current_app, g, jsonify, request, url_for
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from marketplace import auth, db, demo_seed, lifecycle
+from marketplace import auth, db, demo_seed, lifecycle, security
 from marketplace.recommender import FEATURE_SET, RecommenderContext, request_snapshot
 from marketplace.validation import (
-    ValidationError, normalize_login_phone, require_role, validate_customer, validate_worker,
+    ValidationError, canonical_login_phone, normalize_login_phone, require_role, validate_customer, validate_password,
+    validate_worker,
 )
 
 marketplace_bp = Blueprint("marketplace", __name__, url_prefix="/api/marketplace")
@@ -115,6 +124,18 @@ HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
 # The largest request body any marketplace route reads; bigger ones are 413.
 MAX_REQUEST_BYTES = 16 * 1024
+# The deepest object/array nesting a body may have (the top-level object is
+# 1; a worker's `skills` list is 2). Deeper bodies are 400 malformed_request
+# before anything walks them.
+MAX_JSON_DEPTH = 4
+
+# Durable per-customer quotas, counted from the database (docs/marketplace.md,
+# "Abuse controls"). "Per day" is a rolling 24 hours.
+QUOTA_WINDOW = timedelta(days=1)
+MAX_OPEN_SERVICE_REQUESTS = 10
+MAX_SERVICE_REQUESTS_PER_DAY = 30
+RECOMMENDATION_COOLDOWN = timedelta(seconds=30)
+MAX_RECOMMENDATIONS_PER_DAY = 100
 
 # The sign-in session cookie: the raw token, HttpOnly, SameSite=Strict,
 # Path=/, Max-Age = the session's absolute lifetime, and Secure only when
@@ -188,11 +209,12 @@ def install_recommender(app, *, ranker=None, fitted_price_state=None, detour_fac
 
 
 class ApiError(Exception):
-    """A client error with its HTTP status, error code and message."""
+    """A client error with its HTTP status, error code and message, and
+    optionally the seconds a client should wait (a Retry-After header)."""
 
-    def __init__(self, status: int, error: str, message: str):
+    def __init__(self, status: int, error: str, message: str, *, retry_after: int | None = None):
         super().__init__(message)
-        self.status, self.error, self.message = status, error, message
+        self.status, self.error, self.message, self.retry_after = status, error, message, retry_after
 
 
 @marketplace_bp.before_request
@@ -219,6 +241,7 @@ def _check_fetch_metadata():
         return None
     if site in ALLOWED_FETCH_SITES:
         return None
+    security.log_security_event("cross_origin_request_refused", status=403)
     response = jsonify({
         "error": "cross_origin_request",
         "message": "this request must come from the marketplace's own pages",
@@ -236,7 +259,19 @@ def _handle_request_too_large(_exc: RequestEntityTooLarge):
 
 @marketplace_bp.errorhandler(ApiError)
 def _handle_api_error(exc: ApiError):
-    return jsonify({"error": exc.error, "message": exc.message}), exc.status
+    response = jsonify({"error": exc.error, "message": exc.message})
+    if exc.retry_after is not None:
+        response.headers["Retry-After"] = str(exc.retry_after)
+    return response, exc.status
+
+
+@marketplace_bp.errorhandler(security.HashCapacityExceeded)
+def _handle_hash_capacity(_exc: security.HashCapacityExceeded):
+    # Every password-hashing slot stayed busy: refuse rather than queue.
+    security.log_security_event("password_hash_capacity_exhausted", status=503)
+    response = jsonify({"error": "server_busy", "message": "the server is busy; please try again shortly"})
+    response.headers["Retry-After"] = str(security.HASH_BUSY_RETRY_AFTER_SECONDS)
+    return response, 503
 
 
 @marketplace_bp.errorhandler(ValidationError)
@@ -260,8 +295,10 @@ def _handle_invalid_transition(exc: lifecycle.InvalidTransition):
 
 
 @marketplace_bp.errorhandler(sqlite3.Error)
-def _handle_database_error(_exc: sqlite3.Error):
-    # Never echo SQLite's own message (table/column names, constraint text).
+def _handle_database_error(exc: sqlite3.Error):
+    # Never echo SQLite's own message (table/column names, constraint text)
+    # -- to the client or the log; the log gets its class and stack frames.
+    security.log_unexpected_exception(exc, category="database_error")
     return jsonify({"error": "internal_error", "message": "an unexpected server error occurred"}), 500
 
 
@@ -286,9 +323,14 @@ def _only(rule: str, allowed: tuple) -> None:
 
 
 def _json_object() -> dict:
-    body = request.get_json(silent=True)
+    try:
+        body = request.get_json(silent=True)
+    except RecursionError:  # nesting beyond the JSON decoder's own limit
+        body = None
     if not isinstance(body, dict):
         raise ApiError(400, "malformed_request", "request body must be a JSON object")
+    if security.nesting_exceeds(body, MAX_JSON_DEPTH):
+        raise ApiError(400, "malformed_request", f"request body nests objects or arrays more than {MAX_JSON_DEPTH} deep")
     return body
 
 
@@ -400,6 +442,87 @@ def _idempotency_key(*, required: bool) -> str | None:
     if key is None or key != raw.lower():
         raise ApiError(400, "invalid_idempotency_key", f"the {IDEMPOTENCY_HEADER} header must be a UUID")
     return key
+
+
+def _is_random_uuid(key: str) -> bool:
+    """A version-4, RFC 4122-variant UUID (what crypto.randomUUID makes).
+    Only these may create a request; any other UUID -- the nil UUID, a
+    time-based v1 -- may only replay a request already committed under it."""
+    parsed = uuid.UUID(key)
+    return parsed.version == 4 and parsed.variant == uuid.RFC_4122
+
+
+def _check_scalar_fields(body: dict) -> None:
+    """Every create-body value is a JSON scalar (string, number, boolean or
+    null) -- checked before the body is fingerprinted, so nothing nested is
+    ever walked. No legitimate body was ever committed otherwise: each
+    field's own rules need a scalar."""
+    for field, value in body.items():
+        if value is not None and not isinstance(value, (str, int, float, bool)):
+            raise ValidationError(f"{field} must be a string, number, boolean or null")
+
+
+def _utc_now() -> datetime:
+    """The clock request and recommendation timestamps are stored with
+    (db._now, the recommender's as_of) -- so quota windows compare like with
+    like. Session times keep using auth.utc_now."""
+    return datetime.now(timezone.utc)
+
+
+def _seconds_until(moment: datetime, now: datetime) -> int:
+    """Whole seconds (at least 1) from `now` until `moment`."""
+    return max(1, int((moment - now).total_seconds() + 0.999))
+
+
+def _quota_exceeded(status: int, error: str, message: str, *, limit: str, retry_after: int | None) -> ApiError:
+    security.log_security_event("quota_exceeded", limit=limit, status=status, retry_after=retry_after)
+    return ApiError(status, error, message, retry_after=retry_after)
+
+
+def _check_service_request_quotas(conn, customer_id: str, now: datetime) -> None:
+    """At most MAX_OPEN_SERVICE_REQUESTS OPEN requests, and at most
+    MAX_SERVICE_REQUESTS_PER_DAY created in the last 24 hours, per customer
+    -- counted from the database, under the caller's write lock."""
+    if db.count_open_service_requests(conn, customer_id) >= MAX_OPEN_SERVICE_REQUESTS:
+        raise _quota_exceeded(
+            409, "too_many_open_requests",
+            f"you already have {MAX_OPEN_SERVICE_REQUESTS} open requests; cancel one or wait for a worker first",
+            limit="open_service_requests", retry_after=None,
+        )
+    count, oldest = db.service_requests_created_since(conn, customer_id, now - QUOTA_WINDOW)
+    if count >= MAX_SERVICE_REQUESTS_PER_DAY:
+        # The window frees up when enough of its oldest requests leave it;
+        # MIN(created_at) bounds that from below.
+        retry_after = _seconds_until(datetime.fromisoformat(oldest) + QUOTA_WINDOW, now)
+        raise _quota_exceeded(
+            429, "daily_request_limit",
+            f"at most {MAX_SERVICE_REQUESTS_PER_DAY} requests can be created in 24 hours",
+            limit="service_requests_per_day", retry_after=retry_after,
+        )
+
+
+def _check_recommendation_quotas(conn, request_id: str, customer_id: str, now: datetime) -> None:
+    """At most one recommendation run per request per RECOMMENDATION_COOLDOWN,
+    and MAX_RECOMMENDATIONS_PER_DAY per customer in the last 24 hours --
+    counted from the stored recommendation sets."""
+    latest = db.latest_recommendation_generated_at(conn, request_id)
+    if latest is not None:
+        ready_at = datetime.fromisoformat(latest) + RECOMMENDATION_COOLDOWN
+        if ready_at > now:
+            raise _quota_exceeded(
+                429, "recommendation_cooldown",
+                f"recommendations for one request can be generated at most once every "
+                f"{int(RECOMMENDATION_COOLDOWN.total_seconds())} seconds",
+                limit="recommendation_cooldown", retry_after=_seconds_until(ready_at, now),
+            )
+    count, oldest = db.recommendation_sets_since(conn, customer_id, now - QUOTA_WINDOW)
+    if count >= MAX_RECOMMENDATIONS_PER_DAY:
+        raise _quota_exceeded(
+            429, "daily_recommendation_limit",
+            f"at most {MAX_RECOMMENDATIONS_PER_DAY} recommendation searches can be run in 24 hours",
+            limit="recommendations_per_day",
+            retry_after=_seconds_until(datetime.fromisoformat(oldest) + QUOTA_WINDOW, now),
+        )
 
 
 def _check_new_service_request_fields(body: dict) -> None:
@@ -588,6 +711,10 @@ def update_worker(worker_id: str):
 
 @marketplace_bp.post("/customers")
 def create_customer():
+    """DEVELOPMENT ONLY (404 unless MARKETPLACE_DEV_ENDPOINTS=1): an
+    account-less customer profile, which no session can act for. Real
+    customers sign up (POST /auth/signup). Never cached."""
+    _require_dev_endpoints()
     body = _json_object()
     _reject_unknown_fields(body, CUSTOMER_REQUIRED, CUSTOMER_READ_ONLY)
     _require_fields(body, CUSTOMER_REQUIRED)
@@ -642,24 +769,31 @@ def create_service_request():
                                     -> 403 customer_mismatch (no database
                                        access: whether that customer
                                        exists is never looked up)
-      4. BEGIN IMMEDIATE, look the key up (under the write lock):
+      4. every body value is a JSON scalar
+                                    -> 400 invalid_field (before the body is
+                                       fingerprinted; header present only)
+      5. BEGIN IMMEDIATE, look the key up (under the write lock):
          - found, another customer's request
                                     -> 409 idempotency_key_reused (checked
            before the fingerprint, and the same answer as a different
            body: nothing of that request is replayed or revealed)
          - found, same fingerprint  -> 200, the request as it is now
            (Idempotent-Replayed: true; nothing is re-validated, so a
-           committed key replays even if validation rules change)
+           committed key replays even if validation rules change -- and
+           even if it is not a version-4 UUID)
          - found, other fingerprint -> 409 idempotency_key_reused
-      5. key not found: permitted and required fields (400 unknown_field /
-         read_only_field / missing_fields), field values (400 invalid_field)
-      6. insert the request and its idempotency row, commit -> 201
+      6. key not found: it must be a version-4 UUID (400
+         invalid_idempotency_key); permitted and required fields (400
+         unknown_field / read_only_field / missing_fields), field values
+         (400 invalid_field); the customer's quotas (409
+         too_many_open_requests, 429 daily_request_limit)
+      7. insert the request and its idempotency row, commit -> 201
 
-    Steps 0-3 say nothing about whether the key is in use. A 400 from step
-    5 means the key had no request while this POST held the lock and
-    nothing was written; those checks are deterministic, so any other POST
-    with the same key and body is rejected the same way. Without the header
-    the create is not idempotent; steps 0, 2, 3, 5 and 6 still apply."""
+    Steps 0-4 say nothing about whether the key is in use. A 400 or quota
+    refusal from step 6 means the key had no request while this POST held
+    the lock and nothing was written. Without the header the create is not
+    idempotent; steps 0, 2, 3, 6 (without the key rule) and 7 still apply,
+    also under BEGIN IMMEDIATE so the quota count cannot race."""
     customer_id = _current_customer_id()
     idempotency_key = _idempotency_key(required=False)
     body = _json_object()
@@ -668,18 +802,25 @@ def create_service_request():
     if idempotency_key is None:
         _check_new_service_request_fields(body)
         db.init_db()
-        with db.transaction() as conn:
+        with db.transaction(immediate=True) as conn:
+            _check_service_request_quotas(conn, customer_id, _utc_now())
             service_request = db.create_service_request(conn, **(body | {"customer_id": customer_id}))
         return _created(service_request, ".get_service_request", request_id=service_request["id"])
 
     # The body's customer_id is the session's (or absent), so legitimate
     # bodies fingerprint exactly as they always have.
+    _check_scalar_fields(body)
     payload_sha256 = db.service_request_fingerprint(body)
     db.init_db()
     with db.transaction(immediate=True) as conn:
         existing = db.get_idempotency_record(conn, idempotency_key)
         if existing is None:
+            if not _is_random_uuid(idempotency_key):
+                raise ApiError(
+                    400, "invalid_idempotency_key", f"a new {IDEMPOTENCY_HEADER} must be a version-4 (random) UUID",
+                )
             _check_new_service_request_fields(body)
+            _check_service_request_quotas(conn, customer_id, _utc_now())
             service_request = db.create_keyed_service_request(
                 conn, idempotency_key=idempotency_key, payload_sha256=payload_sha256,
                 **(body | {"customer_id": customer_id}),
@@ -740,6 +881,9 @@ def _never_cache_private_responses(response):
     # alike: they carry one account's private records.
     if request.endpoint in CUSTOMER_ENDPOINTS or request.endpoint in WORKER_ENDPOINTS:
         response.headers["Cache-Control"] = "no-store"
+    # The development POST /customers (and its 405s): it echoes a phone.
+    elif request.url_rule is not None and request.url_rule.rule == f"{marketplace_bp.url_prefix}/customers":
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -794,12 +938,32 @@ def _signup_profile(role: str, login_phone: str, body: dict) -> dict:
     return profile
 
 
+def _too_many_attempts(event: str, retry_after: int) -> ApiError:
+    security.log_security_event(event, status=429, retry_after=retry_after)
+    return ApiError(
+        429, "too_many_attempts", "too many attempts; please wait before trying again", retry_after=retry_after,
+    )
+
+
+def _client_address() -> str:
+    """The connecting address only: forwarded headers are never trusted
+    (and demo/app.py refuses any non-loopback client)."""
+    return request.remote_addr or ""
+
+
 @marketplace_bp.post("/auth/signup")
 def signup():
     """A new customer or worker account with its new profile, signed in.
-    Every field is validated first; the password is hashed before the write
-    lock is taken; account, profile and session are created in one
-    transaction; the cookie is set only after it commits."""
+    At most security.SIGNUPS_PER_IP attempts per client address per hour
+    (429 too_many_attempts, Retry-After; process-local). Every field is
+    validated first, a phone already registered is refused (409) without
+    hashing, the password is hashed in a bounded slot (503 server_busy when
+    none frees up) before the write lock is taken, and account, profile and
+    session are created in one transaction -- which still refuses a phone
+    registered meanwhile. The cookie is set only after it commits."""
+    retry_after = security.STATE.signup_ip.try_acquire(_client_address())
+    if retry_after:
+        raise _too_many_attempts("signup_rate_limited", retry_after)
     body = _json_object()
     _require_fields(body, ("role",))
     require_role(body["role"])
@@ -809,9 +973,15 @@ def signup():
     _require_fields(body, SIGNUP_ACCOUNT_FIELDS + db.ACCOUNT_PROFILE_REQUIRED[role])
     login_phone = normalize_login_phone(body["phone"])
     profile = _signup_profile(role, login_phone, body)
-    password_hash = auth.hash_password(body["password"])  # validated and hashed outside any transaction
+    validate_password(body["password"])  # before the phone check: invalid input costs no lookup either
 
     db.init_db()
+    with db.transaction() as conn:  # a cheap read; the 409 already says this much
+        if db.get_account_by_login_phone(conn, login_phone) is not None:
+            raise db.Conflict("phone_already_registered", "this phone number is already registered")
+    with security.hash_slot():
+        password_hash = auth.hash_password(body["password"])  # hashed outside any transaction
+
     with db.transaction(immediate=True) as conn:
         created = db.create_account_with_profile(
             conn, role=role, phone=login_phone, password_hash=password_hash, profile=profile,
@@ -834,18 +1004,64 @@ def login():
     """Sign in. An unknown phone, a wrong password and a disabled account
     all get the same 401 after the same hashing work. Signing in rotates a
     presented session: the old one is revoked in the same transaction that
-    creates the new one, so if that fails the old session is untouched."""
+    creates the new one, so if that fails the old session is untouched.
+
+    Failed sign-ins are limited per client address (process-local, 15
+    minutes): security.LOGIN_FAILURES_PER_PHONE_AND_IP for one normalized
+    phone from one address, security.LOGIN_FAILURES_PER_IP for the address
+    overall. An attempt is counted before its password is checked (so
+    concurrent guesses cannot overshoot) and uncounted if it succeeds; a
+    success also clears that phone/address pair. Over a limit: 429
+    too_many_attempts with Retry-After, before any lookup or hashing --
+    the same answer whether or not the phone is registered. The windows
+    expire, so no account is ever locked out for good, and one address's
+    failures never block the same phone from another."""
     body = _json_object()
     _reject_unknown_fields(body, LOGIN_FIELDS, ())
     _require_fields(body, LOGIN_FIELDS)
+    address = _client_address()
+    pair = (canonical_login_phone(body["phone"]), address)
+    state = security.STATE
+    retry_after = state.login_phone_ip.try_acquire(pair)
+    if retry_after:
+        raise _too_many_attempts("login_rate_limited", retry_after)
+    retry_after = state.login_ip.try_acquire(address)
+    if retry_after:
+        state.login_phone_ip.release(pair)
+        raise _too_many_attempts("login_rate_limited", retry_after)
+    try:
+        response = _login(body)
+    except ApiError as exc:
+        if exc.error == "invalid_credentials":
+            security.log_security_event("login_failed", status=401)
+        else:  # not a failed guess (e.g. no hashing slot): it does not count
+            state.login_phone_ip.release(pair)
+            state.login_ip.release(address)
+        raise
+    except BaseException:
+        state.login_phone_ip.release(pair)
+        state.login_ip.release(address)
+        raise
+    state.login_phone_ip.clear(pair)
+    state.login_ip.release(address)
+    return response
+
+
+def _login(body: dict):
     db.init_db()
     with db.transaction() as conn:
         account = db.get_account_by_login_phone(conn, body["phone"])
-    if account is None:
-        auth.verify_dummy_password(body["password"])
-        raise _invalid_credentials()
-    if not auth.verify_password(account["password_hash"], body["password"]) or account["disabled_at"] is not None:
-        raise _invalid_credentials()
+    with security.hash_slot():
+        if account is None:
+            auth.verify_dummy_password(body["password"])
+            raise _invalid_credentials()
+        if not db.is_supported_password_hash(account["password_hash"]):
+            # A corrupt or unsupported stored hash: still the same work, so
+            # the response time does not single this account out.
+            auth.verify_dummy_password(body["password"])
+            raise _invalid_credentials()
+        if not auth.verify_password(account["password_hash"], body["password"]) or account["disabled_at"] is not None:
+            raise _invalid_credentials()
 
     now = auth.utc_now()
     try:
@@ -924,14 +1140,16 @@ def update_service_request(request_id: str):
 @marketplace_bp.post("/service-requests/<request_id>/cancel")
 @require_account("customer")
 def cancel_service_request(request_id: str):
-    """The customer's cancel: OPEN -> CANCELLED through the lifecycle. A
-    request already REQUESTED or ACCEPTED is not cancellable here, even
-    though the lifecycle itself would allow it. Takes no body, or an empty
-    object."""
+    """The customer's cancel: OPEN, REQUESTED or ACCEPTED -> CANCELLED
+    through the lifecycle (409 request_not_cancellable once COMPLETED or
+    CANCELLED). A request sent to a worker who never answers -- or to one
+    who cannot sign in -- can always be cancelled. Ownership, the status
+    check and the change share one BEGIN IMMEDIATE transaction, so neither
+    can go stale in between. Takes no body, or an empty object."""
     _no_body_fields()
 
     db.init_db()
-    with db.transaction() as conn:
+    with db.transaction(immediate=True) as conn:
         _owned_service_request_or_404(conn, request_id)
         return jsonify(db.cancel_service_request(conn, request_id))
 
@@ -943,16 +1161,29 @@ def cancel_service_request(request_id: str):
 def create_recommendations(request_id: str):
     """Rank the currently available real workers for the signed-in
     customer's OPEN request and store the result as a new recommendation
-    set (top 8)."""
+    set (top 8).
+
+    At most one run per request every RECOMMENDATION_COOLDOWN and
+    MAX_RECOMMENDATIONS_PER_DAY per customer (429 recommendation_cooldown /
+    daily_recommendation_limit, Retry-After), counted from the stored sets.
+    They are checked before ranking (so a refused call costs no ranking),
+    and again -- with ownership and the OPEN status -- after taking the
+    write lock, right before the set is stored: ranking itself never holds
+    the lock, and two concurrent runs cannot both slip under a limit."""
     _no_body_fields()
 
     db.init_db()
     with db.transaction() as conn:
+        customer_id = _current_customer_id()
         service_request = _owned_service_request_or_404(conn, request_id)
         _require_open(service_request, "recommended for")
         recommender = _recommender()
-        as_of = datetime.now(timezone.utc)
+        as_of = _utc_now()
+        _check_recommendation_quotas(conn, request_id, customer_id, as_of)
         result = recommender.recommend(service_request, db.list_workers(conn, availability="available"), as_of=as_of)
+        db.begin_immediate(conn)
+        _require_open(_owned_service_request_or_404(conn, request_id), "recommended for")
+        _check_recommendation_quotas(conn, request_id, customer_id, as_of)
         recommendation_set = db.create_recommendation_set(
             conn,
             request_id=request_id,
@@ -994,20 +1225,62 @@ def request_worker(request_id: str):
     required; recommendation rank is guidance, not authorization.
     Eligibility is the recommender's own candidate filter (the ranker is not
     run). Ownership is checked before the request's status, the worker or
-    the recommender."""
+    the recommender.
+
+    After those checks, and before anything is written, the assignment is
+    refused when:
+      - the worker cannot receive requests: no account, or a disabled one
+        (409 worker_not_requestable -- the profile stays recommendable);
+      - this worker declined this request less than
+        security.DECLINE_COOLDOWN_SECONDS ago (429 worker_request_cooldown);
+      - the customer already made security.WORKER_REQUESTS_PER_CUSTOMER
+        worker requests in 24 hours (429 daily_worker_request_limit).
+    The cooldown and the daily count are process-local. Everything runs in
+    one BEGIN IMMEDIATE transaction, so a decline (which records its
+    cooldown under the same lock) cannot slip in between; a count taken for
+    an assignment that then fails is given back."""
     worker_id = _worker_id_body()
+    customer_id = _current_customer_id()
     as_of = datetime.now(timezone.utc)
+    state = security.STATE
+    counted = False
 
     def is_eligible(service_request: dict, worker: dict) -> bool:
         return _recommender().is_eligible(service_request, worker, as_of=as_of)
 
+    def check_assignment(service_request: dict, worker: dict) -> None:
+        nonlocal counted
+        if not db.worker_can_receive_requests(conn, worker["id"]):
+            raise db.Conflict("worker_not_requestable", "this worker cannot receive requests right now")
+        retry_after = state.decline_cooldowns.retry_after(service_request["id"], worker["id"])
+        if retry_after:
+            raise _quota_exceeded(
+                429, "worker_request_cooldown", "this worker declined this request recently; choose another worker",
+                limit="decline_cooldown", retry_after=retry_after,
+            )
+        retry_after = state.worker_requests.try_acquire(customer_id)
+        if retry_after:
+            raise _quota_exceeded(
+                429, "daily_worker_request_limit",
+                f"at most {security.WORKER_REQUESTS_PER_CUSTOMER} workers can be requested in 24 hours",
+                limit="worker_requests_per_day", retry_after=retry_after,
+            )
+        counted = True
+
     db.init_db()
-    with db.transaction() as conn:
-        _owned_service_request_or_404(conn, request_id)
-        return jsonify(db.request_worker(conn, request_id, worker_id, is_eligible=is_eligible))
+    try:
+        with db.transaction(immediate=True) as conn:
+            _owned_service_request_or_404(conn, request_id)
+            return jsonify(db.request_worker(
+                conn, request_id, worker_id, is_eligible=is_eligible, check_assignment=check_assignment,
+            ))
+    except BaseException:
+        if counted:
+            state.worker_requests.release(customer_id)
+        raise
 
 
-def _worker_action(request_id: str, action):
+def _worker_action(request_id: str, action, after=None):
     """One worker action on a request assigned to the signed-in worker.
 
     In order: the body's worker_id is the session's (403 worker_mismatch,
@@ -1020,13 +1293,17 @@ def _worker_action(request_id: str, action):
     Assignment changes over time (a decline clears it, a customer can then
     request someone else), so the check and the transition share the write
     lock: no other writer can reassign the request in between. Any error
-    rolls the whole transaction back."""
+    rolls the whole transaction back. `after(request_id, worker_id)`, if
+    given, runs once the action has succeeded, still under the lock."""
     worker_id = _acting_worker_id()
     db.init_db()
     with db.transaction(immediate=True) as conn:
         if db.get_service_request_for_worker(conn, request_id, worker_id) is None:
             raise ApiError(404, "service_request_not_found", f"no service request with id {request_id!r}")
-        return jsonify(action(conn, request_id, worker_id))
+        result = action(conn, request_id, worker_id)
+        if after is not None:
+            after(request_id, worker_id)
+        return jsonify(result)
 
 
 @marketplace_bp.post("/service-requests/<request_id>/accept")
@@ -1040,8 +1317,15 @@ def accept_service_request(request_id: str):
 @require_account("worker")
 def decline_service_request(request_id: str):
     """The assigned worker declines: REQUESTED -> OPEN (unassigned, so the
-    customer can request someone else)."""
-    return _worker_action(request_id, db.decline_service_request)
+    customer can request someone else -- but not this worker again for this
+    request until the decline cooldown passes). The cooldown is recorded
+    under the write lock, before the commit: a request-worker waiting for
+    the lock always sees it. If the commit then fails, the cooldown stays,
+    which only delays a re-request of a worker who has not declined."""
+    return _worker_action(
+        request_id, db.decline_service_request,
+        after=lambda request_id, worker_id: security.STATE.decline_cooldowns.record(request_id, worker_id),
+    )
 
 
 @marketplace_bp.post("/service-requests/<request_id>/complete")

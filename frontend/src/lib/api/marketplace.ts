@@ -2,10 +2,8 @@ import type {
   AccountRole,
   CustomerSessionProfile,
   MarketplaceAccount,
-  MarketplaceCustomer,
   MarketplaceRecommendations,
   MarketplaceServiceRequest,
-  NewCustomer,
   NewServiceRequest,
   PublicWorkerProfile,
   WorkerInbox,
@@ -145,11 +143,6 @@ function mapper(route: string) {
     return v as T
   }
 
-  const customer = (raw: unknown, path: string): MarketplaceCustomer => {
-    const r = obj(raw, path)
-    return { id: str(r, 'id', path), name: str(r, 'name', path), zoneId: str(r, 'zone_id', path), createdAt: str(r, 'created_at', path) }
-  }
-
   const serviceRequest = (raw: unknown, path: string): MarketplaceServiceRequest => {
     const r = obj(raw, path)
     const urgency = r.urgency === null ? null : oneOf(URGENCIES, r, 'urgency', path)
@@ -265,7 +258,7 @@ function mapper(route: string) {
     if (r.signed_out !== true) fail('response.signed_out', 'true')
   }
 
-  return { customer, serviceRequest, recommendations, inbox, demoWorkers, signedIn, signedOut }
+  return { serviceRequest, recommendations, inbox, demoWorkers, signedIn, signedOut }
 }
 
 /** Runs a mapper; a shape error becomes a MarketplaceApiError like any other. */
@@ -281,12 +274,6 @@ function mapped<T>(map: () => T): T {
 // ---------------------------------------------------------------------------
 // Endpoints
 // ---------------------------------------------------------------------------
-
-/** POST /api/marketplace/customers */
-export async function createCustomer(input: NewCustomer, signal?: AbortSignal): Promise<MarketplaceCustomer> {
-  const raw = await call('POST', '/customers', { name: input.name, phone: input.phone, zone_id: input.zoneId }, signal)
-  return mapped(() => mapper('POST /api/marketplace/customers').customer(raw, 'response'))
-}
 
 /** The header naming one logical submission (marketplace/routes.py). Keys
  * travel only in this header — never in a URL. */

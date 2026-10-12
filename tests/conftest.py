@@ -20,6 +20,46 @@ def _marketplace_db_outside_instance(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("MARKETPLACE_DB_PATH", str(tmp_path_factory.getbasetemp() / "marketplace-default.db"))
 
 
+@pytest.fixture(autouse=True)
+def _fresh_marketplace_security_state():
+    """Every test starts with empty process-local rate-limit windows,
+    counts and cooldowns (marketplace/security.py), as a fresh server
+    would, and leaves none behind. Research-only tests never load it."""
+    import sys
+
+    def reset():
+        security = sys.modules.get("marketplace.security")
+        if security is not None:
+            security.reset_state()
+
+    reset()
+    yield
+    reset()
+
+
+def distinct_loopback_address() -> str:
+    """A loopback client address (127.0.0.0/8) of its own, for a test user
+    that should not share another's per-address signup/sign-in limits."""
+    import uuid
+    value = uuid.uuid4().int
+    return f"127.{value % 254 + 1}.{(value >> 8) % 256}.{(value >> 16) % 254 + 1}"
+
+
+def age_recommendation_sets(db_path, request_id: str, seconds: float = 31) -> None:
+    """Move every stored recommendation set of a request `seconds` into the
+    past, so the next POST .../recommendations is past the per-request
+    cooldown (routes.RECOMMENDATION_COOLDOWN) without the test sleeping."""
+    from datetime import datetime, timedelta
+
+    from marketplace import db
+
+    with db.transaction(db_path) as conn:
+        rows = conn.execute("SELECT id, generated_at FROM recommendation_set WHERE request_id = ?", (request_id,))
+        for set_id, generated_at in rows.fetchall():
+            older = (datetime.fromisoformat(generated_at) - timedelta(seconds=seconds)).isoformat()
+            conn.execute("UPDATE recommendation_set SET generated_at = ? WHERE id = ?", (older, set_id))
+
+
 class _Accounts:
     """Signed-in marketplace accounts of one role for API tests, signed up
     through /auth/signup with a unique login phone and cheap password
@@ -38,9 +78,11 @@ class _Accounts:
         import uuid
         self.sign_out(client)  # a signup would otherwise end the client's current session
         phone = f"9{uuid.uuid4().int % 10**9:09d}"
+        # Each test account is its own user, from its own (loopback) address:
+        # the per-address signup limit is tested separately.
         response = client.post("/api/marketplace/auth/signup", json={
             "role": self.role, "phone": phone, "password": "correct horse battery", **profile,
-        })
+        }, environ_base={"REMOTE_ADDR": distinct_loopback_address()})
         assert response.status_code == 201, response.get_json()
         profile_id = response.get_json()["profile"]["id"]
         self._tokens[profile_id] = client.get_cookie(self._cookie).value

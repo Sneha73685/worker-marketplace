@@ -77,9 +77,11 @@ development-only.
 
 **This does not make the marketplace deployable.** It is for local
 development only: it **must stay on loopback and must not be deployed
-publicly or on a shared network**. TLS / reverse-proxy hardening, rate
-limits and the other controls under "Status and limitations" are separate
-work that authorization does not replace.
+publicly or on a shared network**. The M5 controls ("Loopback, Host and
+logging", "Abuse controls") are local-development safeguards; TLS /
+reverse-proxy hardening, a shared rate limiter and the other blockers under
+"Status and limitations" are separate work that neither authorization nor
+M5 replaces.
 
 ### Customer authorization
 
@@ -113,8 +115,11 @@ work that authorization does not replace.
   key exactly as for one with nothing committed.
 - **No caching.** Every response of a customer-owned endpoint, successes
   included, is `Cache-Control: no-store`.
-- **Legacy profiles.** `POST /customers` is unchanged: it still creates an
-  account-less profile, which no session can ever act for.
+- **Legacy profiles.** `POST /customers` is **development-only** (M5): 404
+  `not_found` unless `MARKETPLACE_DEV_ENDPOINTS` is exactly `1`, decided
+  before the body is read or the database opened, and never cached. With
+  the flag it still creates an account-less profile, which no session can
+  ever act for. Real customers sign up.
 
 ### Worker authorization
 
@@ -157,11 +162,13 @@ work that authorization does not replace.
   act for; real workers sign up (`POST /auth/signup`).
 - **Known limitations.** Account-less worker profiles — created through
   `POST /workers` (with the development flag), or before accounts existed
-  — are kept, and remain in the recommendation pool: a customer can request
-  one, and since no one can sign in as it, that request then stays
-  REQUESTED (customers can cancel only OPEN requests). A disabled worker
-  account's profile likewise stays recommendable. And a worker's `PATCH
-  phone` changes the profile's phone only, never the account's login phone
+  — are kept, and remain in the recommendation pool (ranking and
+  eligibility are unchanged), as does a disabled worker account's profile.
+  Since M5 neither can be **requested**: `POST …/request-worker` answers
+  409 `worker_not_requestable` (see "Requesting a worker"). A request
+  assigned to one earlier can be cancelled by its customer, as can any
+  REQUESTED or ACCEPTED request. And a worker's `PATCH phone` changes the
+  profile's phone only, never the account's login phone
   (`account.login_phone`): the worker keeps signing in with the phone they
   registered.
 
@@ -189,7 +196,12 @@ existed before accounts, have no account and cannot be claimed.
   field is validated before the password is hashed, the hash is computed
   before the database write lock is taken, and the account, its profile
   and the session are created in one transaction. A phone already
-  registered, by either role, is 409 `phone_already_registered`.
+  registered, by either role, is 409 `phone_already_registered` — checked
+  with a cheap read **before** the password is hashed, and again (with the
+  `UNIQUE` constraint behind it) inside the transaction, so a concurrent
+  signup for the same phone is still refused without leaving a profile
+  behind. At most 5 signup attempts per client address per hour (429
+  `too_many_attempts`).
 - **Phones** are the login identifier, normalized by removing surrounding
   whitespace, spaces and hyphens (a leading `+` is kept; no country code is
   inferred, so `+919800000000` and `9800000000` are different logins; digits
@@ -197,12 +209,18 @@ existed before accounts, have no account and cannot be claimed.
   number can be registered by anyone — and responses say
   `"phone_verified": false`.
 - **Passwords** are 12–128 characters, never trimmed, with no composition
-  rules, and stored only as Werkzeug scrypt hashes.
-- **Login** takes `phone` and `password`. An unknown phone, a wrong password
-  and a disabled account all get the same 401 `invalid_credentials`, after
-  the same password-hashing work, so the response does not reveal whether a
-  phone is registered. (Signup's 409 still does: an accepted limitation
-  until verification and rate limits exist.) Signing in while a session
+  rules, and stored only as Werkzeug scrypt hashes. Every hash is computed
+  in one of at most `min(4, CPU count)` process-wide slots; a request that
+  cannot get one within a second is 503 `server_busy` with `Retry-After: 1`
+  (nothing hashed, nothing written). See "Abuse controls".
+- **Login** takes `phone` and `password`. An unknown phone, a wrong password,
+  a disabled account and a corrupt or unsupported stored hash all get the
+  same 401 `invalid_credentials`, after the same password-hashing work (the
+  dummy verification stands in where there is no usable hash), so the
+  response does not reveal whether a phone is registered. Failed sign-ins
+  are rate limited (429 `too_many_attempts`, "Abuse controls"). (Signup's
+  409 still reveals a registered phone: an accepted limitation until phone
+  verification exists; the signup limit bounds how fast.) Signing in while a session
   cookie is presented rotates it: the old session is revoked in the same
   transaction that creates the new one, so a failed sign-in leaves it
   untouched.
@@ -218,7 +236,9 @@ existed before accounts, have no account and cannot be claimed.
   `/auth/` response, errors included, is `Cache-Control: no-store`.
 
 **Sessions** last at most 14 days from sign-in and end after 72 hours
-without use; activity is recorded at most every 5 minutes. Only the
+without use; activity is recorded at most every 5 minutes. An account keeps
+at most **10 live sessions**: signing in (or signing up) revokes the oldest
+beyond that, in the same transaction that creates the new one. Only the
 SHA-256 of the session token is stored. A revoked session, or any session
 of a disabled account, never signs anyone in again. A database failure
 while checking a session is a 500, never "signed out".
@@ -348,20 +368,21 @@ replaces the whole set (`[]` clears it); the update is all-or-nothing. `phone` f
 
 ## Errors
 
-All marketplace endpoints return `{"error", "message"}`: 400
-(`malformed_request`, `missing_fields`, `invalid_field`, `unknown_field`,
-`read_only_field`, `empty_update`,
-`invalid_idempotency_key`, `missing_idempotency_key`), 401
-(`not_authenticated`, `invalid_credentials`), 403 (`wrong_role`,
-`customer_mismatch`, `worker_mismatch`, `cross_origin_request`), 404
-(`worker_not_found`, `customer_not_found`, `service_request_not_found`,
-`recommendation_not_found`, `idempotency_key_not_found`, `not_found` for a
-disabled development route),
-405 (`method_not_allowed`, with an `Allow` header), 409
-(`request_not_open`, `invalid_transition`, `idempotency_key_reused`,
-`phone_already_registered`), 500
-(`internal_error`, never SQLite's own text), 413 (`request_too_large`),
-415 (`unsupported_media_type`, below), 503 (`recommender_unavailable`).
+All marketplace endpoints return `{"error", "message"}`:
+
+| Status | Codes |
+|---|---|
+| 400 | `malformed_request` (also a body nested more than 4 levels deep), `missing_fields`, `invalid_field`, `unknown_field`, `read_only_field`, `empty_update`, `invalid_idempotency_key`, `missing_idempotency_key`; app-wide `invalid_host` |
+| 401 | `not_authenticated`, `invalid_credentials` |
+| 403 | `wrong_role`, `customer_mismatch`, `worker_mismatch`, `cross_origin_request`; app-wide `loopback_only` |
+| 404 | `worker_not_found`, `customer_not_found`, `service_request_not_found`, `recommendation_not_found`, `idempotency_key_not_found`, `not_found` (a disabled development route) |
+| 405 | `method_not_allowed`, with an `Allow` header |
+| 409 | `request_not_open` (edit, recommend or request a worker for a non-OPEN request), `request_not_cancellable` (cancel a COMPLETED or CANCELLED request), `invalid_transition`, `invalid_request_state` (a worker action in the wrong state), `worker_not_available`, `worker_not_eligible`, `worker_not_requestable`, `too_many_open_requests`, `idempotency_key_reused`, `phone_already_registered` |
+| 413 | `request_too_large` |
+| 415 | `unsupported_media_type` (below) |
+| 429 | `too_many_attempts`, `daily_request_limit`, `recommendation_cooldown`, `daily_recommendation_limit`, `daily_worker_request_limit`, `worker_request_cooldown` — each with `Retry-After` (seconds) |
+| 500 | `internal_error`, never SQLite's or any exception's own text (logged server-side, see "Loopback, Host and logging") |
+| 503 | `recommender_unavailable`; `server_busy` (no password-hashing slot), with `Retry-After` |
 
 **Request size.** Marketplace request bodies are capped at 16 KiB
 (`MAX_REQUEST_BYTES` in `marketplace/routes.py`); a larger body is 413
@@ -377,7 +398,8 @@ run with CORS disabled (`cors: false` in `frontend/vite.config.ts`), so a
 page served from any other origin — including another localhost port —
 cannot read marketplace responses, through the proxy or directly.
 
-The two body-less actions (`…/cancel`, `POST …/recommendations`) also
+The body-less actions (`…/cancel`, `POST …/recommendations`, and `POST
+/auth/logout`) also
 refuse what another site's page could send without a CORS preflight (a
 form post, or a no-cors fetch with no body): a declared Content-Type must
 be `application/json`, and a request with an `Origin` header (browsers send
@@ -414,11 +436,13 @@ make the marketplace safe to expose (see "Status and limitations").
 
 | Method | Path | |
 |---|---|---|
-| POST | `/api/marketplace/customers` | LEGACY, unauthenticated: create an account-less customer → 201 + the customer, `Location` header |
+| POST | `/api/marketplace/customers` | DEVELOPMENT ONLY (404 `not_found` unless `MARKETPLACE_DEV_ENDPOINTS=1`), unauthenticated: create an account-less customer → 201 + the customer (phone included), `Location` header; every response `Cache-Control: no-store` |
 | GET | `/api/marketplace/customers/<id>` | the signed-in customer's **own** profile (phone included), else 404 `customer_not_found` |
 | GET | `/api/marketplace/customers/<id>/service-requests` | the signed-in customer's **own** requests only, newest first: `{customer_id, count, service_requests}`; another id is 404 `customer_not_found` |
 
-Required: `name` (non-empty, at most 100 characters), `phone` (10–15 digits, optional leading `+`,
+Real customers sign up (`POST /auth/signup`); the profile created there is
+the only one a session can act for. For the development `POST /customers`,
+required: `name` (non-empty, at most 100 characters), `phone` (10–15 digits, optional leading `+`,
 spaces/hyphens allowed), `zone_id` (from `zones.yaml`). `id` and
 `created_at` are server-set; unknown fields are rejected. There is
 deliberately no endpoint that lists every customer's requests.
@@ -431,7 +455,7 @@ deliberately no endpoint that lists every customer's requests.
 | GET | `/api/marketplace/service-request-by-key` | the signed-in customer's request created under the `Idempotency-Key` header's key |
 | GET | `/api/marketplace/service-requests/<id>` | read one of the signed-in customer's own requests |
 | PATCH | `/api/marketplace/service-requests/<id>` | edit an own OPEN request |
-| POST | `/api/marketplace/service-requests/<id>/cancel` | OPEN → CANCELLED (no body, or `{}`) |
+| POST | `/api/marketplace/service-requests/<id>/cancel` | OPEN, REQUESTED or ACCEPTED → CANCELLED (no body, or `{}`) |
 
 Every endpoint here needs a signed-in customer; another customer's request
 is 404 `service_request_not_found`, exactly like a missing one (see
@@ -447,11 +471,14 @@ is 404 `service_request_not_found`, exactly like a missing one (see
   three urgency levels 1/2/3, so the recommender adapter can map them
   directly). A request is **always created OPEN**: `status`,
   `requested_worker_id` and every timestamp are refused if sent, even
-  `"status": "OPEN"`.
+  `"status": "OPEN"`. A customer may have at most **10 OPEN requests**
+  (409 `too_many_open_requests`) and create at most **30 in 24 hours** (429
+  `daily_request_limit`, `Retry-After`); both are counted from the
+  database under the create's write lock (see "Abuse controls").
 - **OPEN semantics.** OPEN means no worker holds the request: the customer
-  may still edit or cancel it. Once a worker has been requested it is no
-  longer the customer's to edit here; if the worker declines, the request
-  is OPEN — and editable — again.
+  may still edit it. Once a worker has been requested it is no longer the
+  customer's to edit here (it can still be cancelled); if the worker
+  declines, the request is OPEN — and editable — again.
 - **PATCH.** Only `description`, `category_id`, `zone_id`, `budget`,
   `urgency`; only while OPEN (otherwise 409 `request_not_open`). An empty
   body is 400 `empty_update`; `customer_id`, `status`,
@@ -459,11 +486,17 @@ is 404 `service_request_not_found`, exactly like a missing one (see
   resulting request is validated before anything is written, and the
   update is atomic.
 - **Cancel.** A dedicated action, not a PATCH of `status` (PATCH never
-  changes status). Only an OPEN request can be cancelled by the customer
-  (otherwise 409 `request_not_open`); the move goes through
-  `lifecycle.transition_request` and sets `cancelled_at`. Cancelling twice
-  is a 409. Cancelling after a worker has been requested belongs to the
-  later hire flow.
+  changes status). The customer can cancel an **OPEN, REQUESTED or
+  ACCEPTED** request — so a worker who never answers, never finishes, or
+  cannot sign in never strands it; a COMPLETED or CANCELLED one is 409
+  `request_not_cancellable` (so cancelling twice is a 409). Ownership, the
+  status check and the change run in one `BEGIN IMMEDIATE` transaction,
+  and the change is a compare-and-set through
+  `lifecycle.transition_request` that sets `cancelled_at` and keeps the
+  worker and timestamps it had. A cancelled request leaves the worker's
+  inbox, and their accept/decline/complete on it is 409
+  `invalid_request_state`. A cancel that cannot get the lock in time (a
+  worker action holding it) is a 500 having written nothing.
 
 ## Idempotent creation
 
@@ -479,10 +512,14 @@ order (`routes.create_service_request`):
 
 0. A signed-in customer — else 401 `not_authenticated` / 403 `wrong_role`.
 1. Header syntax — a canonical UUID (any case; stored lowercase), else
-   400 `invalid_idempotency_key`.
+   400 `invalid_idempotency_key`. (Only a version-4 key may *create*; see
+   step 5.)
 2. Body is a JSON object, else 400 `malformed_request`.
 3. A body `customer_id` other than the session's customer → 403
-   `customer_mismatch`, with no database access.
+   `customer_mismatch`, with no database access. Every body value must be a
+   JSON scalar (string, number, boolean or null), else 400 `invalid_field`
+   — checked before the body is fingerprinted, so nothing nested is ever
+   walked (and bodies nested more than 4 deep never get this far).
 4. In one `BEGIN IMMEDIATE` transaction, the key is looked up **before
    the body is validated**:
    - committed for **another customer's** request → **409
@@ -495,13 +532,19 @@ order (`routes.create_service_request`):
      key replays even if validation rules change.
    - committed, different payload → **409 `idempotency_key_reused`**,
      nothing written — whether or not the new body is valid.
-5. Key not found: permitted and required fields (400 `unknown_field`,
-   `read_only_field`, `missing_fields`), field values (400
+5. Key not found: the key must be a **version-4** (random, RFC 4122
+   variant) UUID — what `crypto.randomUUID()` makes — else 400
+   `invalid_idempotency_key` (the nil UUID and time- or name-based UUIDs
+   cannot create). A request already committed under an older non-v4 key
+   still replays (step 4), and `GET /service-request-by-key` finds it.
+   Then permitted and required fields (400 `unknown_field`,
+   `read_only_field`, `missing_fields`), the customer's quotas (409
+   `too_many_open_requests`, 429 `daily_request_limit`), field values (400
    `invalid_field`).
 6. The request and its `service_request_idempotency` row are inserted and
    committed together → **201**. Any failure rolls back both.
 
-Steps 0–3 say nothing about the key. A 400 from step 5 means no
+Steps 0–3 say nothing about the key. A 400 or quota refusal from step 5 means no
 request existed for the key while this POST held the write lock and nothing
 was written; those checks are deterministic, so any other POST with the
 same key and body (including a delayed original) is rejected the same way.
@@ -670,7 +713,35 @@ OPEN | REQUESTED | ACCEPTED → CANCELLED
 ```
 
 The hire lives on `service_request` itself (`requested_worker_id` and the
-timestamps) until payments or ratings need a separate record.
+timestamps) until payments or ratings need a separate record. The
+customer's cancel offers OPEN, REQUESTED and ACCEPTED → CANCELLED (M5); the
+lifecycle itself is unchanged.
+
+### Requesting a worker
+
+`POST /api/marketplace/service-requests/<id>/request-worker` with
+`{"worker_id": …}`: the signed-in customer's own OPEN request → REQUESTED.
+In one `BEGIN IMMEDIATE` transaction, in order: ownership (404), the
+request is OPEN (409 `request_not_open`), the worker exists (404
+`worker_not_found`), is available (409 `worker_not_available`) and passes
+the recommender's candidate filter (409 `worker_not_eligible`; being
+recommended is not required). Then, before anything is written:
+
+- the worker must have an account that is not disabled — someone who can
+  sign in to answer — else 409 `worker_not_requestable` (the message does
+  not say which). Account-less and disabled profiles are kept and stay in
+  recommendations; only new assignments are refused;
+- a worker who **declined this request** cannot be requested for it again
+  for 24 hours (429 `worker_request_cooldown`, `Retry-After`); other
+  workers, and this worker for other requests, are unaffected;
+- a customer can make at most **20 worker requests in 24 hours** (429
+  `daily_worker_request_limit`, `Retry-After`); refused or failed
+  assignments are not counted.
+
+The cooldown and the daily count are **process-local** (see "Abuse
+controls"). The decline records its cooldown under its own write lock,
+before it commits, so a request-worker waiting for that lock always sees
+it.
 
 ## Recommendations
 
@@ -680,7 +751,13 @@ timestamps) until payments or ratings need a separate record.
 | GET | `/api/marketplace/service-requests/<id>/recommendations` | the latest stored set (never re-ranks) |
 
 Both, and `POST …/request-worker`, need the signed-in customer who owns
-the request. Another customer's request is 404 `service_request_not_found`
+the request. Generating is limited to **one run per request every 30
+seconds** (429 `recommendation_cooldown`) and **100 runs per customer in 24
+hours** (429 `daily_recommendation_limit`), both with `Retry-After` and
+counted from the stored sets: checked before ranking (a refused call costs
+no ranking) and again, with ownership and the OPEN status, after taking the
+write lock right before the set is stored. Ranking never holds the lock. A
+GET never counts. Another customer's request is 404 `service_request_not_found`
 — never `recommendation_not_found`, a 409 status error, a worker error or
 503 `recommender_unavailable` — and nothing is written for it.
 
@@ -801,6 +878,116 @@ with marketplace-derived statistics as real requests, hires and ratings
 accumulate; logged recommendation sets are the record such evaluation and
 training will need.
 
+## Loopback, Host and logging
+
+`demo/app.py` applies these to **every** route — marketplace and research —
+before any route runs, any body is read or any database is opened:
+
+- **Loopback clients only.** The connecting address (`request.remote_addr`)
+  must be loopback — `127.0.0.0/8`, `::1` or `::ffff:127.x.x.x` — else 403
+  `loopback_only`. Forwarded headers (`X-Forwarded-For`, `Forwarded`,
+  `X-Real-IP`, `X-Forwarded-Host`) are never consulted; there is no
+  `ProxyFix` and no deployment mode.
+- **Loopback Host header only.** `Host` must be `localhost`, `127.0.0.1` or
+  `[::1]` (IPv6 in brackets), optionally with a port 1–65535 and with any
+  letter case — else 400 `invalid_host`. A missing Host, a bare `::1`, a
+  trailing dot, userinfo, other names and other loopback spellings are all
+  refused. This stops **DNS-rebinding** pages: their requests carry the
+  attacker's hostname and would otherwise pass the CSRF check as
+  `same-origin`. The Vite proxy (`changeOrigin`) sends `Host:
+  localhost:8000`, so local development is unaffected.
+- **Security headers** on every response, errors and refusals included:
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, and `Content-Security-Policy: default-src
+  'none'; frame-ancestors 'none'` — an API-only policy: the frontend is
+  served by Vite, not by this app, so it does not constrain the UI (a UI
+  CSP belongs with whatever serves the built frontend). No
+  `Strict-Transport-Security`: there is no HTTPS yet. CORS headers are
+  unchanged.
+- **Request IDs.** Every response carries `X-Request-ID`, the same ID the
+  server logs use.
+
+What these do **not** do: they do not make the app safe to expose, and
+they do not stop every cross-origin attack on a loopback service. Research
+routes still answer `GET` with `Access-Control-Allow-Origin: *`, so any
+website the developer visits can read research data from
+`http://localhost:8000` and make the backend do research work; the session
+cookie is shared by every `localhost` port (cookies are not isolated by
+port); and anything else running locally can reach the API directly.
+
+**Logging** (`marketplace/security.py`). Two loggers, one structured JSON
+line per event:
+
+- `marketplace.errors`: every failure answered with a generic 500 — a
+  database error (marketplace handler, `"category": "database_error"`) or
+  any other unexpected exception (the app's catch-all, `"category":
+  "unexpected_exception"`) — logged **once**, with the request ID, method,
+  endpoint, route template (`/api/marketplace/service-requests/<request_id>`,
+  never the concrete path), exception class and stack frames (code
+  locations only). Database failures still answer 500; they never read as
+  success or as "signed out".
+- `marketplace.security` (warnings): `cross_origin_request_refused`,
+  `invalid_host_refused`, `non_loopback_client_refused`, `login_failed`,
+  `login_rate_limited`, `signup_rate_limited`,
+  `password_hash_capacity_exhausted` and `quota_exceeded` (with the limit's
+  name, status and `Retry-After`).
+
+These application logs never include passwords, request bodies, cookies,
+session tokens or their hashes, phone numbers, Host values, client
+addresses, or any exception's message or arguments (which can carry user
+input). Werkzeug's development-server access log is separate: it records
+each request's client address and full path, resource IDs included.
+`python demo/app.py` logs both to stderr at INFO; retention is whatever the
+terminal or process manager keeps — there is no log storage or retention
+policy yet.
+
+## Abuse controls
+
+Limits are enforced before the expensive or state-changing step they
+guard. **Durable** quotas are counted from the database, so they survive a
+restart and hold for any number of processes sharing the database.
+**Process-local** limits live in memory (`marketplace/security.py`): they
+**reset when the backend restarts and are not shared between processes**,
+so they are local-development safeguards, not deployment-grade rate
+limiting. Every refusal changes nothing.
+
+| Limit | Value | Answer | Storage |
+|---|---|---|---|
+| Concurrent password hashes | `min(4, CPU count)`; wait ≤ 1 s for a slot | 503 `server_busy`, `Retry-After: 1` | process-local |
+| Failed sign-ins per normalized phone + client address | 5 per 15 min | 429 `too_many_attempts` | process-local |
+| Failed sign-ins per client address | 20 per 15 min | 429 `too_many_attempts` | process-local |
+| Signup attempts per client address | 5 per hour | 429 `too_many_attempts` | process-local |
+| OPEN service requests per customer | 10 | 409 `too_many_open_requests` | database |
+| Service requests created per customer | 30 per 24 h | 429 `daily_request_limit` | database (`created_at`) |
+| Recommendation runs per request | 1 per 30 s | 429 `recommendation_cooldown` | database (`generated_at`) |
+| Recommendation runs per customer | 100 per 24 h | 429 `daily_recommendation_limit` | database (`generated_at`) |
+| Worker requests per customer | 20 per 24 h | 429 `daily_worker_request_limit` | process-local |
+| Re-requesting a worker who declined that request | 24 h cooldown | 429 `worker_request_cooldown` | process-local |
+| Live sessions per account | 10; the oldest are revoked | — | database |
+
+Windows are rolling ("per day" is the last 24 hours) and every 429 carries
+`Retry-After` in seconds.
+
+- **Sign-in.** The client address is `request.remote_addr` only. An
+  attempt is counted *before* its password is checked (so concurrent
+  guesses cannot overshoot) and uncounted if it succeeds; a success also
+  clears that phone/address pair's failures. Over a limit, the 429 comes
+  before any lookup or hashing and reads the same whether or not the phone
+  is registered. Malformed sign-ins (400) and 503s do not count. Windows
+  expire, so no account is ever locked out for good, and failures from one
+  address never block the same phone from another.
+- **Signup.** Every attempt that reaches the signup route counts, invalid
+  ones included (so the 409 cannot be used for fast phone enumeration).
+- **Hashing slots** are released however a request ends; a slot never
+  outlives its request.
+- **Memory.** Each in-memory store keeps at most 10,000 keys, pruning
+  expired entries first and then the least recently used.
+- **Concurrency.** Durable quotas are checked under the write lock
+  (`BEGIN IMMEDIATE`) of the transaction that writes, so concurrent creates
+  cannot all slip under a limit. In-memory counts and cooldowns are guarded
+  by locks; a worker-request count taken for an assignment that then fails
+  is given back.
+
 ## Demo workers (development only)
 
 A fresh `marketplace.db` has no workers, so every recommendation set comes
@@ -857,6 +1044,10 @@ lock is taken, and all accounts are created or reset in one transaction,
 so a failure leaves no partial batch. Demo credentials, like demo ids,
 belong in a local development database only.
 
+Demo workers can be requested because each has an account; a demo profile
+whose account is missing or disabled is refused like any other
+(`worker_not_requestable`).
+
 `GET /api/marketplace/dev/demo-workers` returns only those seeded
 profiles, with public fields only (no phone, no scores). The frontend no
 longer uses it: the Worker Inbox opens only the signed-in worker's own
@@ -864,8 +1055,9 @@ inbox, so a demo worker signs in with the phone and password the seed
 command printed. It is not a worker directory, and listing a worker is
 not signing in.
 
-The endpoint is **disabled by default**: it answers 404 (`not_found`, no
-worker data, and the database is not opened) unless the backend runs with
+The endpoint is **disabled by default**, like the development `POST
+/workers` and `POST /customers`: it answers 404 (`not_found`, no worker
+data, and the database is not opened) unless the backend runs with
 `MARKETPLACE_DEV_ENDPOINTS` set to exactly `1`. Any other value,
 including `0`, `true` and `yes`, leaves it disabled. The variable is
 read on every request. To enable it locally:
@@ -882,14 +1074,17 @@ stored), and only a set with a new ID replaces the result on screen.
 ## Status and limitations
 
 This is a **local development preview**, not a production-ready service.
+It **must stay on loopback and must not be deployed publicly or on a shared
+network.**
 
 **Built.** The customer Marketplace page runs on the real marketplace
 records and endpoints above, not on simulated research tasks:
 - Service requests are created (idempotently, with pending-submission
   recovery across failures and reloads) and their recommendation sets are
   persisted.
-- Customers can request a recommended or other eligible worker, and can
-  cancel a request while it is OPEN.
+- Customers can request a recommended or other eligible worker who can
+  sign in, and can cancel a request while it is OPEN, REQUESTED or
+  ACCEPTED.
 - The Worker Inbox lets the requested worker accept or decline, and then
   complete the job; the backend lets only the signed-in, assigned worker
   do so (M4).
@@ -902,37 +1097,64 @@ records and endpoints above, not on simulated research tasks:
   and role-aware screens for the customer Marketplace and the Worker
   Inbox, which act for the signed-in customer and worker, with
   account-scoped request recovery.
+- M5 hardening: loopback-client and Host checks, security headers, safe
+  error and security-event logging, bounded password hashing, sign-in and
+  signup limits, per-customer quotas, the decline cooldown, a live-session
+  cap, version-4 idempotency keys and JSON nesting limits (see "Loopback,
+  Host and logging" and "Abuse controls").
 
-**Not built.**
-- **Account-less workers.** Worker profiles without an account (created
-  with the development-only `POST /workers`, or before accounts existed)
-  are kept and stay in the recommendation pool; a request sent to one stays
-  REQUESTED, since no one can sign in to decline it and customers can
-  cancel only OPEN requests. Disabled worker accounts stay recommendable
-  too. (Phone numbers are shown only to their own customer or worker.)
+**Not built / accepted limitations.**
+- **Account-less and disabled workers** stay in the recommendation pool
+  (ranking and eligibility are unchanged); they cannot be requested.
 - **Two phones per worker.** A worker's `PATCH phone` changes the profile
   phone, not the account's login phone.
-- Phone verification: a registered phone proves nothing.
+- Phone verification: a registered phone proves nothing, and signup's 409
+  reveals that a phone is registered.
+- Assigned workers see the request's `customer_id` (never the customer's
+  phone).
+- Password change and recovery, account deletion and data export.
 - Payments and ratings.
 - Marketplace-derived ranking statistics: the ranker still uses synthetic
   price medians and empty-history priors (see "Recommendations").
+- SQLite lock contention: a writer that cannot get the lock within 5 s
+  answers 500 having written nothing. Request-worker and cancel now take the
+  write lock up front, so they too can meet it.
 
-**Before any deployment**, at minimum:
-- `GET /api/marketplace/dev/demo-workers` and `POST /api/marketplace/workers`
-  are gated behind `MARKETPLACE_DEV_ENDPOINTS=1` (off by default). Never
-  set it in a deployed environment; the routes are still registered and
-  should be removed before a real deployment.
-- `python -m marketplace.demo_seed` needs `--allow-demo-data`, an
-  accidental-use guard only, not an environment check. It must never be
-  run against a shared database: demo worker IDs are public in the source.
-- Customer (M3) and worker (M4) authorization are in place, but they are
-  not deployment controls: everything below is still required.
-- A trusted TLS reverse proxy must exist, the session cookie must be forced
-  `Secure` with a `__Host-` name, and forwarded headers trusted only from
-  that proxy. Until then the marketplace runs on loopback HTTP only.
-- Rate limits for signup and login (password hashing is deliberately
-  expensive).
-- The research app's `Access-Control-Allow-Origin: *` on its GET responses
-  must be revisited (marketplace responses no longer carry it). The
-  browser-access measures and the authorization checks above do not make
-  the marketplace safe to expose.
+**Deployment blockers** — still required before any shared-network or
+public deployment:
+- **TLS and a trusted reverse proxy**: HTTPS, the session cookie forced
+  `Secure` under a `__Host-` name on a dedicated hostname, forwarded headers
+  trusted only from that proxy (`ProxyFix` for exactly its hops), HSTS, and
+  a Host allowlist and client-address policy for the real hostname — the
+  current checks deliberately accept loopback only. A production WSGI
+  server instead of Flask's development server.
+- **A shared rate limiter**: the sign-in, signup, worker-request and
+  cooldown limits are in memory, per process, and reset on restart.
+- **Development routes**: `GET /dev/demo-workers`, `POST /workers` and
+  `POST /customers` are gated behind `MARKETPLACE_DEV_ENDPOINTS=1` (off by
+  default) but still registered; remove them, and never set the flag in a
+  deployed environment. `python -m marketplace.demo_seed` needs
+  `--allow-demo-data`, an accidental-use guard only; never run it against a
+  shared database (demo IDs and phones are public).
+- **Research CORS**: the research routes' `Access-Control-Allow-Origin: *`
+  must be revisited; with it, any website can read research data from a
+  running backend.
+- **Logging**: log shipping, retention and access control, and an audit
+  trail of account changes; today logs go to stderr only.
+- **Account administration**: disabling accounts, revoking sessions and
+  resetting passwords exist only as database functions (`db.disable_account`,
+  `auth.revoke_all_sessions`, `db.set_account_password_hash`) with no
+  operator tool; there is no retention or deletion of old requests,
+  recommendation sets, idempotency rows or revoked sessions (beyond the
+  stale-session purge at sign-in).
+- **Dependency pinning**: `requirements.txt` names unpinned packages and
+  the backend has no lockfile (Flask ≥ 3.1 is required for the per-request
+  body limit); the frontend has `package-lock.json` but `package.json`
+  ranges.
+- **Backup and recovery**: there is no backup, restore or migration
+  procedure for `marketplace.db`.
+- **Database**: SQLite (rollback journal, one writer at a time, 5 s busy
+  timeout) is a local choice; a shared deployment needs a database and
+  concurrency decision.
+- Customer (M3) and worker (M4) authorization and the M5 controls are not
+  deployment controls: everything above is still required.

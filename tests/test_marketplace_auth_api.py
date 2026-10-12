@@ -725,7 +725,8 @@ def test_cross_site_and_unverifiable_browser_writes_are_refused_without_any_chan
     {"Sec-Fetch-Site": "same-origin"}, {"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost:5173"},
     {"Sec-Fetch-Site": "none"}, {},
 ])
-def test_same_origin_user_initiated_and_non_browser_writes_are_allowed(client, db_path, headers):
+def test_same_origin_user_initiated_and_non_browser_writes_are_allowed(client, db_path, headers, monkeypatch):
+    monkeypatch.setenv(routes.DEV_ENDPOINTS_ENV, "1")  # POST /customers is development-only
     _, requests = _unsafe_requests(client, db_path)
     statuses = [
         getattr(_as(client, session), method)(path, json=body, headers=headers).status_code

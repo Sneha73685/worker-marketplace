@@ -97,8 +97,9 @@ def _post(client, path, body=None):
 
 def _worker(client, **overrides):
     """A pool worker: an account-less profile written straight to the test
-    database (POST /workers is development-only). It can be requested, but
-    never acts."""
+    database (POST /workers is development-only). It is recommended like any
+    other worker, but requesting it is refused (worker_not_requestable): no
+    one could ever answer."""
     body = {
         "name": "Ravi", "phone": "9811111111", "zone_id": "koramangala", "service_radius_km": 8,
         "category_id": "electrical", "years_experience": 5, "price": 400,
@@ -250,18 +251,18 @@ def test_customer_may_choose_an_eligible_worker_who_was_not_recommended(client, 
 
 def test_worker_never_in_any_recommendation_set_can_be_requested(client, open_request):
     _post(client, f"{REQUESTS}/{open_request['id']}/recommendations")
-    newcomer = _worker(client, name="Newcomer")  # joined after the only set was generated
+    newcomer = _worker_account(client, name="Newcomer")  # joined after the only set was generated
     _assert_state(_requested(client, open_request["id"], newcomer), "REQUESTED", newcomer["id"])
 
 
 def test_worker_who_joined_after_the_request_was_made_is_eligible(client, open_request):
-    joined_later = _worker(client, name="Joined later")
+    joined_later = _worker_account(client, name="Joined later")
     assert joined_later["created_at"] > open_request["created_at"]
     _requested(client, open_request["id"], joined_later)
 
 
 def test_bridge_skilled_worker_can_be_requested(client, open_request):
-    bridge = _worker(client, category_id="appliance_repair", skills=["bridge_basic_electrical_fault_finding"])
+    bridge = _worker_account(client, category_id="appliance_repair", skills=["bridge_basic_electrical_fault_finding"])
     _assert_state(_requested(client, open_request["id"], bridge), "REQUESTED", bridge["id"])
 
 
@@ -292,7 +293,7 @@ def test_worker_who_became_ineligible_is_rejected(client, open_request, worker_a
 
 def test_request_without_category_admits_any_nearby_worker(client, customer):
     request = _new_request(client, customer, category_id=None)
-    plumber = _worker(client, category_id="plumbing")
+    plumber = _worker_account(client, category_id="plumbing")
     _requested(client, request["id"], plumber)
 
 
@@ -584,12 +585,34 @@ def test_open_cancellation_unchanged(client, open_request, lifecycle_calls):
 
 
 @pytest.mark.parametrize("state", ["REQUESTED", "ACCEPTED"])
-def test_customer_cannot_cancel_after_a_worker_is_involved(client, open_request, worker_a, state):
-    """The lifecycle would allow REQUESTED/ACCEPTED -> CANCELLED; the
-    customer cancel endpoint deliberately does not."""
-    assert lifecycle.CANCELLED in lifecycle.ALLOWED_TRANSITIONS[state]
+def test_customer_can_cancel_after_a_worker_is_involved(client, open_request, worker_a, state, lifecycle_calls):
+    """A worker who never answers, or never finishes, cannot strand the
+    request: the customer cancels it through the lifecycle, and the worker
+    can no longer act on it."""
     before = _accepted(client, open_request["id"], worker_a) if state == "ACCEPTED" else _requested(client, open_request["id"], worker_a)
-    _assert_error(client.post(f"{REQUESTS}/{open_request['id']}/cancel"), 409, "request_not_open")
+    del lifecycle_calls[:]
+    cancelled = _post(client, f"{REQUESTS}/{open_request['id']}/cancel")
+    assert lifecycle_calls == [(state, "CANCELLED")]
+    assert cancelled["status"] == "CANCELLED" and cancelled["cancelled_at"]
+    assert cancelled["requested_worker_id"] == worker_a["id"] and cancelled["requested_at"] == before["requested_at"]
+    assert cancelled["accepted_at"] == before["accepted_at"]
+    inbox = _worker_client(client, worker_a["id"]).get(f"{WORKERS}/{worker_a['id']}/service-requests").get_json()
+    assert inbox["service_requests"] == []
+    for action in ("accept", "decline", "complete"):
+        _assert_error(_action(client, open_request["id"], action, worker_a["id"]), 409, "invalid_request_state")
+    assert _get(client, open_request["id"]) == cancelled
+
+
+@pytest.mark.parametrize("state", ["COMPLETED", "CANCELLED"])
+def test_a_finished_request_cannot_be_cancelled(client, open_request, worker_a, state):
+    if state == "COMPLETED":
+        _accepted(client, open_request["id"], worker_a)
+        _action(client, open_request["id"], "complete", worker_a["id"])
+    else:
+        _post(client, f"{REQUESTS}/{open_request['id']}/cancel")
+    before = _get(client, open_request["id"])
+    assert before["status"] == state
+    _assert_error(client.post(f"{REQUESTS}/{open_request['id']}/cancel"), 409, "request_not_cancellable")
     assert _get(client, open_request["id"]) == before
 
 

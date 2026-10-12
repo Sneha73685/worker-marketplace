@@ -1,8 +1,10 @@
 """
 Customer API (/api/marketplace/customers), against a temporary marketplace
 database -- never the developer's instance/marketplace.db. POST /customers
-is the LEGACY, unauthenticated way to create an account-less profile; GET
-/customers/<id> shows a signed-in customer only their own profile.
+is DEVELOPMENT-ONLY (MARKETPLACE_DEV_ENDPOINTS=1, set by the `client`
+fixture; the gate itself is tested below): an unauthenticated way to create
+an account-less profile, never cached. GET /customers/<id> shows a
+signed-in customer only their own profile.
 """
 
 import uuid
@@ -20,8 +22,10 @@ def db_path(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def client(db_path):
+def client(db_path, monkeypatch):
     from demo.app import app
+    from marketplace.routes import DEV_ENDPOINTS_ENV
+    monkeypatch.setenv(DEV_ENDPOINTS_ENV, "1")  # POST /customers is development-only
     return app.test_client()
 
 
@@ -167,3 +171,35 @@ def test_unsupported_methods_return_405(client, customer_accounts, method, path_
 @pytest.mark.parametrize("data", ["{not json", "", "[]", '"a"', "null"])
 def test_malformed_json_returns_400(client, data):
     _assert_error(client.post(CUSTOMERS, data=data, content_type="application/json"), 400, "malformed_request")
+
+
+# ---------------------------------------------------------------------------
+# Development gate and caching
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("flag", [None, "0", "true", "yes", "1 ", ""])
+def test_create_is_404_unless_the_development_flag_is_exactly_1(client, db_path, monkeypatch, flag):
+    from marketplace import db, routes
+
+    if flag is None:
+        monkeypatch.delenv(routes.DEV_ENDPOINTS_ENV)
+    else:
+        monkeypatch.setenv(routes.DEV_ENDPOINTS_ENV, flag)
+    # Refused before the body is read or the database initialized.
+    monkeypatch.setattr(db, "init_db", lambda *a, **k: pytest.fail("the database was opened"))
+    monkeypatch.setattr(routes, "_json_object", lambda: pytest.fail("the body was read"))
+    response = client.post(CUSTOMERS, json=_body())
+    assert (response.status_code, response.get_json()["error"]) == (404, "not_found")
+    assert response.headers["Cache-Control"] == "no-store"
+    assert not db_path.exists()
+
+
+def test_every_create_response_is_no_store(client):
+    responses = [
+        client.post(CUSTOMERS, json=_body()),                                     # 201, echoes the phone
+        client.post(CUSTOMERS, json=_body(phone="12345")),                        # 400
+        client.post(CUSTOMERS, data="{bad", content_type="application/json"),     # 400
+        client.get(CUSTOMERS),                                                    # 405
+    ]
+    assert [r.status_code for r in responses] == [201, 400, 400, 405]
+    assert all(r.headers["Cache-Control"] == "no-store" for r in responses)

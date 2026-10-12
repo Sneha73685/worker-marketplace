@@ -87,6 +87,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
 import math
 import os
 from dataclasses import dataclass
@@ -115,6 +116,7 @@ from experiments.run_single import (
     validate_groups_alignment,
 )
 from features.feature_sets import FEATURE_SETS, fit_price_fallback_state
+import marketplace.security as marketplace_security
 from marketplace.routes import install_recommender, marketplace_bp
 from models.b0_nearest import B0Nearest
 from models.m10_history_lgbm_ranker import M10HistoryLGBMRanker
@@ -474,9 +476,43 @@ def _shown_worker_ids(ranking_result: RankingResult, task_id: str) -> set:
 # ---------------------------------------------------------------------------
 
 app = Flask(__name__)
+
+
+@app.before_request
+def _loopback_only():
+    """App-wide, before any route, body or database (docs/marketplace.md,
+    "Loopback, Host and logging"): the client must connect from a loopback
+    address (403 loopback_only), and the Host header must name the loopback
+    interface -- localhost, 127.0.0.1 or [::1], any port (400
+    invalid_host), which defeats DNS-rebinding pages. Forwarded headers are
+    never consulted: there is no proxy and no deployment mode."""
+    if not marketplace_security.is_loopback_address(request.remote_addr):
+        marketplace_security.log_security_event("non_loopback_client_refused", status=403)
+        return jsonify({"error": "loopback_only", "message": "this server only accepts local connections"}), 403
+    if not marketplace_security.is_allowed_host(request.environ.get("HTTP_HOST")):
+        marketplace_security.log_security_event("invalid_host_refused", status=400)
+        return jsonify({"error": "invalid_host", "message": "unrecognized Host header"}), 400
+    return None
+
+
 # The marketplace product layer (docs/marketplace.md) -- its own namespace,
 # /api/marketplace; every research route below stays GET-only.
 app.register_blueprint(marketplace_bp)
+
+
+@app.after_request
+def _security_headers(response):
+    """Every response (errors and refusals included): JSON never sniffed as
+    anything else, never framed, never sending a Referer onward, and a CSP
+    that lets an API response load or run nothing. The frontend is served by
+    Vite, not here, so none of this constrains the UI. No HSTS: there is no
+    HTTPS yet. CORS headers are left to _allow_local_frontend."""
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    response.headers[marketplace_security.REQUEST_ID_HEADER] = marketplace_security.request_id()
+    return response
 
 
 @app.after_request
@@ -522,6 +558,9 @@ def _handle_404(_exc):
 def _handle_unexpected(exc):
     if isinstance(exc, (UnknownTask, MalformedRequest, DemoUnavailable)):
         raise exc  # handled by the specific handlers above
+    # Logged once, here (Flask does not log an exception a handler answers):
+    # class and stack frames only, never its message.
+    marketplace_security.log_unexpected_exception(exc, category="unexpected_exception")
     return jsonify({"error": "internal_error", "message": "an unexpected server error occurred"}), 500
 
 
@@ -1094,6 +1133,7 @@ if __name__ == "__main__":
     # or triggers -- a world build. A failure leaves the server up: research
     # routes answer 503 as before, recommendations answer 503. An unsupported
     # MARKETPLACE_RANKING_STRATEGY stops startup before any of that.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     check_marketplace_strategy_at_startup()
     try:
         get_context()

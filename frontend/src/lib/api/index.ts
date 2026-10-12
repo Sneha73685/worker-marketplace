@@ -19,7 +19,6 @@ export { loadLiveInference } from './liveInference'
 
 // real marketplace — marketplace/routes.py, same-origin via the Vite proxy
 export {
-  createCustomer,
   createServiceRequest,
   getServiceRequestByIdempotencyKey,
   IDEMPOTENCY_KEY_NOT_FOUND,

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import age_recommendation_sets
 from marketplace import db, lifecycle
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -178,6 +179,7 @@ def test_recommendation_api_writes_only_the_marketplace_database(tmp_path, monke
     }).get_json()["id"]
     for _ in range(2):
         assert client.post(f"/api/marketplace/service-requests/{request_id}/recommendations").status_code == 201
+        age_recommendation_sets(db_path, request_id)  # past the per-request cooldown
     assert client.get(f"/api/marketplace/service-requests/{request_id}/recommendations").status_code == 200
 
     assert _snapshot() == before_repo
@@ -247,9 +249,11 @@ def test_research_packages_never_import_marketplace(package):
     assert violations == []
 
 
-def test_demo_imports_only_the_marketplace_routes():
+def test_demo_imports_only_the_marketplace_routes_and_security():
+    """The routes, plus the app-wide Host/loopback checks and safe logging
+    (marketplace/security.py) -- never the database or the recommender."""
     imported = _imported_modules(REPO_ROOT / "demo" / "app.py")
-    assert {m for m in imported if _top_level(m) == "marketplace"} == {"marketplace.routes"}
+    assert {m for m in imported if _top_level(m) == "marketplace"} == {"marketplace.routes", "marketplace.security"}
 
 
 # ---------------------------------------------------------------------------

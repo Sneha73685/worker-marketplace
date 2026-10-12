@@ -70,7 +70,9 @@ def _sets(db_path, request_id):
 # CORS headers
 # ---------------------------------------------------------------------------
 
-def test_marketplace_responses_carry_no_cors_headers(client, open_request):
+def test_marketplace_responses_carry_no_cors_headers(client, open_request, monkeypatch):
+    from marketplace.routes import DEV_ENDPOINTS_ENV
+    monkeypatch.setenv(DEV_ENDPOINTS_ENV, "1")  # POST /customers is development-only
     responses = [
         client.get("/api/marketplace/health", headers=ORIGIN),
         client.get(f"{REQUESTS}/{open_request['id']}", headers=ORIGIN),
@@ -100,7 +102,7 @@ def test_marketplace_error_responses_carry_no_cors_headers(client, open_request,
         assert response.status_code == status, (status, response.get_json())
         _assert_no_cors(response)
     assert responses[503].get_json()["error"] == "recommender_unavailable"
-    assert responses[409].get_json()["error"] == "request_not_open"
+    assert responses[409].get_json()["error"] == "request_not_cancellable"
 
 
 def test_research_responses_keep_their_cors_headers(client, monkeypatch):

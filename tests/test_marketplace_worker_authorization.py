@@ -324,10 +324,12 @@ def test_an_accept_never_lands_on_a_request_reassigned_meanwhile(app, a, b, cust
     Meanwhile A's own decline (from another tab) and the customer's request
     for B try to run. Because the accept holds the write lock from its
     assignment check to its commit, they cannot get in between: the decline
-    fails closed (the lock times out; nothing written) and the customer's
-    request still sees REQUESTED. Without the lock the decline and the
-    reassignment would commit in the gap and the accept would mark the
-    request ACCEPTED while it is assigned to B."""
+    and the customer's request (which also takes the write lock, M5) both
+    fail closed -- the lock times out, nothing is written -- and once the
+    accept has committed the customer's request sees it is no longer OPEN.
+    Without the lock the decline and the reassignment would commit in the
+    gap and the accept would mark the request ACCEPTED while it is assigned
+    to B."""
     a_client, worker_a = a
     _, worker_b = b
     request = _assigned(customer, a, lifecycle.REQUESTED)
@@ -355,7 +357,7 @@ def test_an_accept_never_lands_on_a_request_reassigned_meanwhile(app, a, b, cust
             declined = tab.post(f"{REQUESTS}/{request['id']}/decline", json={"worker_id": worker_a["id"]})
             assert (declined.status_code, declined.get_json()) == (500, INTERNAL_ERROR)  # "database is locked"
             reassigned = customer[0].post(f"{REQUESTS}/{request['id']}/request-worker", json={"worker_id": worker_b["id"]})
-            assert (reassigned.status_code, reassigned.get_json()["error"]) == (409, "request_not_open")
+            assert (reassigned.status_code, reassigned.get_json()) == (500, INTERNAL_ERROR)  # "database is locked"
         finally:
             release.set()
             accept.join(timeout=30)
@@ -366,8 +368,11 @@ def test_an_accept_never_lands_on_a_request_reassigned_meanwhile(app, a, b, cust
     with db.transaction(db_path) as conn:
         stored = db.get_service_request(conn, request["id"])
     assert (stored["status"], stored["requested_worker_id"]) == ("ACCEPTED", worker_a["id"])
-    # Now that the accept has committed, the decline is an ordinary wrong-state answer.
+    # Now that the accept has committed, the decline and the reassignment are
+    # ordinary wrong-state answers.
     assert _act(a, request, "decline").get_json()["error"] == "invalid_request_state"
+    reassigned = customer[0].post(f"{REQUESTS}/{request['id']}/request-worker", json={"worker_id": worker_b["id"]})
+    assert (reassigned.status_code, reassigned.get_json()["error"]) == (409, "request_not_open")
 
 
 def test_a_worker_cannot_accept_a_request_reassigned_to_someone_else(a, b, customer, db_path):

@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from conftest import age_recommendation_sets
 from marketplace import db, lifecycle
 from marketplace.recommender import request_snapshot
 from marketplace.routes import RECOMMENDER_CONFIG_KEY, install_recommender
@@ -266,6 +267,7 @@ def test_repeated_post_creates_a_new_set(client, ranker, open_request, db_path):
     first_worker = _worker(client, years_experience=4)
     first = client.post(_recs(open_request["id"])).get_json()
     newcomer = _worker(client, years_experience=8)
+    age_recommendation_sets(db_path, open_request["id"])  # past the per-request cooldown
     second = client.post(_recs(open_request["id"])).get_json()
 
     assert first["recommendation_set"]["id"] != second["recommendation_set"]["id"]
@@ -283,6 +285,7 @@ def test_search_again_after_an_empty_set_appends_a_new_set(client, ranker, open_
     empty = empty.get_json()
     assert empty["workers"] == []
     joined = _worker(client)
+    age_recommendation_sets(db_path, open_request["id"])  # past the per-request cooldown
     again = client.post(_recs(open_request["id"]), json={})
     assert again.status_code == 201
     again = again.get_json()
@@ -314,6 +317,7 @@ def test_edited_request_is_reflected_in_the_next_set(client, ranker, open_reques
     _worker(client)
     client.post(_recs(open_request["id"]))
     client.patch(f"{REQUESTS}/{open_request['id']}", json={"budget": None, "category_id": None})
+    age_recommendation_sets(db_path, open_request["id"])  # past the per-request cooldown
     client.post(_recs(open_request["id"]))
     snapshots = [json.loads(s["request_snapshot"]) for s in _sets(db_path, open_request["id"])]
     assert [(s["budget"], s["declared_category"]) for s in snapshots] == [(500.0, "electrical"), (None, None)]
@@ -361,10 +365,11 @@ def test_db_layer_set_and_rows_are_atomic(db_path, client, open_request):
 # GET latest
 # ---------------------------------------------------------------------------
 
-def test_get_returns_the_latest_set_without_reranking(client, ranker, open_request):
+def test_get_returns_the_latest_set_without_reranking(client, ranker, open_request, db_path):
     _worker(client)
     client.post(_recs(open_request["id"]))
     _worker(client, years_experience=9)
+    age_recommendation_sets(db_path, open_request["id"])  # past the per-request cooldown
     latest = client.post(_recs(open_request["id"])).get_json()
     calls = ranker.calls
 

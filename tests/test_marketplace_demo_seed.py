@@ -465,6 +465,9 @@ def test_a_selected_demo_worker_sees_requests_sent_to_them(client, app, dev_endp
         taxonomy=context.taxonomy, zones=context.zones, model_version=demo.marketplace_model_version(context),
     )
     _seed()
+    # As `python -m marketplace.demo_seed` does: every demo profile gets its
+    # account -- without one, a worker could not be requested at all.
+    credentials = {c["worker_id"]: c for c in demo_seed.seed_demo_accounts()["created"]}
     customer = customer_accounts.sign_up(client, "Asha", "hsr_layout")
     request = client.post("/api/marketplace/service-requests", json={
         "customer_id": customer["id"], "description": "Kitchen and bathroom deep clean", "zone_id": "hsr_layout",
@@ -478,7 +481,10 @@ def test_a_selected_demo_worker_sees_requests_sent_to_them(client, app, dev_endp
 
     # The demo worker signs in with its seeded credentials and works its own inbox.
     worker_client = app.test_client()
-    _sign_in_demo_worker(worker_client, top["id"])
+    signed_in = worker_client.post("/api/marketplace/auth/login", json={
+        "phone": credentials[top["id"]]["phone"], "password": credentials[top["id"]]["password"],
+    })
+    assert signed_in.status_code == 200, signed_in.get_json()
     inbox = worker_client.get(f"/api/marketplace/workers/{top['id']}/service-requests").get_json()
     assert [r["id"] for r in inbox["service_requests"]] == [request["id"]]
     assert inbox["service_requests"][0]["status"] == "REQUESTED"

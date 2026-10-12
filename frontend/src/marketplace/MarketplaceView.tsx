@@ -87,6 +87,12 @@ function requestErrorMessage(error: unknown): string {
       return 'This worker’s profile is no longer on the marketplace. Choose another worker.'
     case 'request_not_open':
       return 'This request already has a worker, or is no longer open, so another worker can’t be requested.'
+    case 'worker_not_requestable':
+      return 'This worker can’t receive requests right now. Choose another worker.'
+    case 'worker_request_cooldown':
+      return 'This worker recently declined this request. Choose another worker.'
+    case 'daily_worker_request_limit':
+      return 'You’ve requested the most workers allowed for today. Please try again later.'
     case 'recommender_unavailable':
       return 'The marketplace can’t check worker availability right now. Please try again in a moment.'
     default:
@@ -109,6 +115,11 @@ function isOffline(error: unknown): boolean {
 const SUBMISSION_API: SubmissionApi = { lookup: getServiceRequestByIdempotencyKey, create: createServiceRequest }
 /** The one read that restores a saved request (accountRecovery.ts). */
 const RESTORE_API: RestoreApi = { getRequest: getServiceRequest }
+
+/** The statuses the backend lets a customer cancel from (marketplace/db.py
+ * CUSTOMER_CANCELLABLE_STATUSES): every one that is not final, so a worker
+ * who never answers or never finishes cannot strand a request. */
+const CANCELLABLE_STATUSES: readonly MarketplaceServiceRequest['status'][] = ['OPEN', 'REQUESTED', 'ACCEPTED']
 
 /** Why a submission is still unconfirmed, in words a customer can act on. */
 function unresolvedMessage(resolution: Extract<Resolution, { kind: 'unresolved' }>): { message: string; offline: boolean } {
@@ -800,11 +811,12 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
     }
   }
 
-  /** The customer confirmed: ask the backend to cancel (OPEN → CANCELLED).
-   * The page shows CANCELLED only once the backend returns it. */
+  /** The customer confirmed: ask the backend to cancel (OPEN, REQUESTED or
+   * ACCEPTED → CANCELLED). The page shows CANCELLED only once the backend
+   * returns it. */
   async function handleCancel() {
     if (!serviceRequest || opRef.current) return
-    if (serviceRequest.status !== 'OPEN') {
+    if (!CANCELLABLE_STATUSES.includes(serviceRequest.status)) {
       setCancelStep('idle')
       return
     }
@@ -827,9 +839,11 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
       if (signal.aborted) return
       restoreCancelFocus.current = true
       setAnnouncement('')
-      const conflict = error instanceof MarketplaceApiError && (error.code === 'request_not_open' || error.code === 'invalid_transition')
+      const conflict =
+        error instanceof MarketplaceApiError &&
+        (error.code === 'request_not_cancellable' || error.code === 'request_not_open' || error.code === 'invalid_transition')
       if (conflict) {
-        // Its status changed (e.g. a worker was requested): show the real one.
+        // Its status changed (e.g. the job was completed): show the real one.
         try {
           const current = await getServiceRequest(requestId, signal)
           setServiceRequest(current)
@@ -1172,14 +1186,14 @@ function RequestStatus({
       <p>
         <span className={styles.statusLabel}>Status: {STATUS_LABEL[request.status]}.</span> {text}
       </p>
-      {request.status === 'OPEN' && cancelStep === 'idle' ? (
+      {CANCELLABLE_STATUSES.includes(request.status) && cancelStep === 'idle' ? (
         <div className={styles.statusActions}>
           <button type="button" className={styles.secondaryButton} onClick={onStartCancel} disabled={busy} ref={cancelRef}>
             Cancel request
           </button>
         </div>
       ) : null}
-      {request.status === 'OPEN' && cancelStep !== 'idle' ? (
+      {CANCELLABLE_STATUSES.includes(request.status) && cancelStep !== 'idle' ? (
         <div
           className={styles.statusActions}
           role="group"
@@ -1189,7 +1203,9 @@ function RequestStatus({
           }}
         >
           <p className={styles.confirmQuestion} id={questionId}>
-            Cancel this request? Workers can’t be requested for it afterwards, and this can’t be undone.
+            {request.status === 'OPEN'
+              ? 'Cancel this request? Workers can’t be requested for it afterwards, and this can’t be undone.'
+              : `Cancel this request? ${worker} will no longer be able to ${request.status === 'ACCEPTED' ? 'complete' : 'accept'} it, and this can’t be undone.`}
           </p>
           <button type="button" className={styles.primaryButton} onClick={onConfirmCancel} disabled={cancelling} aria-busy={cancelling}>
             {cancelling ? 'Cancelling…' : 'Yes, cancel request'}

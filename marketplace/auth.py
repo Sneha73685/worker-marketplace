@@ -45,6 +45,7 @@ PASSWORD_HASH_METHOD = "scrypt"
 SESSION_LIFETIME = timedelta(days=14)              # absolute: expires_at = created + 14 days
 SESSION_IDLE_TIMEOUT = timedelta(hours=72)         # idle when last_seen_at < now - 72 hours
 LAST_SEEN_UPDATE_INTERVAL = timedelta(minutes=5)   # last_seen_at is written at most this often
+MAX_LIVE_SESSIONS = 10                             # per account: signing in revokes the oldest beyond it
 
 # secrets.token_urlsafe(32): 32 random bytes, unpadded base64url -- always
 # exactly 43 characters of [A-Za-z0-9_-].
@@ -161,14 +162,17 @@ def create_authenticated_session(
     """Sign an account in: a new session expiring SESSION_LIFETIME after
     `now`. `replacing_token` -- the token the client already presented, if
     any -- is revoked first (rotation: signing in never keeps an old
-    session). Raises db.NotFound for an unknown account and
-    db.Conflict("account_disabled") for a disabled one."""
+    session). An account keeps at most MAX_LIVE_SESSIONS live sessions: the
+    oldest beyond that are revoked in the same transaction. Raises
+    db.NotFound for an unknown account and db.Conflict("account_disabled")
+    for a disabled one."""
     now = db._aware("now", now)
     if replacing_token is not None:
         revoke_session_token(conn, replacing_token, now=now)
     token = generate_session_token()
     digest = hash_session_token(token)
     db.create_session(conn, account_id=account_id, token_sha256=digest, expires_at=now + SESSION_LIFETIME, now=now)
+    db.revoke_excess_sessions(conn, account_id, keep=MAX_LIVE_SESSIONS, now=now, idle_cutoff=now - SESSION_IDLE_TIMEOUT)
     return IssuedSession(token=token, identity=_identity(db.get_session_with_account(conn, digest)))
 
 

@@ -47,13 +47,12 @@ functions (not `Resource` loaders — they create records) and throw
 
 | Route | Function |
 |---|---|
-| `POST /api/marketplace/customers` | `createCustomer` |
-| `POST /api/marketplace/service-requests` | `createServiceRequest` |
+| `POST /api/marketplace/service-requests` | `createServiceRequest` (idempotent; new keys are version-4 UUIDs from `crypto.randomUUID`) |
 | `GET /api/marketplace/service-requests/<id>` | `getServiceRequest` |
 | `POST /api/marketplace/service-requests/<id>/recommendations` | `generateRecommendations` (stores a new set) |
 | `GET /api/marketplace/service-requests/<id>/recommendations` | `getLatestRecommendations` (never re-ranks) |
-| `POST /api/marketplace/service-requests/<id>/request-worker` | `requestWorker` |
-| `POST /api/marketplace/service-requests/<id>/cancel` | `cancelServiceRequest` (OPEN only; otherwise 409 `request_not_open`) |
+| `POST /api/marketplace/service-requests/<id>/request-worker` | `requestWorker` (409 `worker_not_requestable` for a worker who cannot sign in; 429 `worker_request_cooldown` / `daily_worker_request_limit`) |
+| `POST /api/marketplace/service-requests/<id>/cancel` | `cancelServiceRequest` (OPEN, REQUESTED or ACCEPTED; otherwise 409 `request_not_cancellable`) |
 | `GET /api/marketplace/workers/<id>/service-requests` | `getWorkerInbox` (REQUESTED + ACCEPTED only) |
 | `POST /api/marketplace/service-requests/<id>/accept` | `acceptServiceRequest` (REQUESTED → ACCEPTED) |
 | `POST /api/marketplace/service-requests/<id>/decline` | `declineServiceRequest` (REQUESTED → OPEN) |
@@ -82,9 +81,18 @@ so pages on other origins — other localhost ports included — cannot read
 marketplace responses. Cancel and recommendation generation also refuse
 non-JSON browser requests (415; see `docs/marketplace.md`). None of this
 is authentication: the backend authorizes the customer and worker
-endpoints itself (each account's own records only).
-The customer's phone number is sent to `createCustomer` but never mapped
-into the returned record, and request bodies are never logged.
+endpoints itself (each account's own records only). Request bodies are
+never logged, here or by the backend.
+
+There is no client for `POST /api/marketplace/customers`: it is a
+development-only backend route (404 unless `MARKETPLACE_DEV_ENDPOINTS=1`),
+and customers are created by `signUp`. Quotas and rate limits answer 409
+`too_many_open_requests` or 429 (`daily_request_limit`,
+`recommendation_cooldown`, `daily_recommendation_limit`,
+`too_many_attempts`, …) with a `Retry-After` header, and an exhausted
+password-hashing capacity 503 `server_busy`; each arrives as a
+`MarketplaceApiError` with the backend's message (`docs/marketplace.md`,
+"Abuse controls").
 
 **Accounts.** The session is the backend's `mp_session` cookie, set
 HttpOnly by `signUp`/`signIn` and cleared by `signOut`: JavaScript never

@@ -375,10 +375,11 @@ def test_foreign_profiles_are_404_without_being_looked_up(a, b, monkeypatch):
     assert looked_up == []
 
 
-def test_a_legacy_account_less_customer_is_reachable_by_no_one(a, anonymous, db_path):
+def test_a_legacy_account_less_customer_is_reachable_by_no_one(a, anonymous, db_path, monkeypatch):
+    monkeypatch.setenv(routes.DEV_ENDPOINTS_ENV, "1")  # POST /customers is development-only
     a_client, _ = a
     legacy = anonymous.post(CUSTOMERS, json={"name": "Old", "phone": "9866666666", "zone_id": "koramangala"})
-    assert legacy.status_code == 201  # POST /customers is unchanged (legacy, unauthenticated)
+    assert legacy.status_code == 201  # development-only POST /customers: still unauthenticated
     legacy_id = legacy.get_json()["id"]
     with db.transaction(db_path) as conn:
         request = db.create_service_request(conn, customer_id=legacy_id, description="Old job", zone_id="koramangala")
@@ -420,7 +421,12 @@ def test_a_forged_id_answer_does_not_depend_on_whether_that_customer_exists(a, b
     existing = a_client.post(REQUESTS, json=_body(customer_a, customer_id=customer_b["id"]))
     missing = a_client.post(REQUESTS, json=_body(customer_a, customer_id=str(uuid.uuid4())))
     assert existing.get_json() == missing.get_json() == CUSTOMER_MISMATCH
-    assert existing.headers == missing.headers
+    # Identical but for the per-request ID every response carries.
+    assert _without_request_id(existing.headers) == _without_request_id(missing.headers)
+
+
+def _without_request_id(headers) -> list:
+    return [(name, value) for name, value in headers.items() if name != "X-Request-ID"]
 
 
 def test_a_missing_customer_id_is_still_a_missing_field(a):
@@ -507,7 +513,8 @@ def test_ownership_is_checked_before_the_fingerprint(a, b, db_path):
     assert _counts(db_path) == (1, 1)
 
 
-def test_a_legacy_account_less_customers_key_cannot_be_replayed(a, anonymous, db_path):
+def test_a_legacy_account_less_customers_key_cannot_be_replayed(a, anonymous, db_path, monkeypatch):
+    monkeypatch.setenv(routes.DEV_ENDPOINTS_ENV, "1")  # POST /customers is development-only
     a_client, customer_a = a
     legacy_id = anonymous.post(CUSTOMERS, json={"name": "Old", "phone": "9877777777", "zone_id": "koramangala"}).get_json()["id"]
     key = str(uuid.uuid4())

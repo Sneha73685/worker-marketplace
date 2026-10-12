@@ -13,15 +13,6 @@ export type WorkerVerificationStatus = 'unverified' | 'verified'
 
 export type WorkerAvailability = 'available' | 'unavailable'
 
-/** A customer as the frontend keeps it. The backend also returns the phone
- * number; it is intentionally not mapped, so it never sits in UI state. */
-export interface MarketplaceCustomer {
-  id: string
-  name: string
-  zoneId: string
-  createdAt: string
-}
-
 export interface MarketplaceServiceRequest {
   id: string
   customerId: string
@@ -73,12 +64,6 @@ export interface MarketplaceRecommendations {
   request: MarketplaceServiceRequest
   recommendationSet: RecommendationSetSummary
   workers: RecommendedWorker[]
-}
-
-export interface NewCustomer {
-  name: string
-  phone: string
-  zoneId: string
 }
 
 export interface NewServiceRequest {

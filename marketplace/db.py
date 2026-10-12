@@ -146,6 +146,16 @@ def _savepoint(conn: sqlite3.Connection, name: str) -> Iterator[None]:
     conn.execute(f"RELEASE SAVEPOINT {name}")
 
 
+def begin_immediate(conn: sqlite3.Connection) -> None:
+    """Take the write lock now, on a `transaction()` connection that has
+    only read so far (sqlite3 opens no transaction for reads). For work that
+    must read, compute without holding the lock, then re-check and write
+    atomically. RuntimeError if a transaction is already open."""
+    if conn.in_transaction:
+        raise RuntimeError("begin_immediate needs a connection with no open transaction")
+    conn.execute("BEGIN IMMEDIATE")
+
+
 def init_db(db_path: str | os.PathLike | None = None) -> Path:
     """Create the schema if it does not exist yet. Safe to call repeatedly."""
     with transaction(db_path) as conn:
@@ -459,6 +469,48 @@ def list_service_requests_for_customer(conn: sqlite3.Connection, customer_id: st
     return list_service_requests(conn, customer_id=customer_id)
 
 
+def _iso(moment: datetime) -> str:
+    """`moment` in the same UTC isoformat() the service-request and
+    recommendation timestamps are stored in, so they compare as strings."""
+    return _aware("moment", moment).astimezone(timezone.utc).isoformat()
+
+
+def count_open_service_requests(conn: sqlite3.Connection, customer_id: str) -> int:
+    """How many of this customer's requests are OPEN right now."""
+    row = conn.execute(
+        "SELECT COUNT(*) FROM service_request WHERE customer_id = ? AND status = ?", (customer_id, lifecycle.OPEN),
+    ).fetchone()
+    return row[0]
+
+
+def service_requests_created_since(conn: sqlite3.Connection, customer_id: str, since: datetime) -> tuple[int, str | None]:
+    """(how many requests this customer created at or after `since`, the
+    oldest of their created_at values or None)."""
+    row = conn.execute(
+        "SELECT COUNT(*), MIN(created_at) FROM service_request WHERE customer_id = ? AND created_at >= ?",
+        (customer_id, _iso(since)),
+    ).fetchone()
+    return row[0], row[1]
+
+
+def latest_recommendation_generated_at(conn: sqlite3.Connection, request_id: str) -> str | None:
+    """When the most recent recommendation set for this request was generated."""
+    row = conn.execute("SELECT MAX(generated_at) FROM recommendation_set WHERE request_id = ?", (request_id,)).fetchone()
+    return row[0]
+
+
+def recommendation_sets_since(conn: sqlite3.Connection, customer_id: str, since: datetime) -> tuple[int, str | None]:
+    """(how many recommendation sets were generated at or after `since` for
+    this customer's requests, the oldest generated_at among them or None)."""
+    row = conn.execute(
+        """SELECT COUNT(*), MIN(recommendation_set.generated_at) FROM recommendation_set
+           JOIN service_request ON service_request.id = recommendation_set.request_id
+           WHERE service_request.customer_id = ? AND recommendation_set.generated_at >= ?""",
+        (customer_id, _iso(since)),
+    ).fetchone()
+    return row[0], row[1]
+
+
 def update_service_request(conn: sqlite3.Connection, request_id: str, **changes) -> dict:
     """Edit SERVICE_REQUEST_EDITABLE_FIELDS of an OPEN request. The full
     resulting request is validated before anything is written; a request
@@ -610,24 +662,44 @@ def _worker_or_raise(conn: sqlite3.Connection, worker_id) -> dict:
     return worker
 
 
+# The statuses a customer may cancel from: every non-final one, so a request
+# whose worker never answers (or never finishes) is never stuck.
+CUSTOMER_CANCELLABLE_STATUSES = (lifecycle.OPEN, lifecycle.REQUESTED, lifecycle.ACCEPTED)
+
+
 def cancel_service_request(conn: sqlite3.Connection, request_id: str) -> dict:
-    """The customer's cancel: OPEN -> CANCELLED only. (The lifecycle also
-    allows REQUESTED/ACCEPTED -> CANCELLED; that is deliberately not offered
-    to customers here.)"""
+    """The customer's cancel: OPEN, REQUESTED or ACCEPTED -> CANCELLED.
+    COMPLETED and CANCELLED requests raise Conflict("request_not_cancellable").
+    The status change is a compare-and-set (transition_service_request), so
+    a status that changed since it was read is never overwritten."""
     with _savepoint(conn, "cancel_service_request"):
         service_request = _service_request_or_raise(conn, request_id)
-        if service_request["status"] != lifecycle.OPEN:
+        if service_request["status"] not in CUSTOMER_CANCELLABLE_STATUSES:
             raise Conflict(
-                "request_not_open", f"only an OPEN request can be cancelled; this one is {service_request['status']}",
+                "request_not_cancellable",
+                f"a {service_request['status']} request can no longer be cancelled",
             )
         return transition_service_request(conn, request_id, lifecycle.CANCELLED)
 
 
-def request_worker(conn: sqlite3.Connection, request_id: str, worker_id, *, is_eligible) -> dict:
+def worker_can_receive_requests(conn: sqlite3.Connection, worker_id: str) -> bool:
+    """Whether this worker profile has an account that is not disabled --
+    someone who can sign in to accept or decline. Account-less profiles
+    (created before accounts, or by the development POST /workers) and
+    disabled accounts cannot."""
+    row = conn.execute("SELECT disabled_at FROM account WHERE worker_id = ?", (worker_id,)).fetchone()
+    return row is not None and row["disabled_at"] is None
+
+
+def request_worker(
+    conn: sqlite3.Connection, request_id: str, worker_id, *, is_eligible, check_assignment=None,
+) -> dict:
     """The customer chooses a worker: OPEN -> REQUESTED. The worker must be
     available and pass `is_eligible(service_request, worker)` -- the same
     candidate eligibility recommendations use -- but need not have been
-    recommended."""
+    recommended. `check_assignment(service_request, worker)`, if given, runs
+    last, before anything is written, and may raise to refuse the
+    assignment (marketplace/routes.py: account, cooldown and quota checks)."""
     with _savepoint(conn, "request_worker"):
         service_request = _service_request_or_raise(conn, request_id)
         if service_request["status"] != lifecycle.OPEN:
@@ -643,6 +715,8 @@ def request_worker(conn: sqlite3.Connection, request_id: str, worker_id, *, is_e
                 "worker_not_eligible",
                 f"worker {worker_id!r} does not cover this request (category, skills, service area or join date)",
             )
+        if check_assignment is not None:
+            check_assignment(service_request, worker)
         return transition_service_request(conn, request_id, lifecycle.REQUESTED, worker_id=worker_id)
 
 
@@ -1043,6 +1117,29 @@ def revoke_account_sessions(conn: sqlite3.Connection, account_id: str, *, now: d
     updated = conn.execute(
         "UPDATE auth_session SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL",
         (_timestamp(now), account_id),
+    )
+    return updated.rowcount
+
+
+def revoke_excess_sessions(
+    conn: sqlite3.Connection, account_id: str, *, keep: int, now: datetime, idle_cutoff: datetime,
+) -> int:
+    """Revoke every live session of an account except the `keep` newest (by
+    created_at, then insertion order); the number revoked. Live means what
+    touch_session accepts: not revoked, expires_at > now, last_seen_at >=
+    idle_cutoff."""
+    stamp = _timestamp(_aware("now", now))
+    updated = conn.execute(
+        """UPDATE auth_session SET revoked_at = :now
+           WHERE id IN (
+               SELECT id FROM auth_session
+               WHERE account_id = :account_id AND revoked_at IS NULL AND expires_at > :now
+                 AND last_seen_at >= :idle_cutoff
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT -1 OFFSET :keep
+           )""",
+        {"now": stamp, "account_id": account_id, "idle_cutoff": _timestamp(_aware("idle_cutoff", idle_cutoff)),
+         "keep": keep},
     )
     return updated.rowcount
 

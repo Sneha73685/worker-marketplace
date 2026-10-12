@@ -360,19 +360,36 @@ def test_cancel_rejects_a_body_with_fields(client, open_request):
 
 def test_second_cancellation_rejected(client, open_request):
     first = client.post(f"{REQUESTS}/{open_request['id']}/cancel").get_json()
-    _assert_error(client.post(f"{REQUESTS}/{open_request['id']}/cancel"), 409, "request_not_open")
+    _assert_error(client.post(f"{REQUESTS}/{open_request['id']}/cancel"), 409, "request_not_cancellable")
     assert client.get(f"{REQUESTS}/{open_request['id']}").get_json() == first
 
 
 @pytest.mark.parametrize("statuses", [
     (lifecycle.REQUESTED,),
     (lifecycle.REQUESTED, lifecycle.ACCEPTED),
-    (lifecycle.REQUESTED, lifecycle.ACCEPTED, lifecycle.COMPLETED),
 ], ids=lambda s: s[-1])
-def test_cancel_non_open_request_rejected(client, open_request, db_path, statuses):
+def test_cancel_a_request_a_worker_is_involved_in(client, open_request, db_path, statuses):
+    # A worker who never answers (or never finishes) cannot strand it.
     _move_to(db_path, open_request["id"], *statuses)
     before = client.get(f"{REQUESTS}/{open_request['id']}").get_json()
-    _assert_error(client.post(f"{REQUESTS}/{open_request['id']}/cancel"), 409, "request_not_open")
+    response = client.post(f"{REQUESTS}/{open_request['id']}/cancel")
+    assert response.status_code == 200, response.get_json()
+    cancelled = response.get_json()
+    assert cancelled["status"] == "CANCELLED" and cancelled["cancelled_at"]
+    # Everything else -- the worker it went to and when -- is kept.
+    assert {k: v for k, v in cancelled.items() if k not in ("status", "cancelled_at")} == {
+        k: v for k, v in before.items() if k not in ("status", "cancelled_at")
+    }
+
+
+@pytest.mark.parametrize("statuses", [
+    (lifecycle.REQUESTED, lifecycle.ACCEPTED, lifecycle.COMPLETED),
+    (lifecycle.CANCELLED,),
+], ids=lambda s: s[-1])
+def test_cancel_a_finished_request_rejected(client, open_request, db_path, statuses):
+    _move_to(db_path, open_request["id"], *statuses)
+    before = client.get(f"{REQUESTS}/{open_request['id']}").get_json()
+    _assert_error(client.post(f"{REQUESTS}/{open_request['id']}/cancel"), 409, "request_not_cancellable")
     assert client.get(f"{REQUESTS}/{open_request['id']}").get_json() == before
 
 

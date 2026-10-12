@@ -245,13 +245,19 @@ source .venv/bin/activate
 python -m demo.app
 ```
 
-Serves at `http://localhost:8000`. `demo/app.py` is a Flask app run by
-Flask's own development server (`app.run(port=8000)`); it is not an ASGI
-app, so `uvicorn` is neither a dependency nor a valid way to start it. It
-needs no environment variables. The backend loads one fixed,
-already-cached demo world (`world_seed=301`, one of the project's own
-canonical seeds), fits `M10HistoryLGBMRanker` once at first request, and
-serves everything else read-only from that in-memory context. It never
+Serves at `http://localhost:8000`, to loopback clients only (any other
+client address or `Host` header is refused). `demo/app.py` is a Flask app
+run by Flask's own development server (`app.run(port=8000)`); it is not an
+ASGI app, so `uvicorn` is neither a dependency nor a valid way to start it.
+It needs no environment variables; optional ones are `MARKETPLACE_DB_PATH`,
+`MARKETPLACE_RANKING_STRATEGY` and `MARKETPLACE_DEV_ENDPOINTS` (see
+`docs/marketplace.md`). The backend loads one fixed, already-cached demo
+world (`world_seed=301`, one of the project's own canonical seeds) and fits
+`M10HistoryLGBMRanker` once at startup (or at the first research request if
+the app is started another way), and serves the research routes read-only
+from that in-memory context. The marketplace routes (`/api/marketplace`)
+read and write the marketplace's own SQLite database. It is for local
+development only and must not be exposed to a network. It never
 writes to `data/` or `runs/`, and never touches hidden-state modules
 beyond the one sanctioned `simulator.candidate_filter` import (mechanically
 enforced by `tests/test_no_leakage_imports.py`).
