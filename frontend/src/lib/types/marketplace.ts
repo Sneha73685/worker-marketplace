@@ -46,6 +46,40 @@ export interface PublicWorkerProfile {
   skills: string[]
 }
 
+/** The signed-in worker's own full profile (GET / PATCH
+ * /api/marketplace/workers/<id>): the public profile plus the profile's
+ * contact `phone` — which is NOT the account's login phone — and when it
+ * was created. Only the worker themself ever reads this. */
+export interface WorkerProfile extends PublicWorkerProfile {
+  phone: string
+  createdAt: string
+}
+
+/** What a worker may change on their own profile (marketplace/routes.py
+ * WORKER_PATCHABLE), minus `skills`, which stay read-only in the UI. `id`,
+ * `createdAt` and `verificationStatus` are set by the marketplace and can
+ * never be sent. The backend validates every value and is the authority. */
+export interface WorkerProfileChanges {
+  name?: string
+  /** The profile's contact phone; the login phone never changes. */
+  phone?: string
+  zoneId?: string
+  serviceRadiusKm?: number
+  categoryId?: string
+  yearsExperience?: number
+  price?: number
+  bio?: string | null
+  availability?: WorkerAvailability
+}
+
+/** One customer's own requests, newest first
+ * (GET /api/marketplace/customers/<id>/service-requests). */
+export interface CustomerServiceRequests {
+  customerId: string
+  count: number
+  serviceRequests: MarketplaceServiceRequest[]
+}
+
 export interface RecommendationSetSummary {
   id: string
   modelVersion: string

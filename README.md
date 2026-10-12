@@ -297,14 +297,17 @@ records) and the Research Workbench, a visual presentation layer over the
 pipeline. `/` redirects to `/marketplace`; unknown paths go to `/brief`, the
 Workbench's entry point.
 
-**Marketplace — `/marketplace`, `/marketplace/worker-inbox`,
+**Marketplace — `/marketplace`, `/marketplace/requests`,
+`/marketplace/worker-inbox`, `/marketplace/worker-profile`,
 `/marketplace/sign-in`.** A local-development product layer on the
 marketplace's own SQLite records (`marketplace/`, `/api/marketplace`), not
 on simulated research tasks. Customers and workers sign up and sign in; a
 signed-in customer creates a service request, gets recommended workers
 (ranked by the research app's trained `M10HistoryLGBMRanker` by default, or
 the B1 heuristic), requests one and can cancel. The requested worker
-accepts or declines in the Worker Inbox, then completes the job. Cards show
+accepts or declines in the Worker Inbox, then completes the job. Customers
+see their own request history; workers edit their own profile and set
+their availability (Marketplace M7). Cards show
 public profile facts only — no scores, no ratings (the marketplace has
 none yet), no model explanations. There are no payments. Since Marketplace
 M6 every request's lifecycle is kept in an append-only event ledger, and

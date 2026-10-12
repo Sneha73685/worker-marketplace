@@ -53,6 +53,9 @@ functions (not `Resource` loaders — they create records) and throw
 | `GET /api/marketplace/service-requests/<id>/recommendations` | `getLatestRecommendations` (never re-ranks) |
 | `POST /api/marketplace/service-requests/<id>/request-worker` | `requestWorker` (409 `worker_not_requestable` for a worker who cannot sign in; 429 `worker_request_cooldown` / `daily_worker_request_limit`) |
 | `POST /api/marketplace/service-requests/<id>/cancel` | `cancelServiceRequest` (OPEN, REQUESTED or ACCEPTED; otherwise 409 `request_not_cancellable`) |
+| `GET /api/marketplace/customers/<id>/service-requests` | `listCustomerServiceRequests` (the signed-in customer's own requests, newest first; a response for another customer is refused) |
+| `GET /api/marketplace/workers/<id>` | `getWorkerProfile` (the signed-in worker's own full profile, phone included; exactly the backend's fields) |
+| `PATCH /api/marketplace/workers/<id>` | `updateWorkerProfile` (only `WorkerProfileChanges` fields — never `skills`, `id`, `created_at` or `verification_status`; a `phone` change is the profile's, not the login phone) |
 | `GET /api/marketplace/workers/<id>/service-requests` | `getWorkerInbox` (REQUESTED + ACCEPTED only) |
 | `POST /api/marketplace/service-requests/<id>/accept` | `acceptServiceRequest` (REQUESTED → ACCEPTED) |
 | `POST /api/marketplace/service-requests/<id>/decline` | `declineServiceRequest` (REQUESTED → OPEN) |

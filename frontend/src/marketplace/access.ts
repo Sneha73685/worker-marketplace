@@ -9,7 +9,8 @@ import type { SessionState, SignOutResult } from './session'
  * the safe messages for failures. No React, so they are unit-tested.
  *
  * Route guards decide what the BROWSER shows; they secure nothing. The
- * marketplace's business endpoints still accept any caller.
+ * marketplace's business endpoints enforce the session themselves (M3
+ * customer and M4 worker authorization).
  */
 
 export const SIGN_IN_PATH = `${MARKETPLACE.path}/sign-in`
@@ -89,6 +90,54 @@ export function headerSession(state: SessionState): HeaderSession {
       return { kind: 'signed-in', name: profile.name, roleLabel: ROLE_LABEL[role], homeLabel: ROLE_HOME_LABEL[role], homePath: ROLE_HOME[role] }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// A lost session
+// ---------------------------------------------------------------------------
+
+/** The backend answers (status and `error` code, exactly) that mean the
+ * session a page acts for is gone or is now someone else's: signed out or
+ * expired; another account — of another role, or another customer or
+ * worker — signed in in this browser since the page loaded (the session
+ * cookie is shared by every tab); or the page's own profile ID no longer
+ * being the session's. Nothing else qualifies: a request or worker that
+ * isn't found, a status conflict or a refused value is about the record,
+ * not the session. */
+export const SESSION_LOST_ERRORS: ReadonlyArray<{ status: number; code: string }> = [
+  { status: 401, code: 'not_authenticated' },
+  { status: 403, code: 'wrong_role' },
+  { status: 403, code: 'customer_mismatch' },
+  { status: 404, code: 'customer_not_found' },
+  { status: 404, code: 'worker_not_found' },
+]
+
+/** Whether `error` is one of SESSION_LOST_ERRORS — and nothing else. No
+ * side effects: the recovery code uses it to keep, never discard, records
+ * on such an answer (it says nothing about the record itself). */
+export function isSessionLost(error: unknown): boolean {
+  return error instanceof MarketplaceApiError && SESSION_LOST_ERRORS.some((e) => e.status === error.status && e.code === error.code)
+}
+
+/** Whether `error` says the session was lost; if so, asks the session to
+ * re-read who is signed in (`verify`), so the guarded page shows sign-in or
+ * remounts for the account now signed in. It never retries the call that
+ * failed: the caller reports the failure and stops. A verification already
+ * in flight is not repeated, and nothing stored in the tab (an unconfirmed
+ * submission, a saved request) is touched. */
+export function sessionLost(error: unknown, session: { verify(): boolean }): boolean {
+  const lost = isSessionLost(error)
+  if (lost) session.verify()
+  return lost
+}
+
+/** sessionLost for the customer Marketplace page. There, a 404
+ * `worker_not_found` only ever comes from requesting a worker and means
+ * that WORKER's profile is gone — a fact about the record, not the
+ * session — so it keeps its own handling and never verifies. */
+export function customerSessionLost(error: unknown, session: { verify(): boolean }): boolean {
+  if (error instanceof MarketplaceApiError && error.code === 'worker_not_found') return false
+  return sessionLost(error, session)
 }
 
 // ---------------------------------------------------------------------------

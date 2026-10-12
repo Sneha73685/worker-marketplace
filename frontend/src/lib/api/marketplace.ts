@@ -1,5 +1,6 @@
 import type {
   AccountRole,
+  CustomerServiceRequests,
   CustomerSessionProfile,
   MarketplaceAccount,
   MarketplaceRecommendations,
@@ -12,6 +13,8 @@ import type {
   SignedInAccount,
   SignUpInput,
   WorkerAvailability,
+  WorkerProfile,
+  WorkerProfileChanges,
   WorkerSessionProfile,
   WorkerVerificationStatus,
 } from '../types'
@@ -53,13 +56,15 @@ export class MarketplaceApiError extends Error {
   }
 }
 
+type Method = 'GET' | 'POST' | 'PATCH'
+
 /** One request: the HTTP status and the parsed JSON body of a 2xx
  * response. Failures are MarketplaceApiErrors: `status` null when the
  * backend could not be reached, else the response's status — so a 2xx
  * whose body could not be read or parsed is still recognizable as a
  * success. An aborted request rethrows the abort. */
 async function send(
-  method: 'GET' | 'POST',
+  method: Method,
   path: string,
   body?: object,
   signal?: AbortSignal,
@@ -106,7 +111,7 @@ async function send(
   return { status: response.status, parsed }
 }
 
-async function call(method: 'GET' | 'POST', path: string, body?: object, signal?: AbortSignal): Promise<unknown> {
+async function call(method: Method, path: string, body?: object, signal?: AbortSignal): Promise<unknown> {
   return (await send(method, path, body, signal)).parsed
 }
 
@@ -127,6 +132,13 @@ const ROLES: readonly AccountRole[] = ['customer', 'worker']
 const ACCOUNT_KEYS = ['created_at', 'id', 'phone_verified', 'role']
 const CUSTOMER_PROFILE_KEYS = ['id', 'name', 'zone_id']
 const WORKER_PROFILE_KEYS = ['availability', 'category_id', 'id', 'name', 'verification_status', 'zone_id']
+// The worker's own full profile (GET / PATCH /workers/<id>: the worker row
+// plus its skills), sorted. Anything more is refused.
+const OWN_WORKER_PROFILE_KEYS = [
+  'availability', 'bio', 'category_id', 'created_at', 'id', 'name', 'phone', 'price', 'service_radius_km', 'skills',
+  'verification_status', 'years_experience', 'zone_id',
+]
+const CUSTOMER_REQUESTS_KEYS = ['count', 'customer_id', 'service_requests']
 
 function mapper(route: string) {
   const read = shapeReader(route)
@@ -222,6 +234,21 @@ function mapper(route: string) {
     if (actual.length !== keys.length || actual.some((key, i) => key !== keys[i])) fail(path, `an object with exactly ${keys.join(', ')}`)
   }
 
+  const workerProfile = (raw: unknown): WorkerProfile => {
+    const r = obj(raw, 'response')
+    exactly(r, OWN_WORKER_PROFILE_KEYS, 'response')
+    return { ...worker(r, 'response'), phone: str(r, 'phone', 'response'), createdAt: str(r, 'created_at', 'response') }
+  }
+
+  const customerRequests = (raw: unknown): CustomerServiceRequests => {
+    const r = obj(raw, 'response')
+    exactly(r, CUSTOMER_REQUESTS_KEYS, 'response')
+    const serviceRequests = read.arr(r.service_requests, 'service_requests').map((entry, i) => serviceRequest(entry, `service_requests[${i}]`))
+    const count = int(r, 'count', 'response')
+    if (count !== serviceRequests.length) fail('response.count', `the number of service_requests (${serviceRequests.length})`)
+    return { customerId: str(r, 'customer_id', 'response'), count, serviceRequests }
+  }
+
   const signedIn = (raw: unknown): SignedInAccount => {
     const r = obj(raw, 'response')
     exactly(r, ['account', 'profile'], 'response')
@@ -258,7 +285,7 @@ function mapper(route: string) {
     if (r.signed_out !== true) fail('response.signed_out', 'true')
   }
 
-  return { serviceRequest, recommendations, inbox, demoWorkers, signedIn, signedOut }
+  return { serviceRequest, recommendations, inbox, demoWorkers, signedIn, signedOut, workerProfile, customerRequests }
 }
 
 /** Runs a mapper; a shape error becomes a MarketplaceApiError like any other. */
@@ -352,12 +379,32 @@ export async function requestWorker(requestId: string, workerId: string, signal?
   return mapped(() => mapper('POST /api/marketplace/service-requests/<id>/request-worker').serviceRequest(raw, 'response'))
 }
 
-/** POST …/cancel — the customer's cancel: OPEN → CANCELLED only. Any other
- * status is a 409 `request_not_open` (or `invalid_transition` if the status
- * changed concurrently); the returned record is the persisted request. */
+/** POST …/cancel — the customer's cancel: OPEN, REQUESTED or ACCEPTED →
+ * CANCELLED. A COMPLETED or CANCELLED request is a 409
+ * `request_not_cancellable` (`invalid_transition` if the status changed
+ * concurrently); the returned record is the persisted request. */
 export async function cancelServiceRequest(requestId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
   const raw = await call('POST', `/service-requests/${encodeURIComponent(requestId)}/cancel`, {}, signal)
   return mapped(() => mapper('POST /api/marketplace/service-requests/<id>/cancel').serviceRequest(raw, 'response'))
+}
+
+/** GET /api/marketplace/customers/<id>/service-requests — the signed-in
+ * customer's own requests, newest first. `customerId` must be the
+ * session's own customer profile ID (callers bind it from the session);
+ * another ID is 404 `customer_not_found`. A response for any other
+ * customer, or containing another customer's request, is refused. */
+export async function listCustomerServiceRequests(customerId: string, signal?: AbortSignal): Promise<CustomerServiceRequests> {
+  const raw = await call('GET', `/customers/${encodeURIComponent(customerId)}/service-requests`, undefined, signal)
+  return mapped(() => {
+    const route = 'GET /api/marketplace/customers/<id>/service-requests'
+    const list = mapper(route).customerRequests(raw)
+    const { fail } = shapeReader(route)
+    if (list.customerId !== customerId) fail('response.customer_id', 'the customer that was asked for')
+    list.serviceRequests.forEach((request, i) => {
+      if (request.customerId !== customerId) fail(`service_requests[${i}].customer_id`, 'the customer that was asked for')
+    })
+    return list
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +476,68 @@ export async function getCurrentAccount(signal?: AbortSignal): Promise<SignedInA
 // ID is 403 `worker_mismatch`, and a request not assigned to this worker
 // is 404 `service_request_not_found`. The session decides who acts.
 // ---------------------------------------------------------------------------
+
+/** The camelCase → API field of every change a worker may send. `skills`,
+ * `id`, `created_at` and `verification_status` are deliberately absent. */
+const WORKER_CHANGE_FIELDS: Record<keyof WorkerProfileChanges, string> = {
+  name: 'name',
+  phone: 'phone',
+  zoneId: 'zone_id',
+  serviceRadiusKm: 'service_radius_km',
+  categoryId: 'category_id',
+  yearsExperience: 'years_experience',
+  price: 'price',
+  bio: 'bio',
+  availability: 'availability',
+}
+
+/** The PATCH body for `changes`: only the editable fields that are present
+ * (an `undefined` value is "unchanged", never sent). Throws before anything
+ * is sent for a key outside WorkerProfileChanges — a cast can't smuggle in
+ * `skills` or a read-only field — and for an empty change (the backend
+ * would answer 400 `empty_update`). Values are not validated here: the
+ * backend does that and is the authority. */
+export function workerProfilePatchBody(changes: WorkerProfileChanges): Record<string, unknown> {
+  const body: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(changes)) {
+    if (!Object.hasOwn(WORKER_CHANGE_FIELDS, key)) throw new Error(`${key} is not an editable worker profile field.`)
+    if (value !== undefined) body[WORKER_CHANGE_FIELDS[key as keyof WorkerProfileChanges]] = value
+  }
+  if (Object.keys(body).length === 0) throw new Error('A worker profile update needs at least one change.')
+  return body
+}
+
+/** GET /api/marketplace/workers/<id> — the signed-in worker's own full
+ * profile. `workerId` must be the session's own worker profile ID (callers
+ * bind it from the session); another ID is 404 `worker_not_found`. A
+ * response for any other worker is refused. */
+export async function getWorkerProfile(workerId: string, signal?: AbortSignal): Promise<WorkerProfile> {
+  const raw = await call('GET', `/workers/${encodeURIComponent(workerId)}`, undefined, signal)
+  return mapped(() => ownProfile('GET /api/marketplace/workers/<id>', raw, workerId))
+}
+
+/** PATCH /api/marketplace/workers/<id> — change the signed-in worker's own
+ * profile (only the fields in `changes`; all-or-nothing) and return the
+ * whole updated profile. 400 `invalid_field` / `unknown_field` /
+ * `read_only_field` / `empty_update`; 404 `worker_not_found` for any ID but
+ * the session's own. A `phone` change never changes the login phone. */
+export async function updateWorkerProfile(workerId: string, changes: WorkerProfileChanges, signal?: AbortSignal): Promise<WorkerProfile> {
+  const body = workerProfilePatchBody(changes)
+  const { status, parsed } = await send('PATCH', `/workers/${encodeURIComponent(workerId)}`, body, signal)
+  try {
+    return ownProfile('PATCH /api/marketplace/workers/<id>', parsed, workerId)
+  } catch (error) {
+    // Keep the success status (like createServiceRequest): the update was
+    // committed even though this response can't be used.
+    throw new MarketplaceApiError(error instanceof Error ? error.message : 'The marketplace returned an unexpected response.', status, null)
+  }
+}
+
+function ownProfile(route: string, raw: unknown, workerId: string): WorkerProfile {
+  const profile = mapper(route).workerProfile(raw)
+  if (profile.id !== workerId) shapeReader(route).fail('response.id', 'the worker that was asked for')
+  return profile
+}
 
 /** GET /api/marketplace/workers/<id>/service-requests — REQUESTED and
  * ACCEPTED requests addressed to this worker; 404 `worker_not_found`. */

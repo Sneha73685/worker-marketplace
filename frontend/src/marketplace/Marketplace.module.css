@@ -743,6 +743,17 @@
   color: var(--color-signal);
 }
 
+/* Availability: the badge's word says it; the style only echoes it. */
+.statusBadge[data-availability='available'] {
+  border-color: var(--color-signal);
+  color: var(--color-signal);
+}
+
+.statusBadge[data-availability='unavailable'],
+.statusBadge[data-availability='unknown'] {
+  border-style: dashed;
+}
+
 @media (max-width: 599px) {
   .inlineForm .submit {
     width: 100%;

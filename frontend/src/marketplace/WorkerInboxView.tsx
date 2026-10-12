@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
+import { Link } from 'react-router-dom'
+import { WORKER_PROFILE } from '../app/stages'
 import { EmptyState, ErrorState, LoadingState } from '../ui/StateViews'
 import { MarketplaceApiError } from '../lib/api'
 import { categoryLabel, zoneName } from '../lib/derive'
@@ -8,6 +10,7 @@ import type { Category, MarketplaceServiceRequest, ServiceRequestStatus, Zone } 
 import { useReference } from '../stages/shared/useReference'
 import { STATUS_LABEL, URGENCY_OPTIONS } from './labels'
 import { bindWorkerActions } from './workerInbox'
+import { AVAILABILITY_SCOPE, AVAILABILITY_TEXT, availabilityStatus, INBOX_AVAILABILITY_TEXT } from './workerProfile'
 import type { WorkerAccount } from './workerInbox'
 import styles from './Marketplace.module.css'
 
@@ -235,10 +238,17 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
         <header className={styles.hero}>
           <div className={styles.heroTop}>
             <span className={styles.demoBadge}>Development preview</span>
+            <nav className={styles.heroLinks} aria-label="Other views">
+              <Link to={WORKER_PROFILE.path} className={styles.workbenchLink}>
+                Your profile <span aria-hidden="true">→</span>
+              </Link>
+            </nav>
           </div>
           <h1 className={styles.title}>Worker inbox</h1>
           <p className={styles.lede}>Requests customers have sent you, and the jobs you’ve accepted.</p>
         </header>
+
+        <AvailabilityIndicator availability={account.profile.availability} />
 
         <p className="visually-hidden" role="status" aria-live="polite">
           {announcement}
@@ -291,6 +301,31 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
         </section>
       </div>
     </>
+  )
+}
+
+/** The signed-in worker's availability, as the session last confirmed it
+ * (no extra request: the session is re-checked after a change on the
+ * profile page). Said in words; 'unknown' rather than a guess. It never
+ * hides or disables anything below: existing work is unaffected. */
+function AvailabilityIndicator({ availability }: { availability: unknown }) {
+  const status = availabilityStatus(availability)
+  return (
+    <section className={styles.notice} aria-labelledby="wi-availability-heading">
+      <p>
+        <span className={styles.statusLabel} id="wi-availability-heading">
+          Your availability:
+        </span>{' '}
+        <span className={styles.statusBadge} data-availability={status}>
+          {status === 'unknown' ? 'Not known' : AVAILABILITY_TEXT[status].label}
+        </span>{' '}
+        {INBOX_AVAILABILITY_TEXT[status]}
+      </p>
+      <p className={styles.fieldHint}>
+        {AVAILABILITY_SCOPE}{' '}
+        <Link to={WORKER_PROFILE.path}>Change it on your profile</Link>
+      </p>
+    </section>
   )
 }
 

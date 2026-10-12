@@ -1,5 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { generateRecommendations, getCurrentAccount, listDemoWorkers, MarketplaceApiError, signIn, signOut, signUp } from './marketplace'
+import {
+  generateRecommendations,
+  getCurrentAccount,
+  getWorkerProfile,
+  listCustomerServiceRequests,
+  listDemoWorkers,
+  MarketplaceApiError,
+  signIn,
+  signOut,
+  signUp,
+  updateWorkerProfile,
+  workerProfilePatchBody,
+} from './marketplace'
+import type { WorkerProfileChanges } from '../types'
 import { recommendationApi, searchAgain } from '../../marketplace/recommendationActions'
 
 const WORKER = {
@@ -176,6 +189,11 @@ async function rejection(promise: Promise<unknown>): Promise<MarketplaceApiError
 /** The RequestInit a stubbed fetch was called with (the stub declares no parameters). */
 function requestInit(fetch: { mock: { calls: unknown[][] } }, call = 0): RequestInit {
   return (fetch.mock.calls[call] as [string, RequestInit])[1]
+}
+
+/** The URL a stubbed fetch was called with. */
+function requestUrl(fetch: { mock: { calls: unknown[][] } }, call = 0): string {
+  return (fetch.mock.calls[call] as [string, RequestInit])[0]
 }
 
 function sentBody(fetch: ReturnType<typeof stubFetch>, call = 0): unknown {
@@ -365,5 +383,239 @@ describe('account response validation', () => {
       const error = await rejection(call())
       expect(error.status).toBeNull() // a shape error, not an HTTP status
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Marketplace M7: customer request history and the worker's own profile
+// ---------------------------------------------------------------------------
+
+const CUSTOMER_ID = 'a1b2c3d4-e5f6-4789-8abc-def012345678'
+const OTHER_CUSTOMER_ID = 'b2c3d4e5-f6a7-4890-9bcd-ef0123456789'
+
+function historyRequest(overrides: Record<string, unknown> = {}) {
+  return {
+    id: '0f0e0d0c-0b0a-4908-8706-050403020100', customer_id: CUSTOMER_ID, description: 'Ceiling fan sparks', category_id: 'electrical',
+    zone_id: 'koramangala', budget: 500, urgency: 'soon', status: 'CANCELLED', requested_worker_id: WORKER.id,
+    created_at: '2026-10-10T10:00:00+00:00', requested_at: '2026-10-10T10:05:00+00:00', accepted_at: '2026-10-10T10:10:00+00:00',
+    completed_at: null, cancelled_at: '2026-10-10T11:00:00+00:00', ...overrides,
+  }
+}
+
+const OPEN_REQUEST = historyRequest({
+  id: '1f0e0d0c-0b0a-4908-8706-050403020101', status: 'OPEN', urgency: null, budget: null, category_id: null,
+  requested_worker_id: null, requested_at: null, accepted_at: null, cancelled_at: null, created_at: '2026-10-11T09:00:00+00:00',
+})
+
+const HISTORY = { customer_id: CUSTOMER_ID, count: 2, service_requests: [OPEN_REQUEST, historyRequest()] }
+
+describe('listCustomerServiceRequests', () => {
+  it('GETs the customer’s own list, with no body, and maps it in the server’s order', async () => {
+    const fetch = stubFetch(200, HISTORY)
+
+    const list = await listCustomerServiceRequests(CUSTOMER_ID)
+
+    expect(requestUrl(fetch)).toBe(`/api/marketplace/customers/${CUSTOMER_ID}/service-requests`)
+    expect(requestInit(fetch)).toMatchObject({ method: 'GET', credentials: 'same-origin', headers: {} })
+    expect(requestInit(fetch).body).toBeUndefined()
+    expect(list.customerId).toBe(CUSTOMER_ID)
+    expect(list.count).toBe(2)
+    expect(list.serviceRequests.map((r) => [r.status, r.createdAt])).toEqual([
+      ['OPEN', '2026-10-11T09:00:00+00:00'],
+      ['CANCELLED', '2026-10-10T10:00:00+00:00'],
+    ])
+    // A cancelled request keeps the worker and the timestamps it had.
+    expect(list.serviceRequests[1]).toMatchObject({
+      requestedWorkerId: WORKER.id, requestedAt: '2026-10-10T10:05:00+00:00', acceptedAt: '2026-10-10T10:10:00+00:00',
+      completedAt: null, cancelledAt: '2026-10-10T11:00:00+00:00', urgency: 'soon', budget: 500,
+    })
+    expect(list.serviceRequests[0]).toMatchObject({ categoryId: null, budget: null, urgency: null, requestedWorkerId: null })
+  })
+
+  it('encodes the ID into the path', async () => {
+    const fetch = stubFetch(200, { customer_id: 'a/b', count: 0, service_requests: [] })
+    await listCustomerServiceRequests('a/b')
+    expect(requestUrl(fetch)).toBe('/api/marketplace/customers/a%2Fb/service-requests')
+  })
+
+  it('maps an empty history', async () => {
+    stubFetch(200, { customer_id: CUSTOMER_ID, count: 0, service_requests: [] })
+    await expect(listCustomerServiceRequests(CUSTOMER_ID)).resolves.toEqual({ customerId: CUSTOMER_ID, count: 0, serviceRequests: [] })
+  })
+
+  const malformed: Array<[string, unknown]> = [
+    ['another customer’s list', { ...HISTORY, customer_id: OTHER_CUSTOMER_ID }],
+    ['another customer’s request in the list', { ...HISTORY, service_requests: [OPEN_REQUEST, historyRequest({ customer_id: OTHER_CUSTOMER_ID })] }],
+    ['a count that disagrees with the list', { ...HISTORY, count: 3 }],
+    ['an extra top-level field', { ...HISTORY, next_page: 'x' }],
+    ['a missing count', { customer_id: CUSTOMER_ID, service_requests: [] }],
+    ['an unknown status', { ...HISTORY, count: 1, service_requests: [historyRequest({ status: 'DECLINED' })] }],
+    ['an unknown urgency', { ...HISTORY, count: 1, service_requests: [historyRequest({ urgency: 'asap' })] }],
+    ['a non-string timestamp', { ...HISTORY, count: 1, service_requests: [historyRequest({ cancelled_at: 7 })] }],
+    ['a list that is not an array', { ...HISTORY, service_requests: {} }],
+    ['an array', [HISTORY]],
+  ]
+
+  it.each(malformed)('refuses %s', async (_label, body) => {
+    stubFetch(200, body)
+    const error = await rejection(listCustomerServiceRequests(CUSTOMER_ID))
+    expect(error.status).toBeNull() // a shape error, not an HTTP status
+  })
+
+  it('keeps the backend’s status and code when the list is refused', async () => {
+    stubFetch(404, { error: 'customer_not_found', message: 'no customer' })
+    const error = await rejection(listCustomerServiceRequests(OTHER_CUSTOMER_ID))
+    expect([error.status, error.code]).toEqual([404, 'customer_not_found'])
+  })
+})
+
+const PROFILE = { ...WORKER, phone: '98000 00001', created_at: '2026-10-01T08:00:00+00:00', service_radius_km: 7.5 }
+
+describe('getWorkerProfile', () => {
+  it('GETs the worker’s own profile and maps exactly its fields, phone and created_at included', async () => {
+    const fetch = stubFetch(200, PROFILE)
+
+    const profile = await getWorkerProfile(WORKER.id)
+
+    expect(requestUrl(fetch)).toBe(`/api/marketplace/workers/${WORKER.id}`)
+    expect(requestInit(fetch)).toMatchObject({ method: 'GET', credentials: 'same-origin' })
+    expect(requestInit(fetch).body).toBeUndefined()
+    expect(profile).toEqual({
+      id: WORKER.id, name: 'Arjun Rao', phone: '98000 00001', zoneId: 'koramangala', serviceRadiusKm: 7.5, categoryId: 'electrical',
+      yearsExperience: 9, price: 450, bio: WORKER.bio, verificationStatus: 'verified', availability: 'available',
+      skills: ['electrical_wiring'], createdAt: '2026-10-01T08:00:00+00:00',
+    })
+  })
+
+  it('maps a null bio and no skills', async () => {
+    stubFetch(200, { ...PROFILE, bio: null, skills: [] })
+    expect(await getWorkerProfile(WORKER.id)).toMatchObject({ bio: null, skills: [] })
+  })
+
+  const { phone: _phone, ...withoutPhone } = PROFILE
+  const malformed: Array<[string, unknown]> = [
+    ['another worker’s profile', { ...PROFILE, id: '00000000-0000-4000-8000-000000000000' }],
+    ['an unexpected extra field', { ...PROFILE, login_phone: '9800000001' }],
+    ['a score', { ...PROFILE, score: 0.9 }],
+    ['a missing phone', withoutPhone],
+    ['an unknown availability', { ...PROFILE, availability: 'busy' }],
+    ['an unknown verification status', { ...PROFILE, verification_status: 'pending' }],
+    ['a non-numeric price', { ...PROFILE, price: '450' }],
+    ['non-string skills', { ...PROFILE, skills: [1] }],
+    ['a null response', null],
+  ]
+
+  it.each(malformed)('refuses %s', async (_label, body) => {
+    stubFetch(200, body)
+    const error = await rejection(getWorkerProfile(WORKER.id))
+    expect(error.status).toBeNull()
+  })
+
+  it('keeps the backend’s status and code for another worker’s ID', async () => {
+    stubFetch(404, { error: 'worker_not_found', message: 'no worker' })
+    const error = await rejection(getWorkerProfile('someone-else'))
+    expect([error.status, error.code]).toEqual([404, 'worker_not_found'])
+  })
+})
+
+describe('workerProfilePatchBody', () => {
+  it('maps every editable field to the API name', () => {
+    expect(
+      workerProfilePatchBody({
+        name: 'Arjun', phone: '9800000002', zoneId: 'jayanagar', serviceRadiusKm: 12.5, categoryId: 'plumbing',
+        yearsExperience: 10, price: 500, bio: null, availability: 'unavailable',
+      }),
+    ).toEqual({
+      name: 'Arjun', phone: '9800000002', zone_id: 'jayanagar', service_radius_km: 12.5, category_id: 'plumbing',
+      years_experience: 10, price: 500, bio: null, availability: 'unavailable',
+    })
+  })
+
+  it('sends only what changed: undefined is "unchanged", null is a value', () => {
+    expect(workerProfilePatchBody({ name: undefined, bio: null })).toEqual({ bio: null })
+    expect(workerProfilePatchBody({ availability: 'available' })).toEqual({ availability: 'available' })
+  })
+
+  it.each(['skills', 'id', 'createdAt', 'created_at', 'verificationStatus', 'verification_status', 'zone_id', 'toString'])(
+    'refuses %s, even through a cast',
+    (key) => {
+      expect(() => workerProfilePatchBody({ [key]: 'x' } as unknown as WorkerProfileChanges)).toThrow('not an editable worker profile field')
+    },
+  )
+
+  it('refuses an empty change', () => {
+    expect(() => workerProfilePatchBody({})).toThrow('at least one change')
+    expect(() => workerProfilePatchBody({ price: undefined })).toThrow('at least one change')
+  })
+})
+
+describe('updateWorkerProfile', () => {
+  it('PATCHes the JSON body to the worker’s own profile and maps the updated profile', async () => {
+    const fetch = stubFetch(200, { ...PROFILE, availability: 'unavailable' })
+
+    const profile = await updateWorkerProfile(WORKER.id, { availability: 'unavailable' })
+
+    expect(requestUrl(fetch)).toBe(`/api/marketplace/workers/${WORKER.id}`)
+    expect(requestInit(fetch)).toMatchObject({
+      method: 'PATCH', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{"availability":"unavailable"}',
+    })
+    expect(profile.availability).toBe('unavailable')
+  })
+
+  it('serializes several changes, null included, exactly once', async () => {
+    const fetch = stubFetch(200, PROFILE)
+    await updateWorkerProfile(WORKER.id, { name: 'Arjun Rao', bio: null, serviceRadiusKm: 7.5 })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(sentBody(fetch)).toEqual({ name: 'Arjun Rao', bio: null, service_radius_km: 7.5 })
+  })
+
+  it('sends nothing for an empty or forbidden change', async () => {
+    const fetch = stubFetch(200, PROFILE)
+    await expect(updateWorkerProfile(WORKER.id, {})).rejects.toThrow('at least one change')
+    await expect(updateWorkerProfile(WORKER.id, { skills: [] } as unknown as WorkerProfileChanges)).rejects.toThrow('not an editable')
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('passes the abort signal to fetch and rethrows an abort', async () => {
+    const controller = new AbortController()
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(init.signal).toBe(controller.signal)
+      controller.abort()
+      throw new DOMException('aborted', 'AbortError')
+    })
+    vi.stubGlobal('fetch', fetch)
+    await expect(updateWorkerProfile(WORKER.id, { price: 500 }, controller.signal)).rejects.toThrow('aborted')
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a validation refusal’s status and code', async () => {
+    stubFetch(400, { error: 'invalid_field', message: 'price must be an integer from 1 to 100000, got 0' })
+    const error = await rejection(updateWorkerProfile(WORKER.id, { price: 0 }))
+    expect([error.status, error.code]).toEqual([400, 'invalid_field'])
+  })
+
+  it('keeps the 200 status when the committed update’s response is unusable', async () => {
+    stubFetch(200, { ...PROFILE, id: 'someone-else' })
+    const error = await rejection(updateWorkerProfile(WORKER.id, { price: 500 }))
+    expect(error.status).toBe(200)
+    expect(error.code).toBeNull()
+  })
+
+  it('reports an unreachable backend as status null', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch') }))
+    expect((await rejection(updateWorkerProfile(WORKER.id, { price: 500 }))).status).toBeNull()
+  })
+})
+
+describe('GET and POST are unchanged by PATCH support', () => {
+  it('a GET sends no body and no Content-Type; a POST sends JSON', async () => {
+    const get = stubFetch(200, { count: 0, workers: [] })
+    await listDemoWorkers()
+    expect(requestInit(get)).toMatchObject({ method: 'GET', headers: {} })
+    expect(requestInit(get).body).toBeUndefined()
+
+    const post = stubFetch(200, { signed_out: true })
+    await signOut()
+    expect(requestInit(post)).toMatchObject({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
   })
 })

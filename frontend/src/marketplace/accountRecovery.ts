@@ -493,15 +493,21 @@ export async function settleOwnedPending(
   }
 }
 
-/** The one read restoring a saved request needs. */
+/** What restoring a saved request needs: the one read, and — before a
+ * 404 may release the record — a fresh check that the record's owner is
+ * still the account the browser's shared session belongs to (true only
+ * when confirmed; SessionController.confirmAccount in the app). */
 export interface RestoreApi {
   getRequest(requestId: string, signal: AbortSignal): Promise<MarketplaceServiceRequest>
+  confirmOwner(signal: AbortSignal): Promise<boolean>
 }
 
 export type RestoreOutcome =
   | { kind: 'restored'; request: MarketplaceServiceRequest }
-  /** Gone, or not this customer's: never shown. This account's record is
-   * released; a legacy record stays untouched. */
+  /** Gone, or not this customer's — established only by the backend's own
+   * 404 `service_request_not_found` (which a foreign request also gets) or
+   * by a returned request of another customer: never shown. This
+   * account's record is released; a legacy record stays untouched. */
   | { kind: 'lost' }
   /** Not known right now (offline, server error): every record is kept. */
   | { kind: 'failed'; error: unknown }
@@ -534,7 +540,19 @@ export async function restoreOwnedRequest(
     request = await api.getRequest(saved.serviceRequestId, signal)
   } catch (error) {
     if (signal.aborted) return null
-    if (error instanceof MarketplaceApiError && (error.code === 'service_request_not_found' || error.status === 403)) return lost()
+    // Only the endpoint's own "no such request for you" releases the record.
+    // Every 403 it can return (wrong_role, loopback_only) is about the caller
+    // or the transport, not the request, and a lost session, 5xx or network
+    // failure says nothing about it either: kept, to retry.
+    if (error instanceof MarketplaceApiError && error.status === 404 && error.code === 'service_request_not_found') {
+      // That 404 is about whoever the session cookie — shared by every tab
+      // — belongs to now. Release only once a fresh check confirms that is
+      // still this record's owner; anyone else, or no answer: kept. The
+      // GET is not retried, and a check that fails is "not confirmed".
+      const confirmed = await api.confirmOwner(signal).catch(() => false)
+      if (signal.aborted) return null
+      return confirmed ? lost() : { kind: 'failed', error }
+    }
     return { kind: 'failed', error }
   }
   if (signal.aborted) return null

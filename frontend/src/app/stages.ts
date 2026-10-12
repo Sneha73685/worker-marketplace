@@ -132,9 +132,16 @@ export const ALL_STAGES: StageInfo[] = [BRIEF, ...STAGES]
  */
 export const MARKETPLACE = { id: 'marketplace', label: 'Marketplace', path: '/marketplace' } as const
 
+/** The signed-in customer's request history — under /marketplace for the
+ * customer-facing shell, like the Marketplace itself. */
+export const CUSTOMER_REQUESTS = { id: 'customer-requests', label: 'Your requests', path: '/marketplace/requests' } as const
+
 /** The development Worker Inbox — under /marketplace so it gets the
  * customer-facing shell (no research navigation), not a research stage. */
 export const WORKER_INBOX = { id: 'worker-inbox', label: 'Worker inbox', path: '/marketplace/worker-inbox' } as const
+
+/** The signed-in worker's own profile — under /marketplace, like the inbox. */
+export const WORKER_PROFILE = { id: 'worker-profile', label: 'Your profile', path: '/marketplace/worker-profile' } as const
 
 export function stageById(id: string): StageInfo {
   const stage = ALL_STAGES.find((s) => s.id === id)

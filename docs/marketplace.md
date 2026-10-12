@@ -303,8 +303,10 @@ says so and shows what `/auth/me` says now (usually signed out, as the
 backend clears the cookie even when it fails). If the sign-in can't be
 checked, the header says so and offers **Retry**.
 
-**Role-aware navigation.** `/marketplace` needs a signed-in customer and
-`/marketplace/worker-inbox` a signed-in worker (`RequireRole.tsx`). Other
+**Role-aware navigation.** `/marketplace` and `/marketplace/requests` need
+a signed-in customer; `/marketplace/worker-inbox` and
+`/marketplace/worker-profile` a signed-in worker (`RequireRole.tsx`; see
+"Account pages (Marketplace M7)"). Other
 visitors see a screen in place of the page, never a redirect: sign-in for
 an anonymous visitor; for the other role, an explanation with a link to
 their own screen; "checking" while the session loads; and, when it can't
@@ -621,9 +623,10 @@ sign-in) have no owner.
   it). The legacy record is removed only once the backend confirms it:
   - the request is found and belongs to this customer;
   - or the submission was definitively refused.
-- **Not this customer's:** if the backend says the request under the key
-  belongs to someone else, or refuses the lookup (403), the copy is
-  removed and the legacy record is left as it was.
+- **Not this customer's:** if the request the backend returns under the
+  key belongs to another customer, the copy is removed and the legacy
+  record is left as it was. A refused lookup (any 403) is not that signal:
+  the submission stays pending, both copies kept (see below).
 - **Every other legacy record** stays inert and untouched: never looked
   up, sent, shown, cancelled or acted on. This covers another customer's
   record, one with no customer, and one that can't be read. The page shows
@@ -631,13 +634,32 @@ sign-in) have no owner.
 
 **Ownership denials are never "missing".**
 - A request found under the key that belongs to another customer is never
-  adopted, and no POST follows. The same holds for a lookup the backend
-  refuses (403).
+  adopted, and no POST follows. That returned request is the only
+  ownership signal the contract gives: the backend answers another
+  customer's key exactly like one with nothing committed (404
+  `idempotency_key_not_found`), and never with a 403.
 - Only the backend's own 404 `idempotency_key_not_found` leads to the
-  same-key POST.
+  same-key POST. Any other failed lookup sends nothing.
 - If this account's own pending record's key turns out to hold someone
   else's request, the record stays pending and inert. New submissions in
   this tab wait: start over in a new tab.
+
+**An HTTP 403 alone never establishes ownership.** None of the 403s these
+endpoints can return — `wrong_role`, `loopback_only`, and for the POST
+`customer_mismatch` and `cross_origin_request` — says anything about whose
+record it is. Such refusals, and every other inconclusive failure (a
+signed-out or changed session, a network error, a 5xx, a proxy's 404),
+keep the saved request and the pending submission — its key and payload —
+exactly as they are, to be retried by the customer.
+
+**A saved request is released** only on the restore GET's own 404
+`service_request_not_found` (which another customer's request also gets),
+or when the request returned belongs to another customer — and, for that
+404, only after a fresh check of `/auth/me` (the session's own 'verify'
+check) confirms that the record's owner is still the account signed in.
+The session cookie is shared by every tab, so the 404 describes whoever is
+signed in now: if another account, or nobody, is, or the check fails, the
+record is kept. The GET is not retried.
 
 - **New submission.** Only when nothing is pending: a new key
   (`crypto.randomUUID`, with a `getRandomValues` fallback outside secure
@@ -705,6 +727,187 @@ A legacy saved request that can't be confirmed — the backend no longer has
 it, or says it isn't this customer's — is left untouched and is checked
 again, and reported as not recoverable, each time the page opens in that
 tab.
+
+## Account pages (Marketplace M7)
+
+"Marketplace M7" is this product layer's seventh milestone. It is
+frontend-only: it uses the existing customer and worker endpoints above,
+and changes no backend route, validation rule, authorization check,
+lifecycle, ranking or M6 ledger behavior.
+
+| Route | Who | Page |
+|---|---|---|
+| `/marketplace/requests` | signed-in customer | **Your requests** (`CustomerRequestsView.tsx`, `customerHistory.ts`) |
+| `/marketplace/worker-profile` | signed-in worker | **Your profile**, with availability (`WorkerProfileView.tsx`, `workerProfile.ts`) |
+
+Both sit behind `RequireRole` like the Marketplace and the Worker Inbox,
+are keyed by account (a different account always gets a fresh page), and
+send only the session's own customer or worker profile ID — never one
+from the URL or the page. The Marketplace links to **Your requests**, the
+Worker Inbox to **Your profile**, and each links back.
+
+### Running it locally
+
+From the repository root (README "Backend" and "Frontend"):
+
+    source .venv/bin/activate
+    python -m demo.app             # http://localhost:8000, loopback only
+
+    cd frontend
+    npm install
+    npm run dev                    # http://localhost:5173
+
+The frontend reaches `/api/marketplace` through the Vite proxy at
+`VITE_DEMO_API_BASE` (`frontend/.env`, `http://localhost:8000`). A fresh
+database has no workers; to try the worker pages, seed the fictional demo
+workers and use the printed sign-ins (see "Demo workers"). That writes to
+the local database.
+
+### Your requests (customer)
+
+- **What it shows.** `GET /customers/<own id>/service-requests`, in the
+  backend's order (newest first). The response is checked strictly: exactly
+  `customer_id`, `count` and `service_requests`; `count` equal to the list's
+  length; the list's and every request's `customer_id` the customer asked
+  for. Each request shows its description, service, area, budget and
+  urgency, its status (Open, Worker requested, Accepted, Completed,
+  Cancelled — the Marketplace's own labels) with a one-line explanation,
+  and only the lifecycle times it holds (Created, Sent to a worker,
+  Accepted, Completed, Cancelled).
+- **No worker names.** The list response has none, and a customer can't
+  read worker profiles.
+- **A declined request is Open.** A decline returns it to OPEN and clears
+  its worker and "sent" time, so it shows as Open with only its creation
+  time. The M6 ledger is never read; there is no "declined" status.
+- **Open.** Hands the request to the Marketplace page: it is saved as this
+  account's current request (`accountRecovery.saveCurrentRequest`) — only
+  if it is in the list just loaded — and the page restores it as after any
+  reload (GETs only), where its status, recommendations and **Cancel
+  request** are. The history page itself never changes a request.
+- **Open waits for an unconfirmed request.** While this account has an
+  unconfirmed (or unreadable) submission in the tab, or the tab's storage
+  can't be read, Open is unavailable and the page says why: the
+  Marketplace page resolves a pending submission before restoring a saved
+  request, and adopting it replaces the saved request, so a choice made
+  now would be silently overridden. Nothing is removed or rewritten to get
+  around it.
+- **Refreshing.** The list is loaded when the page opens and when
+  **Refresh** is pressed; it does not refresh itself.
+
+### Your profile (worker)
+
+- **Loading.** `GET /workers/<own id>`. The response must have exactly the
+  worker's fields (the profile plus `phone`, `skills` and `created_at`) and
+  its `id` must be the worker asked for.
+- **Editable.** Exactly eight fields: name, contact phone, area, service,
+  travel distance, years of experience, price per visit, and "About your
+  work" (bio). The contact phone is the profile's; changing it does not
+  change the phone used to sign in.
+- **Read-only.** Verification status, skills and the date the profile was
+  created are shown under "Set by the marketplace"; none can be sent.
+- **Changes only.** A field counts as changed only if its text differs
+  from what was loaded, and only changed fields are checked and sent —
+  an untouched stored value is never re-sent or re-validated. An edit that
+  comes back to the stored value (`8.0` for `8`, a name with extra spaces)
+  is not sent. As at signup, the name and bio are trimmed and the phone is
+  sent as typed; a bio cleared to blank is sent as `null`. With nothing
+  changed, no request is made. The body is `PATCH /workers/<own id>` with
+  only those fields (`updateWorkerProfile`, which also refuses any key
+  outside the editable set before sending).
+- **Checks.** The form checks the backend's limits first (as at signup);
+  the backend validates the whole profile again and is the authority. A
+  backend `400 invalid_field` marks the field its message names, in the
+  page's own words; the server's message, which can echo the value, is
+  never shown. A save is reported as not saved only when the answer proves
+  nothing was written; after a network failure, an unreadable success or a
+  5xx the page says the outcome is unknown and offers **Reload your
+  profile**. A save is sent once and never retried; while it runs, the form
+  is disabled and a second submit is ignored.
+- **The header afterwards.** After a successful save the page shows the
+  profile the backend returned, then re-checks the session
+  (`SessionController.confirmAccount`, the session's own 'verify' check)
+  so the header shows the new name. That is a separate outcome: if the
+  check can't confirm the account, the page still says the profile was
+  saved, and adds that the header may not show it until the next sign-in
+  check or a reload.
+
+### Availability (worker)
+
+- **Two values only:** `available` and `unavailable`. Anything else is
+  refused before sending, and a response with any other value is refused.
+- **The switch.** "Mark me as unavailable" / "Mark me as available" on
+  **Your profile** sends `PATCH /workers/<own id>` with exactly
+  `{"availability": …}` — never anything from the details form, whose
+  unsaved edits are kept (fields still showing the old record take the
+  saved one). It is saved once, never retried, and only one save (details
+  or availability) runs at a time. The session is then re-checked as after
+  a details save, again as a separate outcome.
+- **What it affects** (shown beside the switch and in the inbox):
+  "Availability affects new recommendations and new requests only. It does
+  not cancel existing assignments or change previously generated
+  recommendations." This is the backend's behavior: unavailable workers
+  never reach the candidate filter for a new recommendation set, and
+  `request-worker` refuses them (409 `worker_not_available`); work already
+  assigned to them can still be accepted, declined and completed; stored
+  recommendation sets are never rewritten, so a customer can still see an
+  unavailable worker in an earlier set but cannot request them.
+- **The inbox indicator.** The Worker Inbox shows "Your availability:
+  Available / Unavailable" in words, from the signed-in session's profile
+  (no extra request), with what it means and a link to change it. A value
+  that isn't one of the two shows "Not known", never a guess. The inbox
+  list and its actions are unchanged whatever the availability.
+
+### Lost sessions and account switching
+
+The session cookie is shared by every tab, so a page can find mid-way that
+it is signed out, or that another account signed in elsewhere. The
+backend answers that are treated as a lost session are exactly
+(`access.ts` `SESSION_LOST_ERRORS`):
+
+| Status | Code |
+|---|---|
+| 401 | `not_authenticated` |
+| 403 | `wrong_role` |
+| 403 | `customer_mismatch` |
+| 404 | `customer_not_found` |
+| 404 | `worker_not_found` |
+
+On one of these a page asks the session to re-read `/auth/me`
+(`sessionLost` → `verify`), shows a fixed message, and stops: the call
+that failed is never retried, and nothing else is sent. One check runs at
+a time, so several failures cause one `/auth/me`. If someone else (or no
+one) is signed in, the guarded page remounts for that account or shows
+sign-in; if the same account is, the page stays and the customer or worker
+can try again. When loading finds the session lost, Your requests clears
+its list and Your profile its profile; after a refused profile save, the
+form (unsaved) stays until the check answers. Lost-session handling is on
+the Marketplace page, Your requests and Your profile; the Worker Inbox
+keeps its earlier error handling (a failed inbox read shows an error with
+**Retry**; a refused action reloads the inbox and says so neutrally). On the Marketplace page a `404 worker_not_found` comes only
+from requesting a worker whose profile is gone, so it keeps its own
+message there and is not a lost session. `403 worker_mismatch` is never a
+lost session. No record is changed on a lost session: a pending submission
+keeps its key and payload, and a saved request stays saved (see
+"Ownership denials are never "missing"" and "A saved request is released"
+above).
+
+### Limitations
+
+- The pages refresh only when opened or when **Refresh** / **Reload your
+  profile** is pressed; there is no polling. Statuses on Your requests are
+  as of the last load.
+- If the session re-check after a save can't confirm the account, the
+  header (and the inbox's availability) show the previous profile until
+  the next check — on returning to the tab after a minute, or a reload.
+- A session re-check already in progress is not reused for confirming an
+  owner, so a 404 that arrives during one keeps the saved request (to be
+  checked again on a later load) rather than releasing it.
+- Two tabs editing the same worker profile: the last save wins, per field.
+- Which field a backend `invalid_field` is about is read from the start of
+  its message; if that wording changed, the error would show as general.
+- The frontend's tests are unit and source-level tests (Vitest, no DOM);
+  there are no browser or DOM integration tests, so these pages are
+  verified in a browser by hand.
 
 ## Service-request lifecycle
 
@@ -1401,6 +1604,11 @@ records and endpoints above, not on simulated research tasks:
   worker-request attempts and recommendation attribution, and a read-only
   outcome report by model version (see "Lifecycle events" and "Outcome
   report").
+- Marketplace M7: customer request history, the worker's own profile with
+  changes-only editing, and worker availability with an inbox indicator;
+  lost-session handling on the Marketplace, Your requests and Your profile
+  pages; and recovery that keeps saved and pending records on inconclusive
+  failures (see "Account pages (Marketplace M7)").
 
 **Not built / accepted limitations.**
 - **Account-less and disabled workers** stay in the recommendation pool

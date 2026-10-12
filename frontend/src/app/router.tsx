@@ -1,8 +1,10 @@
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { AppShell } from '../shell/AppShell'
-import { ALL_STAGES, MARKETPLACE, WORKER_INBOX } from './stages'
+import { ALL_STAGES, CUSTOMER_REQUESTS, MARKETPLACE, WORKER_INBOX, WORKER_PROFILE } from './stages'
 import { MarketplaceView } from '../marketplace/MarketplaceView'
+import { CustomerRequestsView } from '../marketplace/CustomerRequestsView'
 import { WorkerInboxView } from '../marketplace/WorkerInboxView'
+import { WorkerProfileView } from '../marketplace/WorkerProfileView'
 import { RequireRole } from '../marketplace/RequireRole'
 import { SignInView } from '../marketplace/SignInView'
 import { SIGN_IN_PATH } from '../marketplace/access'
@@ -41,7 +43,7 @@ export function AppRouter() {
         <Route index element={<LegacyRedirect to={MARKETPLACE.path} />} />
         {/* Role guards choose what the browser shows and hand each page the
             signed-in account; they do not secure the marketplace API, whose
-            business endpoints accept any caller. Keyed by account, so a
+            business endpoints enforce the session themselves. Keyed by account, so a
             different account always gets a fresh page (no state carries over). */}
         <Route
           path={MARKETPLACE.path.slice(1)}
@@ -52,10 +54,26 @@ export function AppRouter() {
           }
         />
         <Route
+          path={CUSTOMER_REQUESTS.path.slice(1)}
+          element={
+            <RequireRole role="customer" title="Your requests">
+              {(account) => <CustomerRequestsView key={account.account.id} account={account} />}
+            </RequireRole>
+          }
+        />
+        <Route
           path={WORKER_INBOX.path.slice(1)}
           element={
             <RequireRole role="worker" title="Worker inbox">
               {(account) => <WorkerInboxView key={account.account.id} account={account} />}
+            </RequireRole>
+          }
+        />
+        <Route
+          path={WORKER_PROFILE.path.slice(1)}
+          element={
+            <RequireRole role="worker" title="Your profile">
+              {(account) => <WorkerProfileView key={account.account.id} account={account} />}
             </RequireRole>
           }
         />

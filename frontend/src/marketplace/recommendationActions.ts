@@ -1,5 +1,6 @@
 import { generateRecommendations, getLatestRecommendations, MarketplaceApiError } from '../lib/api'
 import type { MarketplaceRecommendations, MarketplaceServiceRequest } from '../lib/types'
+import { isSessionLost } from './access'
 
 /**
  * The customer Marketplace's recommendation reads and writes, kept free of
@@ -29,7 +30,9 @@ export async function generateOnce(api: RecommendationApi, requestId: string, si
   try {
     return await api.generate(requestId, signal)
   } catch (error) {
-    if (signal.aborted) throw error
+    // A lost session refused the POST before anything was stored, and a
+    // read now would be made for whoever is signed in instead: report it.
+    if (signal.aborted || isSessionLost(error)) throw error
     try {
       return await api.getLatest(requestId, signal)
     } catch {
@@ -70,7 +73,9 @@ export type SearchAgainOutcome =
    * backend answered success but its response could not be read or
    * validated — a new set may well be stored, and Refresh status (a GET)
    * will show it. */
-  | { kind: 'failed'; message: string; code: string | null; uncertain: boolean }
+  /** `error`: only when the session was lost (access.ts isSessionLost),
+   * so the page can re-check the session; absent for every other failure. */
+  | { kind: 'failed'; message: string; code: string | null; uncertain: boolean; error?: unknown }
 
 const KEEP = 'Your earlier result is still shown.'
 
@@ -94,7 +99,8 @@ export async function searchAgain(api: RecommendationApi, shown: MarketplaceReco
         message: `The search may have saved a new result, but its response couldn’t be read. ${KEEP} Use Refresh status to load the latest saved result.`,
       }
     }
-    return { kind: 'failed', uncertain: false, message: searchAgainError(error), code: error instanceof MarketplaceApiError ? error.code : null }
+    const code = error instanceof MarketplaceApiError ? error.code : null
+    return { kind: 'failed', uncertain: false, message: searchAgainError(error), code, ...(isSessionLost(error) ? { error } : {}) }
   }
   if (data.request.id !== shown.request.id || data.recommendationSet.id === shown.recommendationSet.id) {
     return { kind: 'failed', uncertain: false, message: `The marketplace didn’t return a new search. ${KEEP} Try Search again.`, code: null }

@@ -8,8 +8,9 @@ import type { SignedInAccount, SignUpInput } from '../lib/types'
  * returned — the validated SignedInAccount — and never a password, token,
  * phone number or cookie value.
  *
- * Signing in here protects nothing by itself: the marketplace's business
- * endpoints do not check the session yet.
+ * This state only decides what the browser shows: the marketplace's
+ * business endpoints check the session themselves, acting only for the
+ * signed-in customer (M3) or worker (M4).
  */
 
 export type SessionState =
@@ -142,6 +143,19 @@ export function watchVisibility(source: VisibilitySource, onVisible: () => void)
 // Controller: the model plus the API calls, still without React
 // ---------------------------------------------------------------------------
 
+/** `promise`'s value, or null once `signal` aborts (the caller stops
+ * waiting; the shared check itself carries on). */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | null> {
+  return new Promise((resolve) => {
+    const onAbort = () => resolve(null)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then((value) => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(signal.aborted ? null : value)
+    })
+  })
+}
+
 /** The API calls the session needs (lib/api in the app, fakes in tests). */
 export interface SessionApi {
   getCurrentAccount(signal?: AbortSignal): Promise<SignedInAccount | null>
@@ -151,6 +165,17 @@ export interface SessionApi {
 }
 
 export type SignOutResult = { ok: true } | { ok: false; error: unknown }
+
+/** Who a fresh /auth/me said is signed in, compared with one account
+ * (SessionController.confirmAccount). 'unknown' whenever that could not be
+ * established by a check started for the purpose: it never means "someone
+ * else". */
+export type AccountCheck = 'confirmed' | 'not-this-account' | 'unknown'
+
+/** How one restore ended: answered (and whether that answer was applied,
+ * i.e. not made stale by a newer sign-in or sign-out), or not answered at
+ * all (failed or aborted). */
+type RestoreResult = { kind: 'answered'; account: SignedInAccount | null; applied: boolean } | { kind: 'unanswered' }
 
 /**
  * Owns one SessionModel and runs restores and sign-in/sign-out against a
@@ -194,27 +219,36 @@ export class SessionController {
   }
 
   private start(reason: RestoreReason): boolean {
-    if (!this.active || !shouldRestore(this.model, reason, this.clock())) return false
+    return this.run(reason) !== null
+  }
+
+  /** Start a restore if one may start now (see `start`); null if not. The
+   * promise says how THIS restore ended; it never rejects. */
+  private run(reason: RestoreReason): Promise<RestoreResult> | null {
+    if (!this.active || !shouldRestore(this.model, reason, this.clock())) return null
     const token = ++this.nextToken
     const controller = new AbortController()
     this.inFlight = { token, controller }
     this.dispatch({ type: 'restore-started', token })
-    this.api.getCurrentAccount(controller.signal).then(
-      (account) => {
+    return this.api.getCurrentAccount(controller.signal).then(
+      (account): RestoreResult => {
+        // Applied only if no newer sign-in, sign-out or abort replaced it.
+        const applied = this.active && this.model.restoring === token
         if (this.active) this.dispatch({ type: 'restore-succeeded', token, account, at: this.clock() })
+        return { kind: 'answered', account, applied }
       },
-      (error: unknown) => {
+      (error: unknown): RestoreResult => {
         if (controller.signal.aborted) {
           // An abort is not an answer: never a failure, never "signed out".
           this.dispatch({ type: 'restore-cancelled', token })
         } else if (this.active) {
           this.dispatch({ type: 'restore-failed', token, message: restoreFailureMessage(error), at: this.clock() })
         }
+        return { kind: 'unanswered' }
       },
     ).finally(() => {
       if (this.inFlight?.token === token) this.inFlight = null
     })
-    return true
   }
 
   /** Abort the restore in flight. Its token is released synchronously, so
@@ -250,6 +284,41 @@ export class SessionController {
   /** Ask again after `unavailable`. */
   retry(): boolean {
     return this.start('retry')
+  }
+
+  /** Ask /auth/me who is signed in now, because a business call said the
+   * session this page acts for is gone or belongs to someone else
+   * (access.ts `sessionLost`). The existing 'verify' restore: never a
+   * second one while one is in flight; a known state keeps showing until
+   * the answer arrives; a failure never signs anyone out; an answer made
+   * stale by a newer sign-in or sign-out is ignored. It re-reads the
+   * identity only — it never retries the call that failed, and it touches
+   * no stored submission or saved request. Returns whether it started. */
+  verify(): boolean {
+    return this.start('verify')
+  }
+
+  /** Whether `accountId` is the account signed in NOW — asked because a
+   * business answer (a 404 that would release a saved record) only
+   * describes whoever the browser's shared session cookie belongs to.
+   *
+   * It is `verify()` with its answer reported: it starts the same 'verify'
+   * restore (one /auth/me, applied to the shared state as usual, so a
+   * different account or a signed-out session is shown at once), and says
+   * 'confirmed' only if THAT restore was answered, its answer was applied
+   * (no newer sign-in or sign-out replaced it), and it names `accountId`.
+   * A restore already in flight is not reused — it may have been asked
+   * before the business call — so it is 'unknown', as is a failed or
+   * aborted check, an inactive controller, or `signal` aborting first. A
+   * signed-out answer or another account is 'not-this-account'. One check
+   * per call: never retried, never looped. */
+  async confirmAccount(accountId: string, signal?: AbortSignal): Promise<AccountCheck> {
+    if (signal?.aborted) return 'unknown'
+    const run = this.run('verify')
+    if (!run) return 'unknown'
+    const result = signal ? await untilAborted(run, signal) : await run
+    if (!result || result.kind !== 'answered' || !result.applied) return 'unknown'
+    return result.account?.account.id === accountId ? 'confirmed' : 'not-this-account'
   }
 
   /** The page became visible: recheck a known state (rate-limited, never twice at once). */

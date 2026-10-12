@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent, ReactNode, RefObject } from 'react'
 import { Link } from 'react-router-dom'
+import { CUSTOMER_REQUESTS } from '../app/stages'
 import { EmptyState, ErrorState, LoadingState } from '../ui/StateViews'
 import {
   cancelServiceRequest,
@@ -29,6 +30,8 @@ import type { PendingState, Resolution, SubmissionApi } from './pendingSubmissio
 import type { PendingRequestPayload } from './requestRecovery'
 import { readAccountRecovery, recoveryOwner, restoreOwnedRequest, settleOwnedPending, startSubmission } from './accountRecovery'
 import type { CustomerAccount, RestoreApi, SavedRequest, Settled } from './accountRecovery'
+import { customerSessionLost } from './access'
+import { useMarketplaceSession } from './sessionContext'
 import { WorkerCard } from './WorkerCard'
 import styles from './Marketplace.module.css'
 
@@ -57,6 +60,16 @@ const BLOCKED_MESSAGE =
   'New requests are paused in this tab: an unfinished request saved here couldn’t be read, and it won’t be replaced. Open the marketplace in a new tab to start over.'
 
 const OFFLINE_HINT = 'For developers: start the backend from the repository root with python -m demo.app.'
+
+/** A call refused because the session was lost (access.ts
+ * customerSessionLost): the session is being re-checked, and nothing is
+ * retried or sent again on its own. Fixed wording. */
+const SESSION_LOST_MESSAGE =
+  'Your sign-in may have changed, so this wasn’t done and nothing was sent again. We’re checking who’s signed in — if you’re still signed in, try again.'
+
+/** The same, for a submission that stays pending (same key, same payload). */
+const PENDING_SESSION_LOST_MESSAGE =
+  'Your sign-in may have changed, so your request couldn’t be confirmed. It’s still saved in this tab, unchanged, and won’t be sent again until you press “Retry sending request”. We’re checking who’s signed in.'
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Something went wrong. Please try again.'
@@ -113,8 +126,6 @@ function isOffline(error: unknown): boolean {
 
 /** The backend calls the submission protocol makes (pendingSubmission.ts). */
 const SUBMISSION_API: SubmissionApi = { lookup: getServiceRequestByIdempotencyKey, create: createServiceRequest }
-/** The one read that restores a saved request (accountRecovery.ts). */
-const RESTORE_API: RestoreApi = { getRequest: getServiceRequest }
 
 /** The statuses the backend lets a customer cancel from (marketplace/db.py
  * CUSTOMER_CANCELLABLE_STATUSES): every one that is not final, so a worker
@@ -188,6 +199,10 @@ function samePayload(a: PendingRequestPayload, b: PendingRequestPayload): boolea
  */
 export function MarketplaceView({ account }: { account: CustomerAccount }) {
   const { zones, categories } = useReference()
+  // The shared sign-in session (not `session` below, which is this page's
+  // request): only asked to re-check who is signed in — after a lost
+  // session, or before a 404 may release this account's saved request.
+  const auth = useMarketplaceSession()
   // Who this page acts for: from the session, fixed for this mount (the
   // page is keyed by account).
   const [owner] = useState(() => recoveryOwner(account))
@@ -299,6 +314,26 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
     }
   }, [recs])
 
+  /** Whether `error` says the session was lost; if so the session is
+   * re-checked (once, however many calls report it). The caller shows
+   * SESSION_LOST_MESSAGE and stops: the failed call is never retried, and
+   * no record is changed — a pending submission keeps its key and payload,
+   * the saved request stays saved. Call it once per error. */
+  function lostSession(error: unknown): boolean {
+    return customerSessionLost(error, auth)
+  }
+
+  /** An unconfirmed submission's message (it stays pending either way). */
+  function unresolvedFeedback(resolution: Extract<Resolution, { kind: 'unresolved' }>): { message: string; offline: boolean } {
+    if (resolution.reason === 'ambiguous' && lostSession(resolution.error)) return { message: PENDING_SESSION_LOST_MESSAGE, offline: false }
+    return unresolvedMessage(resolution)
+  }
+
+  /** A failed load of workers, in words a customer can act on. */
+  function workersErrorMessage(error: unknown): string {
+    return lostSession(error) ? SESSION_LOST_MESSAGE : recommendationErrorMessage(error)
+  }
+
   /** Claim the single operation slot; null if another operation holds it. */
   function begin(): AbortController | null {
     if (opRef.current) return null
@@ -409,7 +444,7 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
       return 'ready'
     } catch (error) {
       if (signal.aborted) return 'aborted'
-      setRecs({ status: 'error', message: recommendationErrorMessage(error) })
+      setRecs({ status: 'error', message: workersErrorMessage(error) })
       return 'error'
     }
   }
@@ -459,7 +494,7 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
         return
       }
       if (resolution.kind === 'unresolved') {
-        setFormError(unresolvedMessage(resolution))
+        setFormError(unresolvedFeedback(resolution))
         setAnnouncement('Your request could not be confirmed yet.')
         return
       }
@@ -488,7 +523,7 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
         )
       } catch (error) {
         if (signal.aborted) return
-        setRecs({ status: 'error', message: recommendationErrorMessage(error) })
+        setRecs({ status: 'error', message: workersErrorMessage(error) })
         setAnnouncement('Your request was created, but workers could not be loaded.')
       }
     } catch (error) {
@@ -526,7 +561,7 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
       const resolution = await settlePending(signal)
       if (!resolution) return
       if (resolution.kind === 'unresolved') {
-        setFormError(unresolvedMessage(resolution))
+        setFormError(unresolvedFeedback(resolution))
         setAnnouncement('Your earlier request could not be confirmed yet.')
         return
       }
@@ -608,7 +643,7 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
           return
         }
         if (resolution.kind === 'unresolved') {
-          setFormError(unresolvedMessage(resolution))
+          setFormError(unresolvedFeedback(resolution))
           setAnnouncement('Your last request could not be confirmed yet.')
           // Kept, key and payload unchanged; Submit retries it. The older
           // saved request stays saved and is restored once this resolves —
@@ -646,7 +681,13 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
   async function restoreSaved(signal: AbortSignal) {
     const saved = pendingRecovery.current
     if (!saved) return
-    const outcome = await restoreOwnedRequest(owner, saved, RESTORE_API, signal)
+    // The read that restores it, and — before a 404 releases it — a fresh
+    // check that this page's account is still the one signed in.
+    const restoreApi: RestoreApi = {
+      getRequest: getServiceRequest,
+      confirmOwner: async (check) => (await auth.confirmAccount(owner.accountId, check)) === 'confirmed',
+    }
+    const outcome = await restoreOwnedRequest(owner, saved, restoreApi, signal)
     if (!outcome || signal.aborted) return
     if (outcome.kind === 'lost') {
       pendingRecovery.current = null
@@ -661,7 +702,9 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
       return
     }
     if (outcome.kind === 'failed') {
-      setRecovery({ status: 'failed', message: errorMessage(outcome.error), offline: isOffline(outcome.error) })
+      // Kept either way: a lost session never releases the saved request.
+      const message = lostSession(outcome.error) ? SESSION_LOST_MESSAGE : errorMessage(outcome.error)
+      setRecovery({ status: 'failed', message, offline: isOffline(outcome.error) })
       setAnnouncement('Your saved request could not be restored right now.')
       return
     }
@@ -684,7 +727,7 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
         setAnnouncement(`Restored your saved request. Status: ${STATUS_LABEL[request.status].toLowerCase()}.`)
       } else {
         // Retry is refresh(): it reads the stored set before generating one.
-        setRecs({ status: 'error', message: noneStored ? 'No workers have been loaded for this request yet.' : recommendationErrorMessage(error) })
+        setRecs({ status: 'error', message: noneStored ? 'No workers have been loaded for this request yet.' : workersErrorMessage(error) })
         setAnnouncement('Restored your saved request, but its workers could not be loaded.')
       }
     }
@@ -722,7 +765,7 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
       setAnnouncement(`Updated. Request status: ${STATUS_LABEL[current.status].toLowerCase()}.`)
     } catch (error) {
       if (signal.aborted) return
-      const message = errorMessage(error)
+      const message = lostSession(error) ? SESSION_LOST_MESSAGE : errorMessage(error)
       setRecs((r) => (r.status === 'ready' ? r : { status: 'error', message }))
       setRefreshError(message)
     } finally {
@@ -753,7 +796,7 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
     try {
       const outcome = await searchAgain(recommendationApi, shown, signal)
       if (outcome.kind === 'failed') {
-        setSearchError({ message: outcome.message, uncertain: outcome.uncertain })
+        setSearchError(lostSession(outcome.error) ? { message: SESSION_LOST_MESSAGE, uncertain: false } : { message: outcome.message, uncertain: outcome.uncertain })
         setAnnouncement('')
         if (outcome.code === 'request_not_open') {
           try {
@@ -797,6 +840,10 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
       setAnnouncement(`Request sent to ${workerName ?? 'the worker'}. Waiting for them to accept.`)
     } catch (error) {
       if (signal.aborted) return
+      if (lostSession(error)) {
+        setRequestError({ workerId, message: SESSION_LOST_MESSAGE })
+        return
+      }
       setRequestError({ workerId, message: requestErrorMessage(error) })
       if (error instanceof MarketplaceApiError && error.code === 'request_not_open') {
         try {
@@ -839,6 +886,10 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
       if (signal.aborted) return
       restoreCancelFocus.current = true
       setAnnouncement('')
+      if (lostSession(error)) {
+        setCancelError(`Your request was not cancelled. ${SESSION_LOST_MESSAGE}`)
+        return
+      }
       const conflict =
         error instanceof MarketplaceApiError &&
         (error.code === 'request_not_cancellable' || error.code === 'request_not_open' || error.code === 'invalid_transition')
@@ -877,6 +928,9 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
           <div className={styles.heroTop}>
             <span className={styles.demoBadge}>Development preview</span>
             <nav className={styles.heroLinks} aria-label="Other views">
+              <Link to={CUSTOMER_REQUESTS.path} className={styles.workbenchLink}>
+                Your requests <span aria-hidden="true">→</span>
+              </Link>
               <Link to="/brief" className={styles.workbenchLink}>
                 Research Workbench <span aria-hidden="true">→</span>
               </Link>
@@ -1131,9 +1185,9 @@ function RequestSummary({ request, zones, categories }: { request: MarketplaceSe
 }
 
 /** The persisted request's status, in words, plus the customer's cancel
- * action — offered only while the backend status is OPEN (the only status
- * the backend lets a customer cancel). A requested worker has NOT accepted
- * until the backend says ACCEPTED. */
+ * action — offered only while the backend status is OPEN, REQUESTED or
+ * ACCEPTED (CANCELLABLE_STATUSES); the backend re-checks it. A requested
+ * worker has NOT accepted until the backend says ACCEPTED. */
 function RequestStatus({
   request,
   recs,

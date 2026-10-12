@@ -47,6 +47,14 @@ const notFound = () => new MarketplaceApiError('no request under this key', 404,
 const offline = () => new MarketplaceApiError('We couldn’t reach the marketplace.', null, null)
 const serverError = () => new MarketplaceApiError('an unexpected server error occurred', 500, 'internal_error')
 const forbidden = () => new MarketplaceApiError('not yours', 403, 'forbidden')
+/** Every 403 a lookup or create can actually get, plus unknown ones: none says whose request a key holds. */
+const refusals = () => [
+  forbidden(),
+  new MarketplaceApiError('x', 403, null),
+  new MarketplaceApiError('this server only accepts local connections', 403, 'loopback_only'),
+  new MarketplaceApiError('cross-origin request refused', 403, 'cross_origin_request'),
+  new MarketplaceApiError('this needs a customer account', 403, 'wrong_role'),
+]
 
 type Step<T> = T | Error
 
@@ -181,19 +189,23 @@ describe('resolvePendingSubmission', () => {
     expect(await resolvePendingSubmission(RECORD, api, signal(), { lookupFirst: false })).toMatchObject({ kind: 'unresolved', reason: 'not-owned' })
   })
 
-  it('a refused lookup (403) is an ownership denial: never "missing", never followed by a POST', async () => {
-    const api = scriptedApi([forbidden()], [])
-    expect(await resolvePendingSubmission(RECORD, api, signal(), { lookupFirst: true })).toMatchObject({ kind: 'unresolved', reason: 'not-owned' })
-    expect(api.create).not.toHaveBeenCalled()
+  it('a refused lookup (any 403) is not an ownership denial: unknown, kept, never "missing", never followed by a POST', async () => {
+    for (const refusal of refusals()) {
+      const api = scriptedApi([refusal], [])
+      expect(await resolvePendingSubmission(RECORD, api, signal(), { lookupFirst: true })).toEqual({ kind: 'unresolved', reason: 'ambiguous', error: refusal })
+      expect(api.create).not.toHaveBeenCalled()
+    }
   })
 
-  it('a refused lookup after an unreadable success or a key conflict is a denial too', async () => {
-    const unreadable = scriptedApi([forbidden()], [new MarketplaceApiError('x', 201, null)])
-    expect(await resolvePendingSubmission(RECORD, unreadable, signal(), { lookupFirst: false })).toMatchObject({ reason: 'not-owned' })
-    const conflict = scriptedApi([forbidden()], [new MarketplaceApiError('x', 409, 'idempotency_key_reused')])
-    expect(await resolvePendingSubmission(RECORD, conflict, signal(), { lookupFirst: false })).toMatchObject({ reason: 'not-owned' })
-    expect(unreadable.create).toHaveBeenCalledTimes(1)
-    expect(conflict.create).toHaveBeenCalledTimes(1)
+  it('a refused lookup after an unreadable success or a key conflict stays unknown, with no second POST', async () => {
+    for (const refusal of refusals()) {
+      const unreadable = scriptedApi([refusal], [new MarketplaceApiError('x', 201, null)])
+      expect(await resolvePendingSubmission(RECORD, unreadable, signal(), { lookupFirst: false })).toMatchObject({ kind: 'unresolved', reason: 'ambiguous' })
+      const conflict = scriptedApi([refusal], [new MarketplaceApiError('x', 409, 'idempotency_key_reused')])
+      expect(await resolvePendingSubmission(RECORD, conflict, signal(), { lookupFirst: false })).toEqual({ kind: 'unresolved', reason: 'ambiguous', error: refusal })
+      expect(unreadable.create).toHaveBeenCalledTimes(1)
+      expect(conflict.create).toHaveBeenCalledTimes(1)
+    }
   })
 
   it('an aborted POST is unresolved, even if the error looks definite', async () => {
@@ -213,8 +225,16 @@ describe('resolveOrphanedSubmission', () => {
     expect(await resolveOrphanedSubmission({ idempotencyKey: KEY, customerId: CUSTOMER }, api, signal())).toMatchObject({ kind: 'adopted', via: 'lookup' })
   })
 
-  it('a refused lookup is a denial and never POSTs', async () => {
-    const api = scriptedApi([forbidden()], [])
+  it('a refused lookup (any 403) stays unknown and never POSTs', async () => {
+    for (const refusal of refusals()) {
+      const api = scriptedApi([refusal], [])
+      expect(await resolveOrphanedSubmission({ idempotencyKey: KEY, customerId: CUSTOMER }, api, signal())).toEqual({ kind: 'unresolved', reason: 'ambiguous', error: refusal })
+      expect(api.create).not.toHaveBeenCalled()
+    }
+  })
+
+  it('a request of another customer found by key is still an ownership denial, never POSTed', async () => {
+    const api = scriptedApi([serviceRequest({ customerId: 'ffffffff-ffff-4fff-8fff-ffffffffffff' })], [])
     expect(await resolveOrphanedSubmission({ idempotencyKey: KEY, customerId: CUSTOMER }, api, signal())).toMatchObject({ reason: 'not-owned' })
     expect(api.create).not.toHaveBeenCalled()
   })
@@ -246,8 +266,7 @@ describe('classifyLookupFailure — only the backend’s own 404 may lead to a P
     expect(classifyLookupFailure(notFound())).toBe('missing')
     expect(classifyLookupFailure(new MarketplaceApiError('x', 404, 'not_found'))).toBe('failed')
     expect(classifyLookupFailure(new MarketplaceApiError('x', 404, null))).toBe('failed')
-    expect(classifyLookupFailure(forbidden())).toBe('denied')
-    expect(classifyLookupFailure(new MarketplaceApiError('x', 403, null))).toBe('denied')
+    for (const refusal of refusals()) expect(classifyLookupFailure(refusal)).toBe('failed')
     expect(classifyLookupFailure(offline())).toBe('failed')
     expect(classifyLookupFailure(serverError())).toBe('failed')
     expect(classifyLookupFailure(new Error('x'))).toBe('failed')

@@ -15,9 +15,14 @@
  * reload or lookup 404 never ends it: a lookup 404 only means "nothing
  * committed yet", so it is followed by the same POST again.
  *
- * A request found under the key that belongs to another customer, or a
- * lookup the backend refuses (403), is an ownership denial: never adopted,
- * never followed by a POST.
+ * A request found under the key that belongs to another customer is an
+ * ownership denial: never adopted, never followed by a POST. That body is
+ * the only evidence of one — the backend answers another customer's key
+ * exactly like a key with nothing committed (404), and none of the 403s
+ * these endpoints can return (wrong_role, loopback_only, and for the POST
+ * customer_mismatch, cross_origin_request) says anything about whose
+ * request a key holds. So a refused lookup, like any other failed one,
+ * leaves the submission pending, unchanged and un-POSTed.
  *
  * Everything here is free of React and of real storage/network so the
  * protocol can be tested directly (pendingSubmission.test.ts). Where the
@@ -67,8 +72,8 @@ export type Resolution =
    * attempt's outcome is not known; 'inconsistent': the backend's answer
    * contradicts the stored submission; 'orphaned': the stored payload is
    * unusable and nothing is committed under its key yet; 'not-owned': the
-   * request under the key belongs to another customer, or the backend
-   * refused to say (403) — an ownership denial, never "missing";
+   * request found under the key belongs to another customer — an ownership
+   * denial, never "missing";
    * 'storage-unavailable': this tab's records could not be read or written,
    * so nothing was sent (accountRecovery.ts). */
   | { kind: 'unresolved'; reason: 'ambiguous' | 'inconsistent' | 'orphaned' | 'not-owned' | 'storage-unavailable'; error: unknown }
@@ -105,17 +110,15 @@ export function classifyCreateFailure(error: unknown): CreateFailure {
 type Lookup =
   | { kind: 'found'; request: MarketplaceServiceRequest }
   | { kind: 'missing' }
-  /** 403: the backend will not show this key's request to this caller. */
-  | { kind: 'denied'; error: MarketplaceApiError }
   | { kind: 'failed'; error: unknown }
 
 /** How to read a lookup's failure. Only the backend's own 404 code is
- * "not committed yet" — the one answer that may be followed by a POST; a
- * 404 from anywhere else (a proxy, a missing route) is just a failed
- * lookup, and a 403 is a denial. */
-export function classifyLookupFailure(error: unknown): 'missing' | 'denied' | 'failed' {
+ * "not committed yet" — the one answer that may be followed by a POST.
+ * Anything else — a 404 from elsewhere (a proxy, a missing route), any
+ * 403, a lost session, a 5xx, a network failure — is a failed lookup: the
+ * outcome is unknown, so the submission is kept and nothing is POSTed. */
+export function classifyLookupFailure(error: unknown): 'missing' | 'failed' {
   if (error instanceof MarketplaceApiError && error.status === 404 && error.code === IDEMPOTENCY_KEY_NOT_FOUND) return 'missing'
-  if (error instanceof MarketplaceApiError && error.status === 403) return 'denied'
   return 'failed'
 }
 
@@ -123,9 +126,7 @@ async function lookUp(api: SubmissionApi, idempotencyKey: string, signal: AbortS
   try {
     return { kind: 'found', request: await api.lookup(idempotencyKey, signal) }
   } catch (error) {
-    const kind = classifyLookupFailure(error)
-    if (kind === 'missing') return { kind: 'missing' }
-    if (kind === 'denied') return { kind: 'denied', error: error as MarketplaceApiError }
+    if (classifyLookupFailure(error) === 'missing') return { kind: 'missing' }
     return { kind: 'failed', error }
   }
 }
@@ -158,7 +159,6 @@ export async function resolvePendingSubmission(
   if (lookupFirst) {
     const found = await lookUp(api, record.idempotencyKey, signal)
     if (found.kind === 'found') return adoptIfOwned(found.request, record.customerId, 'lookup')
-    if (found.kind === 'denied') return notOwned(found.error)
     if (found.kind === 'failed') return { kind: 'unresolved', reason: 'ambiguous', error: found.error }
   }
 
@@ -177,7 +177,6 @@ export async function resolvePendingSubmission(
     case 'committed-unreadable': {
       const found = await lookUp(api, record.idempotencyKey, signal)
       if (found.kind === 'found') return adoptIfOwned(found.request, record.customerId, 'lookup')
-      if (found.kind === 'denied') return notOwned(found.error)
       return { kind: 'unresolved', reason: 'ambiguous', error: createError }
     }
     case 'key-conflict': {
@@ -185,7 +184,6 @@ export async function resolvePendingSubmission(
       // replay: find what the backend actually has under the key.
       const found = await lookUp(api, record.idempotencyKey, signal)
       if (found.kind === 'found') return adoptIfOwned(found.request, record.customerId, 'lookup', true)
-      if (found.kind === 'denied') return notOwned(found.error)
       if (found.kind === 'missing') return { kind: 'unresolved', reason: 'inconsistent', error: createError }
       return { kind: 'unresolved', reason: 'ambiguous', error: found.error }
     }
@@ -204,7 +202,6 @@ export async function resolveOrphanedSubmission(
 ): Promise<Resolution> {
   const found = await lookUp(api, orphan.idempotencyKey, signal)
   if (found.kind === 'found') return adoptIfOwned(found.request, orphan.customerId, 'lookup')
-  if (found.kind === 'denied') return notOwned(found.error)
   if (found.kind === 'missing') return { kind: 'unresolved', reason: 'orphaned', error: null }
   return { kind: 'unresolved', reason: 'ambiguous', error: found.error }
 }

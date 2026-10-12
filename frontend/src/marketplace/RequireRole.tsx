@@ -15,7 +15,8 @@ import styles from './Marketplace.module.css'
  * redirect, so there is no redirect loop.
  *
  * A browser-side convenience, NOT security: the marketplace's business
- * endpoints do not check the session, so anyone can still call them.
+ * endpoints check the session themselves and act only for its own
+ * customer or worker.
  */
 export function RequireRole<R extends AccountRole>({
   role,

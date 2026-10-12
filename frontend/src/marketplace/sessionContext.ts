@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from 'react'
 import { getCurrentAccount, signIn, signOut, signUp } from '../lib/api'
 import type { SignedInAccount, SignUpInput } from '../lib/types'
-import type { SessionApi, SessionController, SessionState, SignOutResult } from './session'
+import type { AccountCheck, SessionApi, SessionController, SessionState, SignOutResult } from './session'
 
 /** The real API calls the session runs (lib/api; tests inject fakes). */
 export const MARKETPLACE_SESSION_API: SessionApi = { getCurrentAccount, signIn, signUp, signOut }
@@ -14,6 +14,12 @@ export interface MarketplaceSession {
   checking: boolean
   /** Ask again after `unavailable`. */
   retry: () => void
+  /** Re-read who is signed in after a business call reported the session
+   * lost (access.ts `sessionLost`); see SessionController.verify. */
+  verify: () => boolean
+  /** Whether `accountId` is the account signed in now, by one fresh check;
+   * see SessionController.confirmAccount. */
+  confirmAccount: (accountId: string, signal?: AbortSignal) => Promise<AccountCheck>
   signIn: (phone: string, password: string, signal?: AbortSignal) => Promise<SignedInAccount>
   signUp: (input: SignUpInput, signal?: AbortSignal) => Promise<SignedInAccount>
   /** Resolves { ok: false } — never a false success — if the server failed. */
@@ -36,6 +42,8 @@ export function useMarketplaceSession(): MarketplaceSession {
       retry: () => {
         controller.retry()
       },
+      verify: () => controller.verify(),
+      confirmAccount: (accountId: string, signal?: AbortSignal) => controller.confirmAccount(accountId, signal),
       signIn: (phone: string, password: string, signal?: AbortSignal) => controller.signIn(phone, password, signal),
       signUp: (input: SignUpInput, signal?: AbortSignal) => controller.signUp(input, signal),
       signOut: (signal?: AbortSignal) => controller.signOut(signal),

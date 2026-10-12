@@ -411,6 +411,92 @@ describe('SessionController sign-out', () => {
   })
 })
 
+describe('SessionController verify', () => {
+  async function signedIn(account: SignedInAccount = CUSTOMER) {
+    const harness = setup()
+    harness.controller.attachConsumer()
+    harness.me[0].call.resolve(account)
+    await settle()
+    return harness
+  }
+
+  it('re-reads /auth/me through the existing verify restore, keeping the known state until it answers', async () => {
+    const { api, me, controller, status } = await signedIn()
+    expect(controller.verify()).toBe(true)
+    expect(api.getCurrentAccount).toHaveBeenCalledTimes(2)
+    expect(controller.getModel()).toMatchObject({ state: { status: 'authenticated' }, restoring: expect.any(Number) })
+    me[1].call.resolve(null) // the session expired
+    await settle()
+    expect(status()).toBe('anonymous')
+  })
+
+  it('learns that another account is now signed in in this browser', async () => {
+    const { me, controller } = await signedIn(CUSTOMER)
+    controller.verify()
+    me[1].call.resolve(WORKER)
+    await settle()
+    expect(controller.getModel().state).toEqual({ status: 'authenticated', account: WORKER })
+  })
+
+  it('never starts a second verification while one is in flight (no loop)', async () => {
+    const { api, me, controller } = await signedIn()
+    expect(controller.verify()).toBe(true)
+    expect(controller.verify()).toBe(false)
+    expect(controller.verify()).toBe(false)
+    expect(api.getCurrentAccount).toHaveBeenCalledTimes(2)
+    me[1].call.resolve(CUSTOMER)
+    await settle()
+    expect(controller.verify()).toBe(true) // only another lost session asks again
+    expect(api.getCurrentAccount).toHaveBeenCalledTimes(3)
+  })
+
+  it('a failed verification keeps the known state and never signs anyone out', async () => {
+    const { me, controller } = await signedIn()
+    controller.verify()
+    me[1].call.reject(new MarketplaceApiError('x', 503, null))
+    await settle()
+    expect(controller.getModel()).toMatchObject({ state: { status: 'authenticated', account: CUSTOMER }, restoring: null })
+  })
+
+  it('an answer made stale by a newer sign-in is ignored', async () => {
+    const { me, logins, controller } = await signedIn(CUSTOMER)
+    controller.verify()
+    const signingIn = controller.signIn('9811111111', PASSWORD)
+    logins[0].resolve(WORKER)
+    await signingIn
+    expect(me[1].signal?.aborted).toBe(true)
+    me[1].call.resolve(null)
+    await settle()
+    expect(controller.getModel().state).toEqual({ status: 'authenticated', account: WORKER })
+  })
+
+  it('an answer made stale by a newer sign-out cannot resurrect the account', async () => {
+    const { me, logouts, controller } = await signedIn()
+    controller.verify()
+    const signingOut = controller.signOut()
+    logouts[0].resolve()
+    await signingOut
+    me[1].call.resolve(CUSTOMER)
+    await settle()
+    expect(controller.getModel().state).toEqual({ status: 'anonymous' })
+  })
+
+  it('does nothing while the provider is unmounted', async () => {
+    const { api, controller } = await signedIn()
+    controller.deactivate()
+    expect(controller.verify()).toBe(false)
+    expect(api.getCurrentAccount).toHaveBeenCalledTimes(1)
+  })
+
+  it('only reads the identity: no sign-in, sign-up or sign-out is sent', async () => {
+    const { api, controller } = await signedIn()
+    controller.verify()
+    expect(api.signIn).not.toHaveBeenCalled()
+    expect(api.signUp).not.toHaveBeenCalled()
+    expect(api.signOut).not.toHaveBeenCalled()
+  })
+})
+
 describe('SessionController lifecycle', () => {
   it('an abort is never a failure: the state stays loading and a restore can start at once', async () => {
     const { api, me, controller } = setup()

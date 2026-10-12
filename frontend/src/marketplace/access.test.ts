@@ -6,6 +6,8 @@ import {
   headerSession,
   postAuthPath,
   routeAccess,
+  SESSION_LOST_ERRORS,
+  sessionLost,
   SIGN_IN_PATH,
   signOutFailureMessage,
   submitAuth,
@@ -240,5 +242,66 @@ describe('submitAuth through the session controller', () => {
     await settle()
     expect(routeAccess(controller.getModel().state, 'customer').kind).toBe('allowed')
     expect(fake.getCurrentAccount).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('sessionLost', () => {
+  const lost: Array<[number, string]> = [
+    [401, 'not_authenticated'],
+    [403, 'wrong_role'],
+    [403, 'customer_mismatch'],
+    [404, 'customer_not_found'],
+    [404, 'worker_not_found'],
+  ]
+
+  it('covers exactly the approved answers', () => {
+    expect(SESSION_LOST_ERRORS.map((e) => [e.status, e.code])).toEqual(lost)
+  })
+
+  it.each(lost)('%i %s asks the session to verify, once', (status, code) => {
+    const session = { verify: vi.fn(() => true) }
+    expect(sessionLost(new MarketplaceApiError('message', status, code), session)).toBe(true)
+    expect(session.verify).toHaveBeenCalledTimes(1)
+  })
+
+  const unrelated: Array<[string, unknown]> = [
+    ['a request that is not found', new MarketplaceApiError('x', 404, 'service_request_not_found')],
+    ['a recommendation that is not found', new MarketplaceApiError('x', 404, 'recommendation_not_found')],
+    ['a forged worker ID', new MarketplaceApiError('x', 403, 'worker_mismatch')],
+    ['a CSRF refusal', new MarketplaceApiError('x', 403, 'cross_origin_request')],
+    ['a wrong password', new MarketplaceApiError('x', 401, 'invalid_credentials')],
+    ['a right code with the wrong status', new MarketplaceApiError('x', 403, 'customer_not_found')],
+    ['a right status with no code', new MarketplaceApiError('x', 401, null)],
+    ['a status conflict', new MarketplaceApiError('x', 409, 'request_not_cancellable')],
+    ['a validation error', new MarketplaceApiError('x', 400, 'invalid_field')],
+    ['a server error', new MarketplaceApiError('x', 500, 'internal_error')],
+    ['an unreachable backend', new MarketplaceApiError('x', null, null)],
+    ['a plain Error carrying the code', Object.assign(new Error('not_authenticated'), { status: 401, code: 'not_authenticated' })],
+    ['an abort', new DOMException('aborted', 'AbortError')],
+    ['nothing', undefined],
+  ]
+
+  it.each(unrelated)('ignores %s', (_label, error) => {
+    const session = { verify: vi.fn(() => true) }
+    expect(sessionLost(error, session)).toBe(false)
+    expect(session.verify).not.toHaveBeenCalled()
+  })
+
+  it('drives the real controller’s verification: one /auth/me however many calls report it', async () => {
+    const getCurrentAccount = vi.fn(async (): Promise<SignedInAccount | null> => CUSTOMER)
+    const controller = new SessionController(api({ getCurrentAccount }))
+    controller.attachConsumer()
+    await settle()
+    expect(getCurrentAccount).toHaveBeenCalledTimes(1)
+
+    let answer!: (account: SignedInAccount | null) => void
+    getCurrentAccount.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve }))
+    const expired = new MarketplaceApiError('sign in to continue', 401, 'not_authenticated')
+    expect(sessionLost(expired, controller)).toBe(true)
+    expect(sessionLost(expired, controller)).toBe(true) // still lost, but no second check
+    expect(getCurrentAccount).toHaveBeenCalledTimes(2)
+    answer(null)
+    await settle()
+    expect(controller.getModel().state).toEqual({ status: 'anonymous' })
   })
 })

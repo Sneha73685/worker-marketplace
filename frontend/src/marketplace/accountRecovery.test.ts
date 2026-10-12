@@ -102,6 +102,8 @@ function recordingApi(answer: (call: Call) => MarketplaceServiceRequest | Error)
     lookup: vi.fn((key: string, _signal: AbortSignal) => run({ name: 'lookup', args: [key] })),
     create: vi.fn((input: NewServiceRequest, key: string, _signal: AbortSignal) => run({ name: 'create', args: [input, key] })),
     getRequest: vi.fn((id: string, _signal: AbortSignal) => run({ name: 'getRequest', args: [id] })),
+    // The page's own account is still the one signed in (recoverySafety.test.ts covers the rest).
+    confirmOwner: vi.fn(async (_signal: AbortSignal) => true),
   }
   return { api, calls }
 }
@@ -442,7 +444,8 @@ describe('legacy (ownerless) records', () => {
   })
 
   it('an adopted legacy submission whose request is not this customer’s goes back to being inert, untouched', async () => {
-    for (const answer of [serviceRequest(REQUEST_B, OTHER_CUSTOMER, PAYLOAD_A), forbidden()]) {
+    // The request found under the key is another customer's: the only ownership evidence there is.
+    for (const answer of [serviceRequest(REQUEST_B, OTHER_CUSTOMER, PAYLOAD_A)]) {
       const raw = legacyPending(CUSTOMER_A)
       const tab = stubStorage({ [PENDING_SUBMISSION_KEY]: raw })
       const { api, calls } = recordingApi(() => answer)
@@ -454,6 +457,26 @@ describe('legacy (ownerless) records', () => {
       expect(tab.items.has(scopedPendingKey(ACCOUNT_A))).toBe(false)
       expect(readAccountRecovery(OWNER_A, tab.storage).pending?.source).toBe('legacy') // still A's to retry later, never anyone else's
       expect(readAccountRecovery(OWNER_B, tab.storage)).toMatchObject({ pending: null, unlinked: true })
+    }
+  })
+
+  it('a refused lookup (any 403) is not ownership evidence: the adopted legacy submission stays pending, both copies, same key', async () => {
+    const refusals = [
+      forbidden(),
+      new MarketplaceApiError('this server only accepts local connections', 403, 'loopback_only'),
+      new MarketplaceApiError('cross-origin request refused', 403, 'cross_origin_request'),
+    ]
+    for (const refusal of refusals) {
+      const raw = legacyPending(CUSTOMER_A)
+      const tab = stubStorage({ [PENDING_SUBMISSION_KEY]: raw })
+      const { api, calls } = recordingApi(() => refusal)
+      const load = await pageLoad(OWNER_A, tab.storage, api)
+      expect(calls.map((c) => c.name)).toEqual(['lookup'])
+      expect(load.shown).toBeNull()
+      expect(load.pending).toMatchObject({ kind: 'record', source: 'legacy', submission: { idempotencyKey: KEY_A, request: PAYLOAD_A } })
+      expect(tab.items.get(PENDING_SUBMISSION_KEY)).toBe(raw)
+      expect(tab.log.filter((entry) => entry.startsWith('remove'))).toEqual([])
+      expect(readAccountRecovery(OWNER_A, tab.storage).pending).toMatchObject({ kind: 'record', source: 'legacy', submission: { idempotencyKey: KEY_A } })
     }
   })
 
