@@ -3,6 +3,12 @@ Request / hire workflow: request-worker, the worker inbox, accept, decline,
 complete -- plus cancellation, lifecycle timestamps and the phone-number
 privacy boundary. Against a temporary marketplace database, with a stub
 ranker installed through the same hook demo/app.py uses.
+
+The customer acts through `client`; each worker that acts (worker_a,
+worker_b) is a real account, and _action sends accept/decline/complete
+from a client signed in as that worker. Workers that only have to exist
+(the recommendation pool) are account-less profiles. Cross-worker
+authorization: test_marketplace_worker_authorization.py.
 """
 
 import json
@@ -22,6 +28,10 @@ CUSTOMERS = "/api/marketplace/customers"
 WORKERS = "/api/marketplace/workers"
 REQUESTS = "/api/marketplace/service-requests"
 TIMESTAMPS = ("requested_at", "accepted_at", "completed_at", "cancelled_at")
+WORKER_ACTIONS = ("accept", "decline", "complete")
+
+# This test's account fixtures, for the module-level helpers below.
+_ACCOUNTS: dict = {}
 
 
 class StubRanker:
@@ -67,6 +77,18 @@ def client(app, db_path, ranker):
     return app.test_client()
 
 
+@pytest.fixture(autouse=True)
+def _accounts(customer_accounts, worker_accounts):
+    _ACCOUNTS.update(customers=customer_accounts, workers=worker_accounts)
+    yield
+    _ACCOUNTS.clear()
+
+
+def _worker_client(client, worker_id):
+    """A fresh client of the same app, signed in as that worker's account."""
+    return _ACCOUNTS["workers"].act_as(client.application.test_client(), {"id": worker_id})
+
+
 def _post(client, path, body=None):
     response = client.post(path, json=body)
     assert response.status_code in (200, 201), response.get_json()
@@ -74,16 +96,25 @@ def _post(client, path, body=None):
 
 
 def _worker(client, **overrides):
+    """A pool worker: an account-less profile written straight to the test
+    database (POST /workers is development-only). It can be requested, but
+    never acts."""
     body = {
         "name": "Ravi", "phone": "9811111111", "zone_id": "koramangala", "service_radius_km": 8,
         "category_id": "electrical", "years_experience": 5, "price": 400,
     } | overrides
-    return _post(client, WORKERS, body)
+    with db.transaction() as conn:
+        return db.create_worker(conn, **body)
+
+
+def _worker_account(client, **profile):
+    """A worker with an account (signed up on a client of its own)."""
+    return _ACCOUNTS["workers"].sign_up(client.application.test_client(), **profile)
 
 
 @pytest.fixture
 def customer(client, customer_accounts):
-    """A signed-in customer: `client` acts as it (worker routes ignore the session until M4)."""
+    """A signed-in customer: `client` acts as it."""
     return customer_accounts.sign_up(client)
 
 
@@ -101,17 +132,21 @@ def open_request(client, customer):
 
 @pytest.fixture
 def worker_a(client):
-    return _worker(client, name="Worker A", years_experience=12)
+    return _worker_account(client, name="Worker A", years_experience=12)
 
 
 @pytest.fixture
 def worker_b(client):
-    return _worker(client, name="Worker B", years_experience=3)
+    return _worker_account(client, name="Worker B", years_experience=3)
 
 
-def _action(client, request_id, action, worker_id=None, body=...):
+def _action(client, request_id, action, worker_id=None, body=..., as_worker=None):
+    """request-worker from the customer's `client`; accept/decline/complete
+    from a client signed in as `as_worker` (default: the body's worker)."""
     if body is ...:
         body = {"worker_id": worker_id}
+    if action in WORKER_ACTIONS:
+        client = _worker_client(client, as_worker or worker_id)
     return client.post(f"{REQUESTS}/{request_id}/{action}", json=body)
 
 
@@ -249,7 +284,9 @@ def test_ineligible_worker_rejected(client, open_request, overrides):
 
 
 def test_worker_who_became_ineligible_is_rejected(client, open_request, worker_a):
-    client.patch(f"{WORKERS}/{worker_a['id']}", json={"category_id": "painting"})
+    assert _worker_client(client, worker_a["id"]).patch(
+        f"{WORKERS}/{worker_a['id']}", json={"category_id": "painting"},
+    ).status_code == 200
     _assert_error(_action(client, open_request["id"], "request-worker", worker_a["id"]), 409, "worker_not_eligible")
 
 
@@ -330,7 +367,8 @@ def test_patch_still_cannot_set_the_requested_worker(client, open_request, worke
 # ---------------------------------------------------------------------------
 
 def _inbox(client, worker):
-    response = client.get(f"{WORKERS}/{worker['id']}/service-requests")
+    """`worker`'s own inbox, read as that worker."""
+    response = _worker_client(client, worker["id"]).get(f"{WORKERS}/{worker['id']}/service-requests")
     assert response.status_code == 200
     return response.get_json()
 
@@ -367,8 +405,9 @@ def test_inbox_excludes_completed_declined_and_open_requests(client, customer, w
     assert _inbox(client, worker_a)["service_requests"] == []
 
 
-def test_inbox_unknown_worker(client):
-    _assert_error(client.get(f"{WORKERS}/{uuid.uuid4()}/service-requests"), 404, "worker_not_found")
+def test_inbox_unknown_worker(client, worker_a):
+    worker_client = _worker_client(client, worker_a["id"])
+    _assert_error(worker_client.get(f"{WORKERS}/{uuid.uuid4()}/service-requests"), 404, "worker_not_found")
 
 
 # ---------------------------------------------------------------------------
@@ -386,19 +425,27 @@ def test_assigned_worker_can_accept(client, open_request, worker_a, lifecycle_ca
 
 
 def test_wrong_worker_cannot_accept(client, open_request, worker_a, worker_b):
+    """Another worker's request is not found -- never worker_not_assigned."""
     requested = _requested(client, open_request["id"], worker_a)
-    _assert_error(_action(client, open_request["id"], "accept", worker_b["id"]), 409, "worker_not_assigned")
+    _assert_error(_action(client, open_request["id"], "accept", worker_b["id"]), 404, "service_request_not_found")
     assert _get(client, open_request["id"]) == requested
 
 
 @pytest.mark.parametrize("worker_id", [str(uuid.uuid4()), "worker_000017"])
 def test_unknown_worker_cannot_accept(client, open_request, worker_a, worker_id):
-    _requested(client, open_request["id"], worker_a)
-    _assert_error(_action(client, open_request["id"], "accept", worker_id), 404, "worker_not_found")
+    """The body names someone other than the signed-in worker."""
+    requested = _requested(client, open_request["id"], worker_a)
+    _assert_error(_action(client, open_request["id"], "accept", worker_id, as_worker=worker_a["id"]), 403, "worker_mismatch")
+    assert _get(client, open_request["id"]) == requested
 
 
-@pytest.mark.parametrize("state", ["OPEN", "ACCEPTED", "COMPLETED", "CANCELLED"])
-def test_accept_in_wrong_state_rejected(client, open_request, worker_a, state):
+@pytest.mark.parametrize(("state", "status", "error"), [
+    ("OPEN", 404, "service_request_not_found"),  # not assigned to anyone: assignment is checked first
+    ("CANCELLED", 404, "service_request_not_found"),
+    ("ACCEPTED", 409, "invalid_request_state"),  # still assigned to worker_a
+    ("COMPLETED", 409, "invalid_request_state"),
+])
+def test_accept_in_wrong_state_rejected(client, open_request, worker_a, state, status, error):
     if state == "CANCELLED":
         _post(client, f"{REQUESTS}/{open_request['id']}/cancel")
     elif state in ("ACCEPTED", "COMPLETED"):
@@ -406,7 +453,7 @@ def test_accept_in_wrong_state_rejected(client, open_request, worker_a, state):
         if state == "COMPLETED":
             _action(client, open_request["id"], "complete", worker_a["id"])
     before = _get(client, open_request["id"])
-    _assert_error(_action(client, open_request["id"], "accept", worker_a["id"]), 409, "invalid_request_state")
+    _assert_error(_action(client, open_request["id"], "accept", worker_a["id"]), status, error)
     assert _get(client, open_request["id"]) == before
 
 
@@ -443,15 +490,25 @@ def test_declined_request_is_editable_and_cancellable_again(client, open_request
 
 def test_wrong_worker_cannot_decline(client, open_request, worker_a, worker_b):
     requested = _requested(client, open_request["id"], worker_a)
-    _assert_error(_action(client, open_request["id"], "decline", worker_b["id"]), 409, "worker_not_assigned")
+    _assert_error(_action(client, open_request["id"], "decline", worker_b["id"]), 404, "service_request_not_found")
     assert _get(client, open_request["id"]) == requested
 
 
-@pytest.mark.parametrize("state", ["OPEN", "ACCEPTED"])
-def test_decline_in_wrong_state_rejected(client, open_request, worker_a, state):
+@pytest.mark.parametrize(("state", "status", "error"), [
+    ("OPEN", 404, "service_request_not_found"),
+    ("ACCEPTED", 409, "invalid_request_state"),
+])
+def test_decline_in_wrong_state_rejected(client, open_request, worker_a, state, status, error):
     if state == "ACCEPTED":
         _accepted(client, open_request["id"], worker_a)
-    _assert_error(_action(client, open_request["id"], "decline", worker_a["id"]), 409, "invalid_request_state")
+    _assert_error(_action(client, open_request["id"], "decline", worker_a["id"]), status, error)
+
+
+def test_a_second_decline_is_not_found(client, open_request, worker_a):
+    """A decline unassigns the worker, so the request is no longer theirs."""
+    _requested(client, open_request["id"], worker_a)
+    assert _action(client, open_request["id"], "decline", worker_a["id"]).status_code == 200
+    _assert_error(_action(client, open_request["id"], "decline", worker_a["id"]), 404, "service_request_not_found")
 
 
 def test_decline_atomicity(client, open_request, worker_a, monkeypatch):
@@ -478,12 +535,17 @@ def test_assigned_accepted_worker_can_complete(client, open_request, worker_a, l
 
 def test_wrong_worker_cannot_complete(client, open_request, worker_a, worker_b):
     accepted = _accepted(client, open_request["id"], worker_a)
-    _assert_error(_action(client, open_request["id"], "complete", worker_b["id"]), 409, "worker_not_assigned")
+    _assert_error(_action(client, open_request["id"], "complete", worker_b["id"]), 404, "service_request_not_found")
     assert _get(client, open_request["id"]) == accepted
 
 
-@pytest.mark.parametrize("state", ["OPEN", "REQUESTED", "COMPLETED", "CANCELLED"])
-def test_complete_in_wrong_state_rejected(client, open_request, worker_a, state):
+@pytest.mark.parametrize(("state", "status", "error"), [
+    ("OPEN", 404, "service_request_not_found"),
+    ("REQUESTED", 409, "invalid_request_state"),
+    ("COMPLETED", 409, "invalid_request_state"),
+    ("CANCELLED", 404, "service_request_not_found"),
+])
+def test_complete_in_wrong_state_rejected(client, open_request, worker_a, state, status, error):
     if state == "CANCELLED":
         _post(client, f"{REQUESTS}/{open_request['id']}/cancel")
     elif state == "REQUESTED":
@@ -491,7 +553,7 @@ def test_complete_in_wrong_state_rejected(client, open_request, worker_a, state)
     elif state == "COMPLETED":
         _accepted(client, open_request["id"], worker_a)
         _action(client, open_request["id"], "complete", worker_a["id"])
-    _assert_error(_action(client, open_request["id"], "complete", worker_a["id"]), 409, "invalid_request_state")
+    _assert_error(_action(client, open_request["id"], "complete", worker_a["id"]), status, error)
 
 
 def test_complete_atomicity(client, open_request, worker_a, monkeypatch):
@@ -505,7 +567,8 @@ def test_complete_atomicity(client, open_request, worker_a, monkeypatch):
 def test_unavailable_assigned_worker_can_still_accept_and_complete(client, open_request, worker_a):
     """Availability gates being requested, not finishing work already taken."""
     _requested(client, open_request["id"], worker_a)
-    client.patch(f"{WORKERS}/{worker_a['id']}", json={"availability": "unavailable"})
+    worker_client = _worker_client(client, worker_a["id"])
+    assert worker_client.patch(f"{WORKERS}/{worker_a['id']}", json={"availability": "unavailable"}).status_code == 200
     assert _action(client, open_request["id"], "accept", worker_a["id"]).status_code == 200
     assert _action(client, open_request["id"], "complete", worker_a["id"]).status_code == 200
 
@@ -589,10 +652,11 @@ def test_recommendation_responses_never_contain_worker_phones(client, open_reque
             }
 
 
-def test_phone_stays_in_the_database_and_the_development_profile(client, worker_a, db_path):
-    assert client.get(f"{WORKERS}/{worker_a['id']}").get_json()["phone"] == "9811111111"
+def test_phone_stays_in_the_database_and_the_owners_profile(client, customer, worker_a, db_path):
     with db.transaction(db_path) as conn:
-        assert db.get_worker(conn, worker_a["id"])["phone"] == "9811111111"
+        phone = db.get_worker(conn, worker_a["id"])["phone"]
+    assert _worker_client(client, worker_a["id"]).get(f"{WORKERS}/{worker_a['id']}").get_json()["phone"] == phone
+    _assert_error(client.get(f"{WORKERS}/{worker_a['id']}"), 403, "wrong_role")  # the customer sees no profile
 
 
 def test_hiring_responses_carry_no_scores(client, open_request, worker_a):
@@ -600,7 +664,7 @@ def test_hiring_responses_carry_no_scores(client, open_request, worker_a):
     for response in (
         _action(client, open_request["id"], "request-worker", worker_a["id"]),
         _action(client, open_request["id"], "accept", worker_a["id"]),
-        client.get(f"{WORKERS}/{worker_a['id']}/service-requests"),
+        _worker_client(client, worker_a["id"]).get(f"{WORKERS}/{worker_a['id']}/service-requests"),
     ):
         assert not _keys(response.get_json()) & {"score", "rank", "features", "phone"}
 
@@ -610,15 +674,19 @@ def test_hiring_responses_carry_no_scores(client, open_request, worker_a):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("action", ["request-worker", "accept", "decline", "complete"])
-def test_action_bodies(client, open_request, action):
+def test_action_bodies(client, open_request, worker_a, action):
     path = f"{REQUESTS}/{open_request['id']}/{action}"
+    if action in WORKER_ACTIONS:
+        client = _worker_client(client, worker_a["id"])
     _assert_error(client.post(path), 400, "malformed_request")
     _assert_error(client.post(path, data="{bad", content_type="application/json"), 400, "malformed_request")
     _assert_error(client.post(path, json={}), 400, "missing_fields")
     _assert_error(client.post(path, json={"worker_id": "x", "note": "hi"}), 400, "unknown_field")
     _assert_error(client.post(path, json={"worker_id": "x", "status": "ACCEPTED"}), 400, "read_only_field")
-    _assert_error(client.post(path, json={"worker_id": 42}), 400, "invalid_field")
-    _assert_error(client.post(path, json={"worker_id": None}), 400, "invalid_field")
+    # A worker action's worker_id is only compared with the session's.
+    error = (403, "worker_mismatch") if action in WORKER_ACTIONS else (400, "invalid_field")
+    _assert_error(client.post(path, json={"worker_id": 42}), *error)
+    _assert_error(client.post(path, json={"worker_id": None}), *error)
 
 
 @pytest.mark.parametrize("path_kind", ["request-worker", "accept", "decline", "complete", "inbox"])
@@ -645,7 +713,7 @@ def test_routes_never_call_the_generic_status_primitive():
 # ISOLATION
 # ---------------------------------------------------------------------------
 
-def test_whole_hiring_flow_touches_only_the_marketplace_database(app, tmp_path, monkeypatch, customer_accounts):
+def test_whole_hiring_flow_touches_only_the_marketplace_database(app, tmp_path, monkeypatch, customer_accounts, worker_accounts):
     """With the REAL research context: every lifecycle action writes only
     marketplace.db."""
     import demo.app as demo
@@ -662,8 +730,8 @@ def test_whole_hiring_flow_touches_only_the_marketplace_database(app, tmp_path, 
     before = _snapshot()
 
     customer = customer_accounts.sign_up(client, "Asha", "jayanagar")
-    a = _worker(client, zone_id="jayanagar", category_id="plumbing", years_experience=9)
-    b = _worker(client, zone_id="jayanagar", category_id="plumbing", years_experience=2)
+    a = worker_accounts.sign_up(app.test_client(), zone_id="jayanagar", category_id="plumbing", years_experience=9)
+    b = worker_accounts.sign_up(app.test_client(), zone_id="jayanagar", category_id="plumbing", years_experience=2)
     request = _new_request(client, customer, zone_id="jayanagar", category_id="plumbing")
     _post(client, f"{REQUESTS}/{request['id']}/recommendations")
     _requested(client, request["id"], a)

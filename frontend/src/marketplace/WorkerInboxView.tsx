@@ -77,8 +77,8 @@ function successText(action: Action, request: MarketplaceServiceRequest): string
  * never one typed, stored or picked. The page is keyed by account, so
  * nothing carries over from one account to the next.
  *
- * Binding the page to the signed-in worker is not authorization: the
- * backend does not yet check that the caller is the worker it names.
+ * Binding the page to the signed-in worker is not itself authorization:
+ * the backend enforces it, acting only for the session's own worker.
  */
 export function WorkerInboxView({ account }: { account: WorkerAccount }) {
   const { zones, categories } = useReference()
@@ -148,20 +148,12 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
     }
   }
 
-  /** Re-read the inbox and the acted-on request after a refused action, and
-   * say what state the request is actually in now. */
-  async function explainConflict(request: MarketplaceServiceRequest, action: Action, signal: AbortSignal) {
-    let text = `This request can’t be ${ACTION[action].verb} any more.`
-    try {
-      const current = await actions.getRequest(request.id, signal)
-      text =
-        current.requestedWorkerId !== actions.workerId
-          ? `This request is no longer assigned to you (its status is now “${STATUS_LABEL[current.status]}”).`
-          : `This request is now “${STATUS_LABEL[current.status]}”, so it can’t be ${ACTION[action].verb}.`
-    } catch (error) {
-      if (signal.aborted) return
-      if (error instanceof MarketplaceApiError && error.code === 'service_request_not_found') text = 'This request no longer exists.'
-    }
+  /** Re-read the inbox after a refused action. The backend deliberately
+   * doesn't say why a request that is no longer this worker's was refused
+   * (it answers "not found"), so the message doesn't claim to know its
+   * state: the reloaded inbox shows what is still assigned. */
+  async function explainConflict(action: Action, signal: AbortSignal) {
+    let text = `This request can’t be ${ACTION[action].verb} any more. It may have changed, or may no longer be assigned to you.`
     try {
       const fresh = await actions.loadInbox(signal)
       setInbox({ status: 'ready', requests: fresh.serviceRequests })
@@ -215,7 +207,7 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
       const api = error instanceof MarketplaceApiError ? error : null
       if (api && (api.status === 409 || api.code === 'service_request_not_found')) {
         focusHeading.current = true
-        await explainConflict(request, action, signal)
+        await explainConflict(action, signal)
       } else {
         setFeedback({ kind: 'error', text: `Couldn’t ${ACTION[action].label.toLowerCase()} “${shortText(request.description)}”: ${errorMessage(error)}` })
       }

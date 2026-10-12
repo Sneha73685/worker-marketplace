@@ -63,12 +63,16 @@ functions (not `Resource` loaders — they create records) and throw
 | `POST /api/marketplace/auth/logout` | `signOut` (`{}` in, `{"signed_out": true}` out; idempotent) |
 | `GET /api/marketplace/auth/me` | `getCurrentAccount` (`null` only for 401 `not_authenticated`; any other failure throws) |
 
-The worker actions send `{"worker_id": …}`; the backend refuses a worker
-that is not the request's assigned worker (409 `worker_not_assigned`) or a
-request in the wrong state (409 `invalid_request_state`). The Worker Inbox
-page (`/marketplace/worker-inbox`) sends only the signed-in worker's own
-profile ID (`marketplace/workerInbox.ts`); the backend does not yet check
-that the caller is that worker.
+The worker endpoints need the signed-in worker's session. The worker
+actions send `{"worker_id": …}`, which must be the session's own worker
+profile ID (else 403 `worker_mismatch`); a request not assigned to the
+signed-in worker is 404 `service_request_not_found` (whatever its status),
+and an assigned request in the wrong state is 409 `invalid_request_state`.
+Another worker's inbox is 404 `worker_not_found`. The Worker Inbox page
+(`/marketplace/worker-inbox`) sends only the signed-in worker's own profile
+ID (`marketplace/workerInbox.ts`) and, after a refused action, only reloads
+its inbox: it never reads a single request (that endpoint is the
+customer's).
 
 They are **same-origin** (`/api/marketplace/…`): `vite.config.ts` proxies
 that prefix to `VITE_DEMO_API_BASE` for `npm run dev` and `npm run
@@ -77,9 +81,8 @@ the dev and preview servers run with Vite's CORS disabled (`cors: false`),
 so pages on other origins — other localhost ports included — cannot read
 marketplace responses. Cancel and recommendation generation also refuse
 non-JSON browser requests (415; see `docs/marketplace.md`). None of this
-is authentication. The customer endpoints are authorized on the backend
-(the signed-in customer's own records only), but anyone who can reach the
-backend directly can still call the unauthenticated worker endpoints.
+is authentication: the backend authorizes the customer and worker
+endpoints itself (each account's own records only).
 The customer's phone number is sent to `createCustomer` but never mapped
 into the returned record, and request bodies are never logged.
 
@@ -92,9 +95,9 @@ same-origin `/api/marketplace` proxy. The four account functions return
 profile }`, the profile's shape decided by the role — and refuse any
 response that is not exactly the documented shape (an unknown role, a
 missing or extra field such as a phone), so nothing unexpected reaches
-session state. The customer business routes above need the signed-in
-customer's session and act only on that customer's records; the worker
-routes are still unauthenticated on the backend.
+session state. The customer and worker business routes above need the
+signed-in account's session of the matching role and act only on that
+account's own records.
 
 ## Fixtures
 

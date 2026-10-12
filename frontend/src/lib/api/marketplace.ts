@@ -28,10 +28,11 @@ import type { Raw } from './liveShape'
  * headers only allow cross-origin GETs and these endpoints POST.
  *
  * The customer endpoints need the signed-in customer's session and act
- * only for that customer's own records (the backend checks ownership); the
- * worker endpoints are still unauthenticated development endpoints until
- * worker authorization exists. Request bodies (which include phone numbers
- * and, for sign-in, passwords) are never logged.
+ * only for that customer's own records; the worker endpoints need the
+ * signed-in worker's session and act only for that worker's own profile,
+ * inbox and assigned requests (the backend checks both). Request bodies
+ * (which include phone numbers and, for sign-in, passwords) are never
+ * logged.
  *
  * Accounts (signUp / signIn / signOut / getCurrentAccount) use a session
  * cookie the backend sets HttpOnly: the browser sends it on these
@@ -435,10 +436,11 @@ export async function getCurrentAccount(signal?: AbortSignal): Promise<SignedInA
 }
 
 // ---------------------------------------------------------------------------
-// Worker side. There is no worker sign-in yet: the acting worker is named
-// by `workerId` (in the URL for the inbox, in the body for actions), which
-// the backend checks against the request's assigned worker — it does not
-// prove who is calling.
+// Worker side, for the signed-in worker. `workerId` (in the URL for the
+// inbox, in the body for actions) must be the session's own worker profile
+// ID: another worker's inbox is 404 `worker_not_found`, a different body
+// ID is 403 `worker_mismatch`, and a request not assigned to this worker
+// is 404 `service_request_not_found`. The session decides who acts.
 // ---------------------------------------------------------------------------
 
 /** GET /api/marketplace/workers/<id>/service-requests — REQUESTED and

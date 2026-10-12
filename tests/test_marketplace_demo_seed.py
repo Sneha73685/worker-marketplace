@@ -421,11 +421,23 @@ def test_demo_workers_endpoint_is_404_when_disabled_even_after_seeding(client, m
     assert not {w for w in demo_seed.DEMO_WORKER_IDS if w in response.get_data(as_text=True)}
 
 
-def test_the_dev_flag_gates_only_the_development_endpoint(client, monkeypatch):
+def _sign_in_demo_worker(client, worker_id) -> None:
+    """Seed the demo accounts and sign `client` in as one, as a developer
+    would with the printed credentials."""
+    [credential] = [c for c in demo_seed.seed_demo_accounts()["created"] if c["worker_id"] == worker_id]
+    response = client.post("/api/marketplace/auth/login", json={"phone": credential["phone"], "password": credential["password"]})
+    assert response.status_code == 200, response.get_json()
+
+
+def test_the_dev_flag_gates_only_the_development_routes(client, monkeypatch, customer_accounts):
     monkeypatch.delenv(DEV_ENDPOINTS_ENV, raising=False)
     assert client.get("/api/marketplace/health").status_code == 200
     _seed()
-    assert client.get(f"/api/marketplace/workers/{demo_seed.DEMO_WORKER_IDS[0]}").status_code == 200
+    _sign_in_demo_worker(client, demo_seed.DEMO_WORKER_IDS[0])  # (customer_accounts: cheap password hashing)
+    assert client.get(f"/api/marketplace/workers/{demo_seed.DEMO_WORKER_IDS[0]}").status_code == 200  # its own profile
+    # The two development routes are what the flag gates.
+    assert client.get(DEMO_WORKERS_URL).status_code == 404
+    assert client.post("/api/marketplace/workers", json={}).status_code == 404
 
 
 def test_demo_workers_endpoint_is_read_only(client):
@@ -435,7 +447,7 @@ def test_demo_workers_endpoint_is_read_only(client):
         assert response.headers["Allow"] == "GET"
 
 
-def test_post_workers_cannot_choose_an_id(client):
+def test_post_workers_cannot_choose_an_id(client, dev_endpoints):
     for field in ("id", "worker_id"):
         response = client.post("/api/marketplace/workers", json={
             "name": "Ravi", "phone": "9800000001", "zone_id": "koramangala", "service_radius_km": 8,
@@ -464,6 +476,14 @@ def test_a_selected_demo_worker_sees_requests_sent_to_them(client, app, dev_endp
     assert top["id"] in listed
     assert client.post(f"/api/marketplace/service-requests/{request['id']}/request-worker", json={"worker_id": top["id"]}).status_code == 200
 
-    inbox = client.get(f"/api/marketplace/workers/{top['id']}/service-requests").get_json()
+    # The demo worker signs in with its seeded credentials and works its own inbox.
+    worker_client = app.test_client()
+    _sign_in_demo_worker(worker_client, top["id"])
+    inbox = worker_client.get(f"/api/marketplace/workers/{top['id']}/service-requests").get_json()
     assert [r["id"] for r in inbox["service_requests"]] == [request["id"]]
     assert inbox["service_requests"][0]["status"] == "REQUESTED"
+    accepted = worker_client.post(f"/api/marketplace/service-requests/{request['id']}/accept", json={"worker_id": top["id"]})
+    assert accepted.status_code == 200 and accepted.get_json()["status"] == "ACCEPTED"
+    completed = worker_client.post(f"/api/marketplace/service-requests/{request['id']}/complete", json={"worker_id": top["id"]})
+    assert completed.status_code == 200 and completed.get_json()["status"] == "COMPLETED"
+    assert client.get(f"/api/marketplace/workers/{top['id']}/service-requests").status_code == 403  # the customer: wrong role

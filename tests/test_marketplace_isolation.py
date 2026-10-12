@@ -87,11 +87,13 @@ def test_marketplace_writes_touch_no_research_data_or_code(tmp_path, monkeypatch
     assert _snapshot() == before
 
 
-def test_worker_api_writes_only_the_marketplace_database(tmp_path, monkeypatch):
+def test_worker_api_writes_only_the_marketplace_database(tmp_path, monkeypatch, worker_accounts):
     from demo.app import app
+    from marketplace.routes import DEV_ENDPOINTS_ENV
 
     db_path = tmp_path / "marketplace.db"
     monkeypatch.setenv("MARKETPLACE_DB_PATH", str(db_path))
+    monkeypatch.setenv(DEV_ENDPOINTS_ENV, "1")  # POST /workers is development-only
     before_repo = _snapshot()
     client = app.test_client()
 
@@ -101,7 +103,9 @@ def test_worker_api_writes_only_the_marketplace_database(tmp_path, monkeypatch):
         "skills": ["electrical_wiring", "bridge_basic_electrical_fault_finding"],
     })
     assert created.status_code == 201
-    worker_id = created.get_json()["id"]
+    worker_id = worker_accounts.sign_up(
+        client, zone_id="jayanagar", skills=["electrical_wiring", "bridge_basic_electrical_fault_finding"],
+    )["id"]  # `client` now acts as this worker
     assert client.patch(f"/api/marketplace/workers/{worker_id}", json={"availability": "unavailable", "skills": []}).status_code == 200
     assert client.get(f"/api/marketplace/workers/{worker_id}").status_code == 200
 
@@ -149,6 +153,7 @@ def test_recommendation_api_writes_only_the_marketplace_database(tmp_path, monke
     """With the REAL research context's M10: generating and reading
     recommendations changes no research data, code or config."""
     import demo.app as demo
+    from marketplace.routes import DEV_ENDPOINTS_ENV
 
     context = demo.get_context()  # built (or cache-hit) before the snapshot
     demo.install_recommender(
@@ -158,6 +163,7 @@ def test_recommendation_api_writes_only_the_marketplace_database(tmp_path, monke
     )
     db_path = tmp_path / "marketplace.db"
     monkeypatch.setenv("MARKETPLACE_DB_PATH", str(db_path))
+    monkeypatch.setenv(DEV_ENDPOINTS_ENV, "1")  # the pool workers come from the development-only POST /workers
     client = demo.app.test_client()
     before_repo = _snapshot()
 

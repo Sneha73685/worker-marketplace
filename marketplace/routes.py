@@ -14,20 +14,27 @@ taken from the session: never from a URL, body or header. Another
 customer's profile, request or idempotency key is answered exactly as one
 that does not exist (404). Their responses are never cached.
 
-The WORKER endpoints (marked [W]) are still UNAUTHENTICATED development
-endpoints until M4: anyone can name a worker id, read that worker's inbox
-(other customers' requests included), act as the assigned worker, or read
-and edit a worker profile. The marketplace must therefore stay
-loopback-only until M4 is done.
+The WORKER endpoints (marked [W]) need a signed-in worker account -- 401
+not_authenticated without one, 403 wrong_role for a customer account -- and
+act only for that account's own worker profile, taken from the session.
+Another worker's profile or inbox is answered exactly as one that does not
+exist (404); an action on a request not assigned to the signed-in worker is
+404 service_request_not_found, before its status is looked at. Their
+responses are never cached. POST /workers is development-only.
+
+None of this makes the marketplace safe to deploy: it stays loopback-only
+until TLS/proxy hardening, rate limits and the other deployment controls
+in docs/marketplace.md exist.
 
     POST  /api/marketplace/auth/signup                              create an account + its profile, sign in
     POST  /api/marketplace/auth/login                               sign in (generic 401 on any failure)
     POST  /api/marketplace/auth/logout                              sign out (idempotent)
     GET   /api/marketplace/auth/me                                  the signed-in account and profile
 
-[W] POST  /api/marketplace/workers                                  create a worker profile
-[W] GET   /api/marketplace/workers/<worker_id>                      read one profile
-[W] PATCH /api/marketplace/workers/<worker_id>                      update a profile
+    POST  /api/marketplace/workers                                  DEVELOPMENT: an account-less worker profile
+                                                                    (404 unless MARKETPLACE_DEV_ENDPOINTS=1)
+[W] GET   /api/marketplace/workers/<worker_id>                      the signed-in worker's own profile
+[W] PATCH /api/marketplace/workers/<worker_id>                      update the signed-in worker's own profile
     POST  /api/marketplace/customers                                LEGACY: create an account-less customer profile
                                                                     (no session can ever act for it)
 [C] GET   /api/marketplace/customers/<customer_id>                  the signed-in customer's own profile
@@ -43,13 +50,13 @@ loopback-only until M4 is done.
 [W] POST  /api/marketplace/service-requests/<request_id>/accept           worker:   REQUESTED -> ACCEPTED
 [W] POST  /api/marketplace/service-requests/<request_id>/decline          worker:   REQUESTED -> OPEN
 [W] POST  /api/marketplace/service-requests/<request_id>/complete         worker:   ACCEPTED -> COMPLETED
-[W] GET   /api/marketplace/workers/<worker_id>/service-requests           that worker's REQUESTED/ACCEPTED requests
+[W] GET   /api/marketplace/workers/<worker_id>/service-requests           own REQUESTED/ACCEPTED requests
     GET   /api/marketplace/dev/demo-workers                               DEVELOPMENT: the seeded demo profiles only
                                                                           (404 unless MARKETPLACE_DEV_ENDPOINTS=1)
 
-Until worker identity exists (M4), the acting worker is named by
-`worker_id` in the body of accept/decline/complete; it must be the
-request's assigned worker, but nothing proves the caller is that worker.
+accept/decline/complete still take {"worker_id": ...} in the body, but only
+as a check: it must be the signed-in worker's own id (else 403
+worker_mismatch); the session decides who acts.
 
 Recommendations use the research app's selected ranker (M10 LightGBM by
 default; demo/app.py's MARKETPLACE_RANKING_STRATEGY), handed over through
@@ -148,9 +155,18 @@ CUSTOMER_ENDPOINTS = frozenset(f"marketplace.{name}" for name in (
     "get_recommendations", "request_worker",
 ))
 
+# The worker endpoints: the profile, inbox and action routes need a
+# signed-in worker account and act only for that account's own worker
+# profile (require_account("worker")); POST /workers is development-only.
+# None of their responses is ever cached either.
+WORKER_ENDPOINTS = frozenset(f"marketplace.{name}" for name in (
+    "create_worker", "get_worker", "update_worker", "list_worker_service_requests", "accept_service_request",
+    "decline_service_request", "complete_service_request",
+))
+
 # What a customer may see of a worker they have not hired: the profile
-# without contact details (no phone). /workers/<id> still returns the full
-# development profile until worker authorization exists (M4).
+# without contact details (no phone). Only the worker themself reads the
+# full profile (GET /workers/<id>).
 PUBLIC_WORKER_FIELDS = (
     "id", "name", "zone_id", "service_radius_km", "category_id", "years_experience", "price", "bio",
     "verification_status", "availability", "skills",
@@ -468,6 +484,37 @@ def _require_own_customer_id(customer_id: str) -> None:
         raise ApiError(404, "customer_not_found", f"no customer with id {customer_id!r}")
 
 
+def _current_worker_id() -> str:
+    """The signed-in worker's own profile id -- the only worker a worker
+    route ever acts for. Only behind require_account("worker"), which has
+    already resolved the identity (so no database access here)."""
+    return current_identity().worker_id
+
+
+def _require_own_worker_id(worker_id: str) -> None:
+    """Another worker's id gets exactly the 404 a nonexistent one does,
+    without that profile ever being looked up."""
+    if worker_id != _current_worker_id():
+        raise ApiError(404, "worker_not_found", f"no worker with id {worker_id!r}")
+
+
+def _acting_worker_id() -> str:
+    """The body of a worker action: exactly {"worker_id": "..."}, which must
+    be the signed-in worker's own id -- a check only, before any database
+    access; the session decides who acts."""
+    worker_id = _worker_id_body()
+    if worker_id != _current_worker_id():
+        raise ApiError(403, "worker_mismatch", "worker_id must be the signed-in worker's own id")
+    return worker_id
+
+
+def _require_dev_endpoints() -> None:
+    """Development-only routes answer 404 unless MARKETPLACE_DEV_ENDPOINTS
+    is exactly "1" (read per request), before anything else is read."""
+    if os.environ.get(DEV_ENDPOINTS_ENV) != "1":
+        raise ApiError(404, "not_found", f"{request.path} is not available")
+
+
 def _owned_service_request_or_404(conn, request_id: str) -> dict:
     """The signed-in customer's own request, or the 404 a nonexistent one
     gets -- another customer's request is indistinguishable from none, so
@@ -490,6 +537,12 @@ def health():
 
 @marketplace_bp.post("/workers")
 def create_worker():
+    """DEVELOPMENT ONLY (404 unless MARKETPLACE_DEV_ENDPOINTS=1): an
+    account-less worker profile, which no session can act for. Real workers
+    sign up (POST /auth/signup), which creates the profile with its account.
+    Profiles created here, or before accounts existed, still enter the
+    recommendation pool."""
+    _require_dev_endpoints()
     body = _json_object()
     _reject_unknown_fields(body, WORKER_REQUIRED + WORKER_OPTIONAL, WORKER_READ_ONLY)
     _require_fields(body, WORKER_REQUIRED)
@@ -503,14 +556,21 @@ def create_worker():
 
 
 @marketplace_bp.get("/workers/<worker_id>")
+@require_account("worker")
 def get_worker(worker_id: str):
+    """The signed-in worker's own full profile (phone included) only."""
+    _require_own_worker_id(worker_id)
     db.init_db()
     with db.transaction() as conn:
         return jsonify(_worker_or_404(conn, worker_id))
 
 
 @marketplace_bp.patch("/workers/<worker_id>")
+@require_account("worker")
 def update_worker(worker_id: str):
+    """The signed-in worker edits their own profile. A new `phone` changes
+    the profile's phone only, never the account's login phone."""
+    _require_own_worker_id(worker_id)
     body = _json_object()
     _reject_unknown_fields(body, WORKER_PATCHABLE, WORKER_READ_ONLY)
     if not body:
@@ -675,10 +735,10 @@ def _clear_session_cookie(response) -> None:
 
 
 @marketplace_bp.after_request
-def _never_cache_customer_responses(response):
-    # Every answer of a customer-owned endpoint, successes and errors alike:
-    # they carry one customer's private records.
-    if request.endpoint in CUSTOMER_ENDPOINTS:
+def _never_cache_private_responses(response):
+    # Every answer of a customer or worker endpoint, successes and errors
+    # alike: they carry one account's private records.
+    if request.endpoint in CUSTOMER_ENDPOINTS or request.endpoint in WORKER_ENDPOINTS:
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -947,35 +1007,57 @@ def request_worker(request_id: str):
         return jsonify(db.request_worker(conn, request_id, worker_id, is_eligible=is_eligible))
 
 
-@marketplace_bp.post("/service-requests/<request_id>/accept")
-def accept_service_request(request_id: str):
-    worker_id = _worker_id_body()
+def _worker_action(request_id: str, action):
+    """One worker action on a request assigned to the signed-in worker.
+
+    In order: the body's worker_id is the session's (403 worker_mismatch,
+    no database access); then, in ONE BEGIN IMMEDIATE transaction, the
+    request is loaded only if it is assigned to this worker (404
+    service_request_not_found alike for a missing request and for one
+    assigned to someone else or no one -- before its status, which it
+    therefore never reveals), and the existing db action re-checks the
+    status (409 invalid_request_state) and moves it through the lifecycle.
+    Assignment changes over time (a decline clears it, a customer can then
+    request someone else), so the check and the transition share the write
+    lock: no other writer can reassign the request in between. Any error
+    rolls the whole transaction back."""
+    worker_id = _acting_worker_id()
     db.init_db()
-    with db.transaction() as conn:
-        return jsonify(db.accept_service_request(conn, request_id, worker_id))
+    with db.transaction(immediate=True) as conn:
+        if db.get_service_request_for_worker(conn, request_id, worker_id) is None:
+            raise ApiError(404, "service_request_not_found", f"no service request with id {request_id!r}")
+        return jsonify(action(conn, request_id, worker_id))
+
+
+@marketplace_bp.post("/service-requests/<request_id>/accept")
+@require_account("worker")
+def accept_service_request(request_id: str):
+    """The assigned worker accepts: REQUESTED -> ACCEPTED."""
+    return _worker_action(request_id, db.accept_service_request)
 
 
 @marketplace_bp.post("/service-requests/<request_id>/decline")
+@require_account("worker")
 def decline_service_request(request_id: str):
-    worker_id = _worker_id_body()
-    db.init_db()
-    with db.transaction() as conn:
-        return jsonify(db.decline_service_request(conn, request_id, worker_id))
+    """The assigned worker declines: REQUESTED -> OPEN (unassigned, so the
+    customer can request someone else)."""
+    return _worker_action(request_id, db.decline_service_request)
 
 
 @marketplace_bp.post("/service-requests/<request_id>/complete")
+@require_account("worker")
 def complete_service_request(request_id: str):
-    worker_id = _worker_id_body()
-    db.init_db()
-    with db.transaction() as conn:
-        return jsonify(db.complete_service_request(conn, request_id, worker_id))
+    """The assigned worker marks the job done: ACCEPTED -> COMPLETED."""
+    return _worker_action(request_id, db.complete_service_request)
 
 
 @marketplace_bp.get("/workers/<worker_id>/service-requests")
+@require_account("worker")
 def list_worker_service_requests(worker_id: str):
-    """The worker's inbox: requests addressed to them that are REQUESTED or
-    ACCEPTED, most recently requested first. Unauthenticated for now --
-    identity will later restrict this to the worker themself."""
+    """The signed-in worker's own inbox: requests addressed to them that are
+    REQUESTED or ACCEPTED, most recently requested first. Another worker's
+    id is the 404 an unknown one gets."""
+    _require_own_worker_id(worker_id)
     db.init_db()
     with db.transaction() as conn:
         _worker_or_404(conn, worker_id)
@@ -993,8 +1075,7 @@ def list_demo_workers():
     returned, and only public profile fields are (no phone). Choosing one
     proves nothing about who is calling. A 404 unless
     MARKETPLACE_DEV_ENDPOINTS is exactly "1"; the database is not opened."""
-    if os.environ.get(DEV_ENDPOINTS_ENV) != "1":
-        raise ApiError(404, "not_found", f"{request.path} is not available")
+    _require_dev_endpoints()
     db.init_db()
     with db.transaction() as conn:
         workers = [_public_worker(worker) for worker in demo_seed.list_demo_workers(conn)]

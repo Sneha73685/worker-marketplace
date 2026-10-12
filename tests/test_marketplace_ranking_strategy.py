@@ -23,6 +23,7 @@ import yaml
 import demo.app as demo
 from experiments.run_single import build_ranker
 from features.feature_sets import FEATURE_SETS
+from marketplace import db
 from marketplace.recommender import RecommenderContext, recommend
 from marketplace.routes import RECOMMENDER_CONFIG_KEY, install_recommender
 from models.b1_weighted import B1Weighted
@@ -37,7 +38,6 @@ AS_OF = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
 YESTERDAY = (AS_OF - timedelta(days=1)).isoformat()
 B1_CONFIG = REPO_ROOT / demo.B1_CONFIG_PATH
 
-WORKERS = "/api/marketplace/workers"
 CUSTOMERS = "/api/marketplace/customers"
 REQUESTS = "/api/marketplace/service-requests"
 
@@ -402,7 +402,14 @@ def _post(client, path, body=None):
     return response.get_json()
 
 
-def test_b1_recommendations_persist_and_get_preserves_stored_order(b1_client, db_path, customer_accounts):
+def _pool_worker(**body):
+    """An account-less pool worker, written straight to the test database
+    (POST /workers is development-only)."""
+    with db.transaction() as conn:
+        return db.create_worker(conn, **body)
+
+
+def test_b1_recommendations_persist_and_get_preserves_stored_order(b1_client, db_path, customer_accounts, worker_accounts):
     client = b1_client
     customer = customer_accounts.sign_up(client)
     request = _post(client, REQUESTS, {
@@ -411,11 +418,14 @@ def test_b1_recommendations_persist_and_get_preserves_stored_order(b1_client, db
     })
     base = {"name": "Ravi", "phone": "9800000001", "zone_id": "koramangala", "service_radius_km": 8,
             "category_id": "electrical", "years_experience": 5, "price": 400}
-    senior = _post(client, WORKERS, base | {"years_experience": 15, "price": 450})
-    far = _post(client, WORKERS, base | {"zone_id": "hsr_layout", "years_experience": 1})
-    bridge = _post(client, WORKERS, base | {"category_id": "appliance_repair",
-                                            "skills": ["bridge_basic_electrical_fault_finding"]})
-    plumber = _post(client, WORKERS, base | {"category_id": "plumbing"})
+    senior = _pool_worker(**base | {"years_experience": 15, "price": 450})
+    # `far` is hired below, so it is a real account and acts from its own client.
+    far_client = client.application.test_client()
+    far = worker_accounts.sign_up(far_client, **{k: v for k, v in base.items() if k != "phone"} | {
+        "zone_id": "hsr_layout", "years_experience": 1,
+    })
+    bridge = _pool_worker(**base | {"category_id": "appliance_repair", "skills": ["bridge_basic_electrical_fault_finding"]})
+    plumber = _pool_worker(**base | {"category_id": "plumbing"})
 
     recs = f"{REQUESTS}/{request['id']}/recommendations"
     response = client.post(recs)
@@ -438,7 +448,8 @@ def test_b1_recommendations_persist_and_get_preserves_stored_order(b1_client, db
     assert [r[2] for r in rows] == sorted((r[2] for r in rows), reverse=True)
 
     # Profiles change; GET keeps the stored order and never re-ranks.
-    client.patch(f"{WORKERS}/{senior['id']}", json={"years_experience": 0})
+    with db.transaction() as conn:
+        db.update_worker(conn, senior["id"], years_experience=0)
     again = client.get(recs).get_json()
     assert [w["worker"]["id"] for w in again["workers"]] == order
     assert again["recommendation_set"] == body["recommendation_set"]
@@ -446,8 +457,8 @@ def test_b1_recommendations_persist_and_get_preserves_stored_order(b1_client, db
     # Hiring and lifecycle are unchanged.
     requested = _post(client, f"{REQUESTS}/{request['id']}/request-worker", {"worker_id": far["id"]})
     assert requested["status"] == "REQUESTED" and requested["requested_worker_id"] == far["id"]
-    assert _post(client, f"{REQUESTS}/{request['id']}/accept", {"worker_id": far["id"]})["status"] == "ACCEPTED"
-    assert _post(client, f"{REQUESTS}/{request['id']}/complete", {"worker_id": far["id"]})["status"] == "COMPLETED"
+    assert _post(far_client, f"{REQUESTS}/{request['id']}/accept", {"worker_id": far["id"]})["status"] == "ACCEPTED"
+    assert _post(far_client, f"{REQUESTS}/{request['id']}/complete", {"worker_id": far["id"]})["status"] == "COMPLETED"
 
 
 def test_b1_request_worker_rejects_an_ineligible_worker(b1_client, customer_accounts):
@@ -456,9 +467,8 @@ def test_b1_request_worker_rejects_an_ineligible_worker(b1_client, customer_acco
     request = _post(client, REQUESTS, {
         "customer_id": customer["id"], "description": "Leak", "zone_id": "koramangala", "category_id": "electrical",
     })
-    plumber = _post(client, WORKERS, {"name": "P", "phone": "9800000002", "zone_id": "koramangala",
-                                      "service_radius_km": 8, "category_id": "plumbing", "years_experience": 3,
-                                      "price": 400})
+    plumber = _pool_worker(name="P", phone="9800000002", zone_id="koramangala", service_radius_km=8,
+                           category_id="plumbing", years_experience=3, price=400)
     response = client.post(f"{REQUESTS}/{request['id']}/request-worker", json={"worker_id": plumber["id"]})
     assert response.status_code == 409, response.get_json()
     assert client.get(f"{REQUESTS}/{request['id']}").get_json()["status"] == "OPEN"

@@ -1,10 +1,4 @@
-import {
-  acceptServiceRequest,
-  completeServiceRequest,
-  declineServiceRequest,
-  getServiceRequest,
-  getWorkerInbox,
-} from '../lib/api'
+import { acceptServiceRequest, completeServiceRequest, declineServiceRequest, getWorkerInbox } from '../lib/api'
 import type { MarketplaceServiceRequest, SignedInAccount, WorkerInbox } from '../lib/types'
 import type { SessionState } from './session'
 
@@ -15,8 +9,11 @@ import type { SessionState } from './session'
  * through which a typed, stored or picked ID could reach a call, and a
  * customer session gets no actions at all.
  *
- * This binds the browser to the signed-in worker. It is not authorization:
- * the backend does not yet check that the caller is that worker.
+ * This binds the browser to the signed-in worker; the backend enforces it
+ * too. Another worker's ID in the URL is not found, a body worker ID other
+ * than the session's is refused (403 `worker_mismatch`), and a request not
+ * assigned to this worker is not found — so the inbox never reads a single
+ * request (that endpoint is the customer's), it only reloads itself.
  */
 
 export type WorkerAccount = Extract<SignedInAccount, { role: 'worker' }>
@@ -27,7 +24,6 @@ export interface WorkerInboxApi {
   accept(requestId: string, workerId: string, signal: AbortSignal): Promise<MarketplaceServiceRequest>
   decline(requestId: string, workerId: string, signal: AbortSignal): Promise<MarketplaceServiceRequest>
   complete(requestId: string, workerId: string, signal: AbortSignal): Promise<MarketplaceServiceRequest>
-  getRequest(requestId: string, signal: AbortSignal): Promise<MarketplaceServiceRequest>
 }
 
 export const WORKER_INBOX_API: WorkerInboxApi = {
@@ -35,7 +31,6 @@ export const WORKER_INBOX_API: WorkerInboxApi = {
   accept: acceptServiceRequest,
   decline: declineServiceRequest,
   complete: completeServiceRequest,
-  getRequest: getServiceRequest,
 }
 
 export type WorkerAction = 'accept' | 'decline' | 'complete'
@@ -45,7 +40,6 @@ export interface WorkerActions {
   readonly workerId: string
   loadInbox(signal: AbortSignal): Promise<WorkerInbox>
   act(action: WorkerAction, requestId: string, signal: AbortSignal): Promise<MarketplaceServiceRequest>
-  getRequest(requestId: string, signal: AbortSignal): Promise<MarketplaceServiceRequest>
 }
 
 /** The inbox calls for `account`, which must be a worker. */
@@ -56,7 +50,6 @@ export function bindWorkerActions(account: SignedInAccount, api: WorkerInboxApi 
     workerId,
     loadInbox: (signal) => api.getInbox(workerId, signal),
     act: (action, requestId, signal) => api[action](requestId, workerId, signal),
-    getRequest: (requestId, signal) => api.getRequest(requestId, signal),
   }
 }
 

@@ -51,7 +51,7 @@ simulator, whose worlds remain Parquet under `data/`.
   `marketplace/routes.py`, registered by `demo/app.py`). That is the only
   namespace that will accept writes; research routes stay GET-only.
 
-## Authorization: customer endpoints protected (M3), worker endpoints not yet (M4)
+## Authorization: customer (M3) and worker (M4) endpoints
 
 Customers and workers can create accounts and sign in (see "Authentication"
 below).
@@ -66,15 +66,20 @@ worker account). They act only for that account's own customer profile,
 taken from the session; a customer ID in a URL or body is never proof of
 ownership (see "Customer authorization" below).
 
-**Worker endpoints are still unauthenticated (M4).** Worker identity, the
-worker inbox, accept / decline / complete, and worker profiles do not use
-the session yet: anyone who knows a worker ID — and every recommendation
-shows worker IDs — can read that worker's inbox (which includes other
-customers' request descriptions and customer IDs), act as the assigned
-worker, or read and edit the worker's profile, phone included. So **not
-all customer data is private yet**, and the marketplace is for local
+**Worker endpoints are authorized (M4).** The worker's own profile (read
+and edit), the worker inbox, and accept / decline / complete need a
+signed-in **worker** account (401 `not_authenticated` without one, 403
+`wrong_role` for a customer account) and act only for that account's own
+worker profile, taken from the session. A worker ID — every recommendation
+shows them — is no longer enough to read a worker's inbox or profile or
+to act as them (see "Worker authorization" below). `POST /workers` is
+development-only.
+
+**This does not make the marketplace deployable.** It is for local
 development only: it **must stay on loopback and must not be deployed
-publicly or on a shared network** until M4 is implemented and reviewed.
+publicly or on a shared network**. TLS / reverse-proxy hardening, rate
+limits and the other controls under "Status and limitations" are separate
+work that authorization does not replace.
 
 ### Customer authorization
 
@@ -110,6 +115,55 @@ publicly or on a shared network** until M4 is implemented and reviewed.
   included, is `Cache-Control: no-store`.
 - **Legacy profiles.** `POST /customers` is unchanged: it still creates an
   account-less profile, which no session can ever act for.
+
+### Worker authorization
+
+- **Identity.** `@require_account("worker")` guards `GET` / `PATCH
+  /workers/<id>`, `GET /workers/<id>/service-requests` and `POST
+  …/accept`, `…/decline`, `…/complete`; the worker acted for is always
+  `current_identity().worker_id`. As for customers, the identity is
+  resolved in its own short transaction first, and a database error there
+  is a 500 `internal_error`, never a 401.
+- **Profile and inbox.** Another worker's ID in the URL gets exactly the
+  404 `worker_not_found` an unknown ID gets, without that profile being
+  looked up; nothing is read or written for it. The owner's own profile
+  read is the full profile (phone included); the inbox response is
+  unchanged (`customer_id` included).
+- **Actions.** The body still carries `{"worker_id": …}`, but only as a
+  check: a value other than the session's worker is 403 `worker_mismatch`
+  before any business database access. Then, in **one** `BEGIN IMMEDIATE`
+  transaction, the request is loaded only if it is assigned to the
+  signed-in worker (`db.get_service_request_for_worker`: `id` and
+  `requested_worker_id` together). A missing request and one assigned to
+  another worker or to no one get the same 404 `service_request_not_found`
+  — checked **before** the status, so a foreign request never reveals its
+  status or description. Only an assigned request in the wrong state is 409
+  `invalid_request_state`. `worker_not_assigned` is no longer returned.
+  The lifecycle is unchanged: a decline still returns the request to OPEN
+  and unassigns the worker (so a second decline is a 404).
+- **Why the write lock.** Unlike a request's `customer_id`, its assigned
+  worker changes over time (a decline clears it; the customer can then
+  request someone else). The assignment check and the state change
+  therefore share one write transaction: no decline or reassignment can
+  commit between them, so an accept can never land on a request that has
+  meanwhile been reassigned to another worker. A competing writer waits for
+  the lock (then sees the new state) or, past the busy timeout, fails with
+  500 having written nothing.
+- **No caching.** Every response of a worker endpoint, successes and
+  errors alike, is `Cache-Control: no-store`.
+- **`POST /workers` is development-only:** 404 `not_found` (before the body
+  is read or the database opened) unless `MARKETPLACE_DEV_ENDPOINTS` is
+  exactly `1`. It creates an **account-less** profile, which no session can
+  act for; real workers sign up (`POST /auth/signup`).
+- **Known limitations.** Account-less worker profiles — created through
+  `POST /workers` (with the development flag), or before accounts existed
+  — are kept, and remain in the recommendation pool: a customer can request
+  one, and since no one can sign in as it, that request then stays
+  REQUESTED (customers can cancel only OPEN requests). A disabled worker
+  account's profile likewise stays recommendable. And a worker's `PATCH
+  phone` changes the profile's phone only, never the account's login phone
+  (`account.login_phone`): the worker keeps signing in with the phone they
+  registered.
 
 ## Authentication
 
@@ -233,9 +287,9 @@ their own screen; "checking" while the session loads; and, when it can't
 be checked, the error with **Retry** (not a sign-in prompt).
 
 **These guards are not security.** They only choose what the browser
-shows. The backend enforces customer ownership itself (M3), but the worker
-endpoints still accept any caller with any worker id, whatever the UI
-shows (M4). Public or shared deployment remains prohibited.
+shows; the backend enforces customer ownership (M3) and worker ownership
+and assignment (M4) itself. Public or shared deployment remains
+prohibited.
 
 **The pages use the signed-in identity.** Each guarded page gets its
 account from the session and is remounted for a different account, so
@@ -247,34 +301,41 @@ nothing in memory carries over between accounts.
 - The Worker Inbox opens the signed-in worker's own inbox. Every inbox
   read and accept / decline / complete call carries the session's worker
   profile ID. There is no worker-ID field and no demo picker; demo workers
-  sign in like anyone else.
+  sign in like anyone else. After a refused action it reloads the inbox
+  and says neutrally that the request may have changed or no longer be
+  assigned; it never reads the single request (`GET /service-requests/<id>`
+  is the customer's).
 - The tab's saved request and unconfirmed submission are scoped to the
   account that made them (see "The Marketplace page (frontend)"). Another
   account signing in in the same tab never sees, sends, restores or
   changes them, and they are never removed by signing out.
 
-**Frontend migration is complete; backend authorization is half done.**
-The frontend uses the signed-in customer and worker, but that binds only
-what this browser sends. On the backend:
-- **customer ownership is enforced (M3)** — the customer-owned endpoints
-  act only for the session's own customer (see "Customer authorization");
-- **worker ownership and assignment are not enforced against the
-  session** — any caller can read any worker's inbox and accept, decline
-  or complete as any worker by passing that worker's ID (M4).
+**Backend authorization matches the frontend.** The frontend uses the
+signed-in customer and worker, but that binds only what this browser
+sends; the backend checks it independently:
+- **customer ownership (M3)** — the customer-owned endpoints act only for
+  the session's own customer (see "Customer authorization");
+- **worker ownership and assignment (M4)** — the worker endpoints act only
+  for the session's own worker and the requests assigned to them (see
+  "Worker authorization").
 
-Direct callers bypass the frontend entirely. Public or shared deployment
-remains prohibited: the marketplace must stay on loopback until M4 is
-complete.
+Public or shared deployment remains prohibited: the marketplace stays on
+loopback until the deployment controls under "Status and limitations"
+exist.
 
 ## Worker API
 
 | Method | Path | |
 |---|---|---|
-| POST | `/api/marketplace/workers` | create a profile → 201 + the worker |
-| GET | `/api/marketplace/workers/<id>` | read a profile (skills sorted) |
-| PATCH | `/api/marketplace/workers/<id>` | update any of name, phone, zone_id, service_radius_km, category_id, years_experience, price, bio, skills, availability |
+| POST | `/api/marketplace/workers` | DEVELOPMENT ONLY (404 unless `MARKETPLACE_DEV_ENDPOINTS=1`): create an account-less profile → 201 + the worker |
+| GET | `/api/marketplace/workers/<id>` | the signed-in worker's **own** profile (skills sorted, phone included), else 404 `worker_not_found` |
+| PATCH | `/api/marketplace/workers/<id>` | update the signed-in worker's **own** profile: any of name, phone, zone_id, service_radius_km, category_id, years_experience, price, bio, skills, availability |
+| GET | `/api/marketplace/workers/<id>/service-requests` | the signed-in worker's **own** inbox (REQUESTED and ACCEPTED requests addressed to them), else 404 `worker_not_found` |
+| POST | `/api/marketplace/service-requests/<id>/accept`, `…/decline`, `…/complete` | the assigned worker's actions; body `{"worker_id": <own id>}` (else 403 `worker_mismatch`); not assigned to the signed-in worker → 404 `service_request_not_found`; wrong state → 409 `invalid_request_state` |
 
-Required on create: name, phone, zone_id, service_radius_km, category_id,
+See "Worker authorization" for the rules. A real worker's profile is
+created by signup; a profile `phone` change does not change the login
+phone. Required on create: name, phone, zone_id, service_radius_km, category_id,
 years_experience, price. Defaults: `skills = []`, `availability =
 "available"`, `verification_status = "unverified"`. `verification_status`
 is system-controlled: clients cannot set it to `verified` or PATCH it.
@@ -292,9 +353,10 @@ All marketplace endpoints return `{"error", "message"}`: 400
 `read_only_field`, `empty_update`,
 `invalid_idempotency_key`, `missing_idempotency_key`), 401
 (`not_authenticated`, `invalid_credentials`), 403 (`wrong_role`,
-`customer_mismatch`, `cross_origin_request`), 404
+`customer_mismatch`, `worker_mismatch`, `cross_origin_request`), 404
 (`worker_not_found`, `customer_not_found`, `service_request_not_found`,
-`recommendation_not_found`, `idempotency_key_not_found`),
+`recommendation_not_found`, `idempotency_key_not_found`, `not_found` for a
+disabled development route),
 405 (`method_not_allowed`, with an `Allow` header), 409
 (`request_not_open`, `invalid_transition`, `idempotency_key_reused`,
 `phone_already_registered`), 500
@@ -344,11 +406,9 @@ unchanged); that check sent browser-like headers with curl, so it shows
 header forwarding, not a browser's own cookie handling.
 
 These measures only stop *other websites* from using a visitor's browser
-against the API. They are not authentication or authorization: the
-customer endpoints are authorized separately (M3), and the worker
-endpoints remain unauthenticated — any client that can reach the server
-directly (curl, a script, another service) can use them with any worker
-ID (M4).
+against the API. They are not authentication or authorization, which the
+customer (M3) and worker (M4) endpoints enforce separately; nor do they
+make the marketplace safe to expose (see "Status and limitations").
 
 ## Customer API
 
@@ -722,7 +782,8 @@ set. GET returns the latest set with the workers' **current** profiles in
 the **stored** rank order.
 
 **What customers see.** The request, the set's id/model version/time/
-candidate count, and `[{rank, worker: <full profile>}]`. Scores, feature
+candidate count, and `[{rank, worker: <public profile>}]` — the profile
+without contact details (`PUBLIC_WORKER_FIELDS`: no phone). Scores, feature
 values, the fitted price state and the snapshot stay in the database: the
 scores are booking probabilities from a model trained on simulated
 behavior, not a meaningful number for a real customer, and they are not
@@ -757,8 +818,9 @@ set of fictional workers **explicitly**. Nothing seeds on startup.
 exits with status 2 before opening, creating or changing any database. It
 is for a **local development database only**. The flag only prevents
 running the seed by accident; it does not make seeding a shared or
-production database safe, because the demo worker IDs are public in the
-source and anyone can act as those workers.
+production database safe: the demo profiles, their IDs and login phones
+are public in the source, and only the printed passwords protect their
+accounts.
 
 `marketplace/demo_seed.py` holds 16 fictional profiles covering every
 taxonomy category (`config/taxonomy.yaml` has no mechanics category). They
@@ -829,7 +891,8 @@ records and endpoints above, not on simulated research tasks:
 - Customers can request a recommended or other eligible worker, and can
   cancel a request while it is OPEN.
 - The Worker Inbox lets the requested worker accept or decline, and then
-  complete the job.
+  complete the job; the backend lets only the signed-in, assigned worker
+  do so (M4).
 - Fictional demo workers can be seeded and discovered for local
   development (see "Demo workers").
 - Customer and worker accounts with server-side sessions: signup, login,
@@ -841,31 +904,29 @@ records and endpoints above, not on simulated research tasks:
   account-scoped request recovery.
 
 **Not built.**
-- **Worker authorization (M4).** Customer ownership is enforced on every
-  customer-owned endpoint (M3), but the worker endpoints are still
-  unauthenticated: worker IDs are supplied by the client and prove nothing
-  about who is calling, so anyone with a worker ID can open that worker's
-  inbox (with other customers' request descriptions in it), accept,
-  decline or complete as them, and read or edit the worker's profile.
-  `GET /workers/<id>` returns the worker's phone number to anyone;
-  `GET /customers/<id>` returns a phone number only to that customer
-  themself.
+- **Account-less workers.** Worker profiles without an account (created
+  with the development-only `POST /workers`, or before accounts existed)
+  are kept and stay in the recommendation pool; a request sent to one stays
+  REQUESTED, since no one can sign in to decline it and customers can
+  cancel only OPEN requests. Disabled worker accounts stay recommendable
+  too. (Phone numbers are shown only to their own customer or worker.)
+- **Two phones per worker.** A worker's `PATCH phone` changes the profile
+  phone, not the account's login phone.
 - Phone verification: a registered phone proves nothing.
 - Payments and ratings.
 - Marketplace-derived ranking statistics: the ranker still uses synthetic
   price medians and empty-history priors (see "Recommendations").
 
 **Before any deployment**, at minimum:
-- `GET /api/marketplace/dev/demo-workers` is gated behind
-  `MARKETPLACE_DEV_ENDPOINTS=1` (off by default). Never set it in a
-  deployed environment; the route is still registered and should be
-  removed before a real deployment.
+- `GET /api/marketplace/dev/demo-workers` and `POST /api/marketplace/workers`
+  are gated behind `MARKETPLACE_DEV_ENDPOINTS=1` (off by default). Never
+  set it in a deployed environment; the routes are still registered and
+  should be removed before a real deployment.
 - `python -m marketplace.demo_seed` needs `--allow-demo-data`, an
   accidental-use guard only, not an environment check. It must never be
   run against a shared database: demo worker IDs are public in the source.
-- Worker ownership and assignment authorization (M4) must be enforced on
-  every worker endpoint; customer authorization (M3) alone leaves the
-  worker routes — and the customer data they expose — open.
+- Customer (M3) and worker (M4) authorization are in place, but they are
+  not deployment controls: everything below is still required.
 - A trusted TLS reverse proxy must exist, the session cookie must be forced
   `Secure` with a `__Host-` name, and forwarded headers trusted only from
   that proxy. Until then the marketplace runs on loopback HTTP only.
@@ -873,5 +934,5 @@ records and endpoints above, not on simulated research tasks:
   expensive).
 - The research app's `Access-Control-Allow-Origin: *` on its GET responses
   must be revisited (marketplace responses no longer carry it). The
-  browser-access measures above do not make the still-unauthenticated
-  worker endpoints safe to expose.
+  browser-access measures and the authorization checks above do not make
+  the marketplace safe to expose.

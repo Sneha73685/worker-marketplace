@@ -21,7 +21,6 @@ from marketplace.routes import RECOMMENDER_CONFIG_KEY, install_recommender
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CUSTOMERS = "/api/marketplace/customers"
-WORKERS = "/api/marketplace/workers"
 REQUESTS = "/api/marketplace/service-requests"
 PRICE_STATE = {"category_medians": {"electrical": 500.0}, "global_median": 550.0}
 STUB_MODEL_VERSION = "stub-ranker/test"
@@ -97,11 +96,21 @@ def _post(client, path, body):
 
 
 def _worker(client, **overrides):
+    """A pool worker: an account-less profile written straight to the test
+    database (POST /workers is development-only; these workers never act)."""
     body = {
         "name": "Ravi", "phone": "9800000001", "zone_id": "koramangala", "service_radius_km": 8,
         "category_id": "electrical", "years_experience": 5, "price": 400,
     } | overrides
-    return _post(client, WORKERS, body)
+    with db.transaction() as conn:
+        return db.create_worker(conn, **body)
+
+
+def _edit_worker(worker_id, **changes):
+    """A worker's own profile edit, made directly (worker authorization is
+    tested in test_marketplace_worker_authorization.py)."""
+    with db.transaction() as conn:
+        return db.update_worker(conn, worker_id, **changes)
 
 
 @pytest.fixture
@@ -175,7 +184,8 @@ def test_generate_recommendations(client, ranker, open_request):
 def test_worker_profiles_come_from_the_marketplace(client, ranker, open_request):
     worker = _worker(client, bio="Wiring", skills=["electrical_wiring"])
     body = client.post(_recs(open_request["id"])).get_json()
-    profile = client.get(f"{WORKERS}/{worker['id']}").get_json()
+    with db.transaction() as conn:
+        profile = db.get_worker(conn, worker["id"])
     public = {
         "id", "name", "zone_id", "service_radius_km", "category_id", "years_experience", "price", "bio",
         "verification_status", "availability", "skills",
@@ -223,7 +233,7 @@ def test_request_snapshot_is_what_the_recommender_saw(client, ranker, open_reque
 def test_only_available_workers_participate(client, ranker, open_request):
     available = _worker(client, years_experience=1)
     away = _worker(client, years_experience=30)
-    client.patch(f"{WORKERS}/{away['id']}", json={"availability": "unavailable"})
+    _edit_worker(away["id"], availability="unavailable")
     body = client.post(_recs(open_request["id"])).get_json()
     assert [w["worker"]["id"] for w in body["workers"]] == [available["id"]]
     assert body["recommendation_set"]["candidate_count"] == 1
@@ -368,8 +378,8 @@ def test_get_keeps_stored_ranks_with_current_profiles(client, ranker, open_reque
     top = _worker(client, years_experience=9)
     second = _worker(client, years_experience=2)
     client.post(_recs(open_request["id"]))
-    client.patch(f"{WORKERS}/{top['id']}", json={"price": 999, "availability": "unavailable"})
-    client.patch(f"{WORKERS}/{second['id']}", json={"years_experience": 40})
+    _edit_worker(top["id"], price=999, availability="unavailable")
+    _edit_worker(second["id"], years_experience=40)
 
     body = client.get(_recs(open_request["id"])).get_json()
     assert [(w["rank"], w["worker"]["id"]) for w in body["workers"]] == [(1, top["id"]), (2, second["id"])]

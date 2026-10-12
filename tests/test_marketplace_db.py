@@ -325,3 +325,41 @@ def test_request_by_idempotency_key_for_customer_returns_only_the_owners_request
         assert db.get_service_request_by_idempotency_key_for_customer(conn, str(uuid.uuid4()), owner["id"]) is None
         # The unscoped lookup is unchanged.
         assert db.get_service_request_by_idempotency_key(conn, key) == request
+
+
+# ---------------------------------------------------------------------------
+# Worker-scoped reads (M4): a request not assigned to the worker reads
+# exactly like a missing one
+# ---------------------------------------------------------------------------
+
+def test_service_request_for_worker_returns_only_the_assigned_workers_request(conn, customer, worker):
+    other = db.create_worker(conn, **_worker_args(phone="9800000003"))
+    request = db.create_service_request(conn, customer_id=customer["id"], description="Fix tap", zone_id="jayanagar")
+    # OPEN: assigned to no one.
+    assert db.get_service_request_for_worker(conn, request["id"], worker["id"]) is None
+    requested = db.transition_service_request(conn, request["id"], lifecycle.REQUESTED, worker_id=worker["id"])
+    assert db.get_service_request_for_worker(conn, request["id"], worker["id"]) == requested
+    assert db.get_service_request_for_worker(conn, request["id"], other["id"]) is None
+    assert db.get_service_request_for_worker(conn, str(uuid.uuid4()), worker["id"]) is None
+    # Any status, while assigned; a decline unassigns it.
+    accepted = db.transition_service_request(conn, request["id"], lifecycle.ACCEPTED)
+    assert db.get_service_request_for_worker(conn, request["id"], worker["id"]) == accepted
+
+
+def test_service_request_for_worker_follows_a_decline_and_reassignment(conn, customer, worker):
+    other = db.create_worker(conn, **_worker_args(phone="9800000003"))
+    request = db.create_service_request(conn, customer_id=customer["id"], description="Fix tap", zone_id="jayanagar")
+    db.transition_service_request(conn, request["id"], lifecycle.REQUESTED, worker_id=worker["id"])
+    db.transition_service_request(conn, request["id"], lifecycle.OPEN)  # declined
+    assert db.get_service_request_for_worker(conn, request["id"], worker["id"]) is None
+    db.transition_service_request(conn, request["id"], lifecycle.REQUESTED, worker_id=other["id"])
+    assert db.get_service_request_for_worker(conn, request["id"], worker["id"]) is None
+    assert db.get_service_request_for_worker(conn, request["id"], other["id"])["requested_worker_id"] == other["id"]
+
+
+@pytest.mark.parametrize("hostile", ["' OR '1'='1", "%", None])
+def test_service_request_for_worker_treats_ids_as_plain_values(conn, customer, worker, hostile):
+    request = db.create_service_request(conn, customer_id=customer["id"], description="Fix tap", zone_id="jayanagar")
+    db.transition_service_request(conn, request["id"], lifecycle.REQUESTED, worker_id=worker["id"])
+    assert db.get_service_request_for_worker(conn, request["id"], hostile) is None
+    assert db.get_service_request_for_worker(conn, hostile, worker["id"]) is None

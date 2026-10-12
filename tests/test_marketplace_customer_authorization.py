@@ -6,8 +6,9 @@ exactly like one that does not exist -- the same status, error code and
 message shape, with no change to the database and no hint of its status,
 its body, the workers it could go to, or whether the recommender is up.
 
-Worker identity, inbox and assignment authorization are M4: the worker
-routes are pinned here as still unauthenticated, so that gap stays visible.
+Worker identity, inbox and assignment authorization (M4) are tested in
+test_marketplace_worker_authorization.py; the last test here checks the
+customer-facing side of that boundary.
 
 Against temporary marketplace databases, with a stub ranker installed
 through the same hook demo/app.py uses, and cheap password hashing.
@@ -107,18 +108,25 @@ def worker_session(app, customer_accounts):
 
 
 @pytest.fixture
-def worker(anonymous):
-    """An available worker eligible for every request _new_request makes."""
-    return _new_worker(anonymous)
+def worker(app, worker_accounts):
+    """An available worker account, eligible for every request _new_request makes."""
+    return worker_accounts.sign_up(app.test_client(), years_experience=7)
+
+
+@pytest.fixture
+def worker_client(app, worker, worker_accounts):
+    """A client signed in as `worker`."""
+    return worker_accounts.act_as(app.test_client(), worker)
 
 
 def _new_worker(client, **overrides):
-    response = client.post(WORKERS, json={
-        "name": "Ravi", "phone": "9822222222", "zone_id": "koramangala", "service_radius_km": 8,
-        "category_id": "electrical", "years_experience": 7, "price": 400,
-    } | overrides)
-    assert response.status_code == 201, response.get_json()
-    return response.get_json()
+    """An account-less pool worker, written straight to the test database
+    (POST /workers is development-only)."""
+    with db.transaction() as conn:
+        return db.create_worker(conn, **{
+            "name": "Ravi", "phone": "9822222222", "zone_id": "koramangala", "service_radius_km": 8,
+            "category_id": "electrical", "years_experience": 7, "price": 400,
+        } | overrides)
 
 
 def _body(customer, **overrides):
@@ -135,17 +143,17 @@ def _new_request(client, customer, key=None, **overrides):
     return response.get_json()
 
 
-def _in_status(client, request, status, worker):
-    """Move a request (as its owner, and the worker routes) into `status`."""
+def _in_status(client, request, status, worker, worker_client):
+    """Move a request (as its owner, and as `worker`) into `status`."""
     path = f"{REQUESTS}/{request['id']}"
     if status == lifecycle.CANCELLED:
         assert client.post(f"{path}/cancel").status_code == 200
     if status in (lifecycle.REQUESTED, lifecycle.ACCEPTED, lifecycle.COMPLETED):
         assert client.post(f"{path}/request-worker", json={"worker_id": worker["id"]}).status_code == 200
     if status in (lifecycle.ACCEPTED, lifecycle.COMPLETED):
-        assert client.post(f"{path}/accept", json={"worker_id": worker["id"]}).status_code == 200
+        assert worker_client.post(f"{path}/accept", json={"worker_id": worker["id"]}).status_code == 200
     if status == lifecycle.COMPLETED:
-        assert client.post(f"{path}/complete", json={"worker_id": worker["id"]}).status_code == 200
+        assert worker_client.post(f"{path}/complete", json={"worker_id": worker["id"]}).status_code == 200
     current = client.get(path).get_json()
     assert current["status"] == status
     return current
@@ -262,13 +270,13 @@ def test_a_worker_session_cannot_reach_its_own_profile_through_customer_routes(w
 @pytest.mark.parametrize("status", [
     lifecycle.OPEN, lifecycle.REQUESTED, lifecycle.ACCEPTED, lifecycle.COMPLETED, lifecycle.CANCELLED,
 ])
-def test_foreign_resources_are_indistinguishable_from_unknown_ones(a, b, worker, db_path, status):
+def test_foreign_resources_are_indistinguishable_from_unknown_ones(a, b, worker, worker_client, db_path, status):
     a_client, _ = a
     b_client, customer_b = b
     key = str(uuid.uuid4())
     request = _new_request(b_client, customer_b, key)
     assert b_client.post(f"{REQUESTS}/{request['id']}/recommendations").status_code == 201
-    _in_status(b_client, request, status, worker)
+    _in_status(b_client, request, status, worker, worker_client)
     other_worker = _new_worker(a_client, phone="9833333333")  # available and eligible: no 409 from the worker either
     before = _snapshot(db_path)
 
@@ -708,15 +716,18 @@ def test_unsupported_methods_are_still_405_for_anyone(anonymous, method, path):
     assert (response.status_code, response.get_json()["error"]) == (405, "method_not_allowed")
 
 
-def test_worker_routes_are_still_unauthenticated_until_m4(anonymous, a, worker):
-    """Pinned, not endorsed: M4 adds worker identity and assignment checks.
-    Until then a worker id (public in every recommendation) is enough to
-    read that worker's inbox and act as the assigned worker -- which is why
-    the marketplace must stay loopback-only."""
+def test_a_worker_id_from_a_recommendation_no_longer_opens_the_worker_routes(anonymous, a, worker, worker_client):
+    """Inverted at M4: a worker id -- public in every recommendation -- is no
+    longer enough to read that worker's profile or inbox, or to act as the
+    assigned worker. Only the worker's own session is."""
     a_client, customer_a = a
     request = _new_request(a_client, customer_a)
-    assert a_client.post(f"{REQUESTS}/{request['id']}/request-worker", json={"worker_id": worker["id"]}).status_code == 200
-    assert anonymous.get(f"{WORKERS}/{worker['id']}").status_code == 200
-    inbox = anonymous.get(f"{WORKERS}/{worker['id']}/service-requests").get_json()
+    requested = a_client.post(f"{REQUESTS}/{request['id']}/request-worker", json={"worker_id": worker["id"]})
+    assert requested.status_code == 200
+    for client, expected in ((anonymous, NOT_AUTHENTICATED), (a_client, WRONG_ROLE | {"message": "this needs a worker account"})):
+        assert client.get(f"{WORKERS}/{worker['id']}").get_json() == expected
+        assert client.get(f"{WORKERS}/{worker['id']}/service-requests").get_json() == expected
+        assert client.post(f"{REQUESTS}/{request['id']}/decline", json={"worker_id": worker["id"]}).get_json() == expected
+    assert a_client.get(f"{REQUESTS}/{request['id']}").get_json() == requested.get_json()  # still REQUESTED
+    inbox = worker_client.get(f"{WORKERS}/{worker['id']}/service-requests").get_json()
     assert [r["id"] for r in inbox["service_requests"]] == [request["id"]]
-    assert anonymous.post(f"{REQUESTS}/{request['id']}/decline", json={"worker_id": worker["id"]}).status_code == 200

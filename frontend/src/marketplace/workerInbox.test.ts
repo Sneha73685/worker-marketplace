@@ -24,7 +24,6 @@ function fakeApi() {
     accept: vi.fn(async () => request),
     decline: vi.fn(async () => request),
     complete: vi.fn(async () => request),
-    getRequest: vi.fn(async () => request),
   } satisfies WorkerInboxApi
   return api
 }
@@ -55,6 +54,12 @@ describe('worker inbox identity', () => {
     expect(api.accept).toHaveBeenCalledWith('wrk-someone-else', 'wrk-ravi', signal) // the "ID" became a request ID, never the worker
     // And the inbox page no longer has a worker-ID field or the demo picker.
     expect(inboxSource).not.toMatch(/Worker ID|idInput|DemoWorkerPicker|listDemoWorkers|getWorkerInbox\(/)
+  })
+
+  it('never reads a single request: that endpoint is the customer’s', () => {
+    const actions = bindWorkerActions(WORKER, fakeApi())
+    expect(Object.keys(actions).sort()).toEqual(['act', 'loadInbox', 'workerId'])
+    expect(inboxSource).not.toMatch(/getRequest|getServiceRequest/)
   })
 
   it('a customer session gets no worker actions', async () => {

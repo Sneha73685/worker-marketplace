@@ -677,22 +677,25 @@ REFUSED_HEADERS = [
 
 
 def _unsafe_requests(client, db_path):
-    """Every kind of unsafe marketplace request, each a real write if allowed."""
+    """Every kind of unsafe marketplace request, each a real write if
+    allowed: (token, [(method, path, body, the session token it is sent with)]),
+    the first token being the customer's."""
     signed_up = _signup(client, {**CUSTOMER, "phone": "9855555555"}).get_json()
     token = client.get_cookie(COOKIE).value
-    worker_body = {k: v for k, v in WORKER.items() if k not in ("role", "password")} | {"phone": "9866666666"}
-    worker = client.post("/api/marketplace/workers", json=worker_body, headers=BROWSER).get_json()
     request_body = {"customer_id": signed_up["profile"]["id"], "description": "Tap", "zone_id": "jayanagar"}
     request = client.post("/api/marketplace/service-requests", json=request_body, headers=BROWSER).get_json()
-    # The owner's cancel goes first: signup, login and logout all end the
-    # session this token names.
+    client.delete_cookie(COOKIE)  # a signup would otherwise end the customer's session
+    worker = _signup(client, {**WORKER, "phone": "9866666666"}).get_json()["profile"]
+    worker_token = client.get_cookie(COOKIE).value
+    # The customer's cancel goes first: signup, login and logout all end the
+    # session the customer's token names (not the worker's).
     return token, [
-        ("post", f"/api/marketplace/service-requests/{request['id']}/cancel", {}),
-        ("post", f"{AUTH}/signup", {**CUSTOMER, "phone": "9877777777"}),
-        ("post", f"{AUTH}/login", {"phone": "9855555555", "password": PASSWORD}),
-        ("post", f"{AUTH}/logout", {}),
-        ("post", "/api/marketplace/customers", {"name": "Bo", "phone": "9888888888", "zone_id": "jayanagar"}),
-        ("patch", f"/api/marketplace/workers/{worker['id']}", {"availability": "unavailable"}),
+        ("post", f"/api/marketplace/service-requests/{request['id']}/cancel", {}, token),
+        ("post", f"{AUTH}/signup", {**CUSTOMER, "phone": "9877777777"}, token),
+        ("post", f"{AUTH}/login", {"phone": "9855555555", "password": PASSWORD}, token),
+        ("post", f"{AUTH}/logout", {}, token),
+        ("post", "/api/marketplace/customers", {"name": "Bo", "phone": "9888888888", "zone_id": "jayanagar"}, token),
+        ("patch", f"/api/marketplace/workers/{worker['id']}", {"availability": "unavailable"}, worker_token),
     ]
 
 
@@ -707,8 +710,8 @@ def _state(db_path) -> str:
 def test_cross_site_and_unverifiable_browser_writes_are_refused_without_any_change(client, db_path, headers):
     token, requests = _unsafe_requests(client, db_path)
     before = _state(db_path)
-    for method, path, body in requests:
-        response = getattr(_as(client, token), method)(path, json=body, headers=headers)
+    for method, path, body, session in requests:
+        response = getattr(_as(client, session), method)(path, json=body, headers=headers)
         assert response.status_code == 403, (path, headers)
         assert response.get_json() == {
             "error": "cross_origin_request", "message": "this request must come from the marketplace's own pages",
@@ -723,10 +726,10 @@ def test_cross_site_and_unverifiable_browser_writes_are_refused_without_any_chan
     {"Sec-Fetch-Site": "none"}, {},
 ])
 def test_same_origin_user_initiated_and_non_browser_writes_are_allowed(client, db_path, headers):
-    token, requests = _unsafe_requests(client, db_path)
+    _, requests = _unsafe_requests(client, db_path)
     statuses = [
-        getattr(_as(client, token), method)(path, json=body, headers=headers).status_code
-        for method, path, body in requests
+        getattr(_as(client, session), method)(path, json=body, headers=headers).status_code
+        for method, path, body, session in requests
     ]
     assert statuses == [200, 201, 200, 200, 201, 200]
 

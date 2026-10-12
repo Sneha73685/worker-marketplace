@@ -34,7 +34,9 @@ def app(db_path):
 
 
 @pytest.fixture
-def client(app):
+def client(app, monkeypatch):
+    from marketplace.routes import DEV_ENDPOINTS_ENV
+    monkeypatch.setenv(DEV_ENDPOINTS_ENV, "1")  # POST /workers (used here for body limits) is development-only
     return app.test_client()
 
 
@@ -50,10 +52,9 @@ def _customer_body(**overrides) -> dict:
 
 
 @pytest.fixture
-def worker(client):
-    response = client.post(WORKERS, json=_worker_body())
-    assert response.status_code == 201
-    return response.get_json()
+def worker(client, worker_accounts):
+    """A signed-in worker account with _worker_body's profile: `client` acts as it."""
+    return worker_accounts.sign_up(client, **{k: v for k, v in _worker_body().items() if k != "phone"})
 
 
 @pytest.fixture

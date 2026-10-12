@@ -1,6 +1,12 @@
 """
-Worker onboarding API (/api/marketplace/workers), against a temporary
+Worker profile API (/api/marketplace/workers), against a temporary
 marketplace database -- never the developer's instance/marketplace.db.
+
+POST /workers is DEVELOPMENT-ONLY (MARKETPLACE_DEV_ENDPOINTS=1, set by the
+`client` fixture here): it creates an account-less profile. GET and PATCH
+/workers/<id> are the signed-in worker's own profile only -- the `worker`
+fixture is a real account and `client` acts as it. Cross-worker
+authorization: test_marketplace_worker_authorization.py.
 """
 
 import sqlite3
@@ -26,8 +32,10 @@ def db_path(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def client(db_path):
+def client(db_path, monkeypatch):
     from demo.app import app
+    from marketplace.routes import DEV_ENDPOINTS_ENV
+    monkeypatch.setenv(DEV_ENDPOINTS_ENV, "1")  # POST /workers is development-only
     return app.test_client()
 
 
@@ -47,11 +55,16 @@ def _body(**overrides):
 _DROP = object()
 
 
+def _signed_up(client, worker_accounts, **overrides):
+    """A worker account with _body's profile (its own login phone); `client` acts as it."""
+    profile = {k: v for k, v in _body(**overrides).items() if k != "phone"}
+    return worker_accounts.sign_up(client, **profile)
+
+
 @pytest.fixture
-def worker(client):
-    response = client.post(WORKERS, json=_body(bio="Leaks and fittings.", skills=["plumbing_leak_repair"]))
-    assert response.status_code == 201
-    return response.get_json()
+def worker(client, worker_accounts):
+    """A signed-in worker: `client` acts as it."""
+    return _signed_up(client, worker_accounts, bio="Leaks and fittings.", skills=["plumbing_leak_repair"])
 
 
 def _assert_error(response, status, error):
@@ -188,23 +201,40 @@ def test_invalid_create_writes_nothing(client, db_path):
             assert db.list_workers(conn) == []
 
 
+@pytest.mark.parametrize("flag", [None, "0", "true", " 1"])
+def test_create_is_development_only(client, db_path, monkeypatch, flag):
+    from marketplace.routes import DEV_ENDPOINTS_ENV
+    if flag is None:
+        monkeypatch.delenv(DEV_ENDPOINTS_ENV)
+    else:
+        monkeypatch.setenv(DEV_ENDPOINTS_ENV, flag)
+    response = client.post(WORKERS, json=_body())
+    assert (response.status_code, response.get_json()) == (
+        404, {"error": "not_found", "message": f"{WORKERS} is not available"},
+    )
+    assert response.headers["Cache-Control"] == "no-store"
+    assert not db_path.exists()  # refused before the database is opened
+
+
 # ---------------------------------------------------------------------------
 # GET
 # ---------------------------------------------------------------------------
 
-def test_get_existing_worker(client, worker):
+def test_get_own_worker(client, worker, db_path):
     response = client.get(f"{WORKERS}/{worker['id']}")
     assert response.status_code == 200
-    assert response.get_json() == worker
+    assert set(response.get_json()) == PROFILE_FIELDS  # the full profile, phone included, to its owner
+    with db.transaction(db_path) as conn:
+        assert response.get_json() == db.get_worker(conn, worker["id"])
 
 
-def test_get_returns_sorted_skills(client):
-    created = client.post(WORKERS, json=_body(skills=["plumbing_water_heater", "bridge_general_handyman"])).get_json()
+def test_get_returns_sorted_skills(client, worker_accounts):
+    created = _signed_up(client, worker_accounts, skills=["plumbing_water_heater", "bridge_general_handyman"])
     assert client.get(f"{WORKERS}/{created['id']}").get_json()["skills"] == ["bridge_general_handyman", "plumbing_water_heater"]
 
 
 @pytest.mark.parametrize("worker_id", [str(uuid.uuid4()), "worker_000017", "not-a-uuid"])
-def test_get_unknown_worker(client, worker_id):
+def test_get_unknown_worker(client, worker, worker_id):
     _assert_error(client.get(f"{WORKERS}/{worker_id}"), 404, "worker_not_found")
 
 
@@ -258,7 +288,7 @@ def test_patch_without_skills_keeps_them(client, worker):
     assert client.patch(f"{WORKERS}/{worker['id']}", json={"price": 1}).get_json()["skills"] == worker["skills"]
 
 
-def test_patch_unknown_worker(client):
+def test_patch_unknown_worker(client, worker):
     _assert_error(client.patch(f"{WORKERS}/{uuid.uuid4()}", json={"price": 1}), 404, "worker_not_found")
 
 

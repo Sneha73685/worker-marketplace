@@ -330,6 +330,19 @@ def get_service_request_for_customer(conn: sqlite3.Connection, request_id: str, 
     return dict(row) if row else None
 
 
+def get_service_request_for_worker(conn: sqlite3.Connection, request_id: str, worker_id: str) -> dict | None:
+    """The request only if it is assigned to `worker_id` (its
+    requested_worker_id), whatever its status: None alike for a request that
+    does not exist and for one assigned to another worker or to none (one
+    query, so they cannot be told apart). Assignment changes over time
+    (a decline clears it), so a caller that acts on the answer must hold
+    the write lock -- transaction(immediate=True) -- until it has acted."""
+    row = conn.execute(
+        "SELECT * FROM service_request WHERE id = ? AND requested_worker_id = ?", (request_id, worker_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 # ---------------------------------------------------------------------------
 # Idempotent creation (docs/marketplace.md, "Idempotent creation"). The
 # client's Idempotency-Key identifies the logical submission; the payload
