@@ -82,8 +82,9 @@ def _worker(client, **overrides):
 
 
 @pytest.fixture
-def customer(client):
-    return _post(client, CUSTOMERS, {"name": "Asha", "phone": "9800000000", "zone_id": "koramangala"})
+def customer(client, customer_accounts):
+    """A signed-in customer: `client` acts as it (worker routes ignore the session until M4)."""
+    return customer_accounts.sign_up(client)
 
 
 def _new_request(client, customer, **overrides):
@@ -264,7 +265,7 @@ def test_unknown_or_simulated_worker_id(client, open_request, worker_id):
     _assert_state(_get(client, open_request["id"]), "OPEN")
 
 
-def test_unknown_request(client, worker_a):
+def test_unknown_request(client, customer, worker_a):
     _assert_error(_action(client, str(uuid.uuid4()), "request-worker", worker_a["id"]), 404, "service_request_not_found")
 
 
@@ -644,7 +645,7 @@ def test_routes_never_call_the_generic_status_primitive():
 # ISOLATION
 # ---------------------------------------------------------------------------
 
-def test_whole_hiring_flow_touches_only_the_marketplace_database(app, tmp_path, monkeypatch):
+def test_whole_hiring_flow_touches_only_the_marketplace_database(app, tmp_path, monkeypatch, customer_accounts):
     """With the REAL research context: every lifecycle action writes only
     marketplace.db."""
     import demo.app as demo
@@ -660,7 +661,7 @@ def test_whole_hiring_flow_touches_only_the_marketplace_database(app, tmp_path, 
     client = app.test_client()
     before = _snapshot()
 
-    customer = _post(client, CUSTOMERS, {"name": "Asha", "phone": "9800000000", "zone_id": "jayanagar"})
+    customer = customer_accounts.sign_up(client, "Asha", "jayanagar")
     a = _worker(client, zone_id="jayanagar", category_id="plumbing", years_experience=9)
     b = _worker(client, zone_id="jayanagar", category_id="plumbing", years_experience=2)
     request = _new_request(client, customer, zone_id="jayanagar", category_id="plumbing")

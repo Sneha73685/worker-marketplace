@@ -320,6 +320,16 @@ def get_service_request(conn: sqlite3.Connection, request_id: str) -> dict | Non
     return dict(row) if row else None
 
 
+def get_service_request_for_customer(conn: sqlite3.Connection, request_id: str, customer_id: str) -> dict | None:
+    """The request only if it belongs to `customer_id`: None alike for a
+    request that does not exist and for another customer's (one query, so
+    the two cannot be told apart)."""
+    row = conn.execute(
+        "SELECT * FROM service_request WHERE id = ? AND customer_id = ?", (request_id, customer_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 # ---------------------------------------------------------------------------
 # Idempotent creation (docs/marketplace.md, "Idempotent creation"). The
 # client's Idempotency-Key identifies the logical submission; the payload
@@ -374,6 +384,21 @@ def get_service_request_by_idempotency_key(conn: sqlite3.Connection, idempotency
            JOIN service_request ON service_request.id = service_request_idempotency.request_id
            WHERE service_request_idempotency.idempotency_key = ?""",
         (idempotency_key,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_service_request_by_idempotency_key_for_customer(
+    conn: sqlite3.Connection, idempotency_key: str, customer_id: str,
+) -> dict | None:
+    """The request created under this key only if it belongs to
+    `customer_id`: None alike for a key with nothing committed and for
+    another customer's key."""
+    row = conn.execute(
+        """SELECT service_request.* FROM service_request_idempotency
+           JOIN service_request ON service_request.id = service_request_idempotency.request_id
+           WHERE service_request_idempotency.idempotency_key = ? AND service_request.customer_id = ?""",
+        (idempotency_key, customer_id),
     ).fetchone()
     return dict(row) if row else None
 

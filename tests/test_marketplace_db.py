@@ -283,3 +283,45 @@ def test_failed_skill_replacement_leaves_worker_unchanged(conn, worker, monkeypa
         db.update_worker(conn, worker["id"], price=999, skills=["plumbing_drainage"])
     # Undone inside the caller's still-open transaction, not only on its rollback.
     assert db.get_worker(conn, worker["id"]) == worker
+
+
+# ---------------------------------------------------------------------------
+# Customer-scoped reads (M3): another customer's record reads exactly like
+# a missing one
+# ---------------------------------------------------------------------------
+
+def _other_customer(conn):
+    return db.create_customer(conn, name="Bilal", phone="9800000002", zone_id="jayanagar")
+
+
+def test_service_request_for_customer_returns_only_the_owners_request(conn, customer):
+    other = _other_customer(conn)
+    request = db.create_service_request(conn, customer_id=customer["id"], description="Fix tap", zone_id="koramangala")
+    assert db.get_service_request_for_customer(conn, request["id"], customer["id"]) == request
+    assert db.get_service_request_for_customer(conn, request["id"], other["id"]) is None
+    assert db.get_service_request_for_customer(conn, str(uuid.uuid4()), customer["id"]) is None
+    assert db.get_service_request_for_customer(conn, request["id"], str(uuid.uuid4())) is None
+
+
+@pytest.mark.parametrize("hostile", ["' OR '1'='1", "%", "*"])
+def test_service_request_for_customer_treats_ids_as_plain_values(conn, customer, hostile):
+    request = db.create_service_request(conn, customer_id=customer["id"], description="Fix tap", zone_id="koramangala")
+    assert db.get_service_request_for_customer(conn, request["id"], hostile) is None
+    assert db.get_service_request_for_customer(conn, hostile, customer["id"]) is None
+
+
+def test_request_by_idempotency_key_for_customer_returns_only_the_owners_request(db_path):
+    key = str(uuid.uuid4())
+    with db.transaction(db_path, immediate=True) as conn:
+        owner = db.create_customer(conn, name="Asha", phone="9800000000", zone_id="koramangala")
+        other = _other_customer(conn)
+        request = db.create_keyed_service_request(
+            conn, idempotency_key=key, payload_sha256="a", customer_id=owner["id"], description="Fix tap",
+            zone_id="koramangala",
+        )
+    with db.transaction(db_path) as conn:
+        assert db.get_service_request_by_idempotency_key_for_customer(conn, key, owner["id"]) == request
+        assert db.get_service_request_by_idempotency_key_for_customer(conn, key, other["id"]) is None
+        assert db.get_service_request_by_idempotency_key_for_customer(conn, str(uuid.uuid4()), owner["id"]) is None
+        # The unscoped lookup is unchanged.
+        assert db.get_service_request_by_idempotency_key(conn, key) == request

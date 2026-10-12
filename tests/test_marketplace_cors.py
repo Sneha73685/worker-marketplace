@@ -49,8 +49,8 @@ def app_without_recommender():
 
 
 @pytest.fixture
-def open_request(client):
-    customer = client.post(CUSTOMERS, json={"name": "Asha", "phone": "9800000000", "zone_id": "koramangala"}).get_json()
+def open_request(client, customer_accounts):
+    customer = customer_accounts.sign_up(client)  # `client` acts as this customer
     response = client.post(REQUESTS, json={"customer_id": customer["id"], "description": "Ceiling fan sparks", "zone_id": "koramangala"})
     assert response.status_code == 201
     return response.get_json()

@@ -43,8 +43,8 @@ import type { PendingRequestPayload, RecoveryStorage } from './requestRecovery'
  * removed.
  *
  * This binds the browser's records to the signed-in account. It is not
- * authorization: the marketplace's business endpoints don't check
- * ownership yet.
+ * authorization: the backend enforces customer ownership itself, and
+ * answers another customer's request or key as not found.
  */
 
 export type CustomerAccount = Extract<SignedInAccount, { role: 'customer' }>

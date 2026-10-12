@@ -43,15 +43,10 @@ def client(db_path):
     return app.test_client()
 
 
-def _new_customer(client, name="Asha"):
-    response = client.post(CUSTOMERS, json={"name": name, "phone": "9800000000", "zone_id": "koramangala"})
-    assert response.status_code == 201
-    return response.get_json()
-
-
 @pytest.fixture
-def customer(client):
-    return _new_customer(client)
+def customer(client, customer_accounts):
+    """A signed-in customer: `client` acts as it."""
+    return customer_accounts.sign_up(client)
 
 
 @pytest.fixture
@@ -181,10 +176,12 @@ def test_same_key_with_a_different_body_is_409_and_writes_nothing(client, custom
         assert db.get_service_request(conn, created["id"]) == created
 
 
-def test_same_key_for_another_customer_is_409(client, customer, key, db_path):
-    other = _new_customer(client, "Bilal")
-    _post(client, _body(customer), key)
-    _assert_error(_post(client, _body(other), key), 409, "idempotency_key_reused")
+def test_same_key_for_another_customer_is_409(client, customer, key, db_path, customer_accounts):
+    created = _post(client, _body(customer), key).get_json()
+    other = customer_accounts.sign_up(client, "Bilal")
+    conflict = _post(client, _body(other), key)
+    _assert_error(conflict, 409, "idempotency_key_reused")
+    assert created["id"] not in conflict.get_data(as_text=True)
     assert _counts(db_path) == (1, 1)
 
 
@@ -247,7 +244,7 @@ def test_keys_are_case_insensitive_and_stored_lowercase(client, customer, key, d
         assert conn.execute("SELECT idempotency_key FROM service_request_idempotency").fetchone()[0] == key
 
 
-def test_header_is_checked_before_the_body(client, db_path):
+def test_header_is_checked_before_the_body(client, customer, db_path):
     response = client.post(REQUESTS, data="not json", content_type="application/json", headers={"Idempotency-Key": "nope"})
     _assert_error(response, 400, "invalid_idempotency_key")
     response = client.post(REQUESTS, data="not json", content_type="application/json", headers={"Idempotency-Key": str(uuid.uuid4())})
@@ -346,9 +343,9 @@ def test_valid_unicode_descriptions_are_created_and_replayed(client, customer, k
     assert _counts(db_path) == (1, 1)
 
 
-def test_unknown_customer_leaves_no_key_row(client, customer, key, db_path):
-    _assert_error(_post(client, _body({"id": str(uuid.uuid4())}), key), 400, "unknown_customer")
-    _assert_error(_post(client, _body({"id": 42}), key), 400, "unknown_customer")
+def test_another_customer_id_leaves_no_key_row(client, customer, key, db_path):
+    _assert_error(_post(client, _body({"id": str(uuid.uuid4())}), key), 403, "customer_mismatch")
+    _assert_error(_post(client, _body({"id": 42}), key), 403, "customer_mismatch")
     assert _counts(db_path) == (0, 0)
     assert _post(client, _body(customer), key).status_code == 201
     assert _counts(db_path) == (1, 1)
@@ -398,7 +395,7 @@ def test_lookup_finds_the_committed_request(client, customer, key):
     assert found.headers["Cache-Control"] == "no-store"
 
 
-def test_lookup_of_an_unknown_key_is_404_and_creates_nothing(client, key, db_path):
+def test_lookup_of_an_unknown_key_is_404_and_creates_nothing(client, customer, key, db_path):
     response = _lookup(client, key)
     _assert_error(response, 404, "idempotency_key_not_found")
     assert response.headers["Cache-Control"] == "no-store"
@@ -453,7 +450,7 @@ def test_original_post_arriving_after_a_404_but_before_the_retry(client, custome
 # Concurrency, lock timeout and restarts
 # ---------------------------------------------------------------------------
 
-def test_concurrent_posts_with_one_key_create_one_request(client, customer, key, db_path, monkeypatch):
+def test_concurrent_posts_with_one_key_create_one_request(client, customer, key, db_path, monkeypatch, customer_accounts):
     from demo.app import app
 
     original_create = db.create_service_request
@@ -469,7 +466,7 @@ def test_concurrent_posts_with_one_key_create_one_request(client, customer, key,
     responses = []
 
     def submit():
-        test_client = app.test_client()
+        test_client = customer_accounts.act_as(app.test_client(), customer)
         barrier.wait()
         responses.append(_post(test_client, _body(customer), key))
 
@@ -515,11 +512,11 @@ def test_an_immediate_transaction_waits_for_the_lock_then_fails_cleanly(db_path,
         blocker.close()
 
 
-def test_keys_survive_a_restart(client, customer, key, db_path):
+def test_keys_survive_a_restart(client, customer, key, db_path, customer_accounts):
     created = _post(client, _body(customer), key).get_json()
     restarted = Flask("restarted_marketplace")
     restarted.register_blueprint(routes.marketplace_bp)
-    restarted_client = restarted.test_client()
+    restarted_client = customer_accounts.act_as(restarted.test_client(), customer)
     replay = _post(restarted_client, _body(customer), key)
     assert replay.status_code == 200
     assert replay.get_json() == created
@@ -587,10 +584,9 @@ def test_a_request_has_at_most_one_key(db_path):
             )
 
 
-def test_init_db_upgrades_a_pre_idempotency_database(client, db_path, key):
-    db.init_db(db_path)
+def test_init_db_upgrades_a_pre_idempotency_database(client, db_path, key, customer_accounts):
+    customer = customer_accounts.sign_up(client)
     with db.transaction(db_path) as conn:
-        customer = db.create_customer(conn, name="Asha", phone="9800000000", zone_id="koramangala")
         existing = db.create_service_request(conn, **_fields(customer["id"]))
         # Reproduce a database created before this change: the new table is
         # the schema's only difference.

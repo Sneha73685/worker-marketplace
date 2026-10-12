@@ -402,9 +402,9 @@ def _post(client, path, body=None):
     return response.get_json()
 
 
-def test_b1_recommendations_persist_and_get_preserves_stored_order(b1_client, db_path):
+def test_b1_recommendations_persist_and_get_preserves_stored_order(b1_client, db_path, customer_accounts):
     client = b1_client
-    customer = _post(client, CUSTOMERS, {"name": "Asha", "phone": "9800000000", "zone_id": "koramangala"})
+    customer = customer_accounts.sign_up(client)
     request = _post(client, REQUESTS, {
         "customer_id": customer["id"], "description": "Ceiling fan sparks", "zone_id": "koramangala",
         "category_id": "electrical", "budget": 500,
@@ -450,9 +450,9 @@ def test_b1_recommendations_persist_and_get_preserves_stored_order(b1_client, db
     assert _post(client, f"{REQUESTS}/{request['id']}/complete", {"worker_id": far["id"]})["status"] == "COMPLETED"
 
 
-def test_b1_request_worker_rejects_an_ineligible_worker(b1_client):
+def test_b1_request_worker_rejects_an_ineligible_worker(b1_client, customer_accounts):
     client = b1_client
-    customer = _post(client, CUSTOMERS, {"name": "Asha", "phone": "9800000000", "zone_id": "koramangala"})
+    customer = customer_accounts.sign_up(client)
     request = _post(client, REQUESTS, {
         "customer_id": customer["id"], "description": "Leak", "zone_id": "koramangala", "category_id": "electrical",
     })

@@ -105,8 +105,9 @@ def _worker(client, **overrides):
 
 
 @pytest.fixture
-def customer(client):
-    return _post(client, CUSTOMERS, {"name": "Asha", "phone": "9800000000", "zone_id": "koramangala"})
+def customer(client, customer_accounts):
+    """A signed-in customer: `client` acts as it."""
+    return customer_accounts.sign_up(client)
 
 
 @pytest.fixture
@@ -401,7 +402,7 @@ def test_get_works_even_when_the_recommender_is_unavailable(client, ranker, open
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("method", ["post", "get"])
-def test_unknown_request_is_404(client, ranker, method):
+def test_unknown_request_is_404(client, customer, ranker, method):
     _assert_error(getattr(client, method)(_recs(str(uuid.uuid4()))), 404, "service_request_not_found")
 
 

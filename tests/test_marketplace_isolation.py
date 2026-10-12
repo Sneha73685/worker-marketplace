@@ -118,7 +118,7 @@ def test_worker_api_writes_only_the_marketplace_database(tmp_path, monkeypatch):
         assert conn.execute("SELECT COUNT(*) FROM customer").fetchone()[0] == 0
 
 
-def test_customer_and_request_api_writes_only_the_marketplace_database(tmp_path, monkeypatch):
+def test_customer_and_request_api_writes_only_the_marketplace_database(tmp_path, monkeypatch, customer_accounts):
     from demo.app import app
 
     db_path = tmp_path / "marketplace.db"
@@ -126,9 +126,7 @@ def test_customer_and_request_api_writes_only_the_marketplace_database(tmp_path,
     before_repo = _snapshot()
     client = app.test_client()
 
-    customer = client.post("/api/marketplace/customers", json={"name": "Asha", "phone": "9800000000", "zone_id": "jayanagar"})
-    assert customer.status_code == 201
-    customer_id = customer.get_json()["id"]
+    customer_id = customer_accounts.sign_up(client, "Asha", "jayanagar")["id"]
     created = client.post("/api/marketplace/service-requests", json={
         "customer_id": customer_id, "description": "Fan not working", "zone_id": "jayanagar",
         "category_id": "electrical", "budget": 400, "urgency": "soon",
@@ -147,7 +145,7 @@ def test_customer_and_request_api_writes_only_the_marketplace_database(tmp_path,
         assert conn.execute("SELECT COUNT(*) FROM worker").fetchone()[0] == 0
 
 
-def test_recommendation_api_writes_only_the_marketplace_database(tmp_path, monkeypatch):
+def test_recommendation_api_writes_only_the_marketplace_database(tmp_path, monkeypatch, customer_accounts):
     """With the REAL research context's M10: generating and reading
     recommendations changes no research data, code or config."""
     import demo.app as demo
@@ -163,9 +161,7 @@ def test_recommendation_api_writes_only_the_marketplace_database(tmp_path, monke
     client = demo.app.test_client()
     before_repo = _snapshot()
 
-    customer_id = client.post("/api/marketplace/customers", json={
-        "name": "Asha", "phone": "9800000000", "zone_id": "jayanagar",
-    }).get_json()["id"]
+    customer_id = customer_accounts.sign_up(client, "Asha", "jayanagar")["id"]
     for years in (2, 8):
         assert client.post("/api/marketplace/workers", json={
             "name": "Ravi", "phone": "9800000001", "zone_id": "jayanagar", "service_radius_km": 6,

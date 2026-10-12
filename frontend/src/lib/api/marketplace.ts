@@ -27,9 +27,11 @@ import type { Raw } from './liveShape'
  * /api/marketplace to VITE_DEMO_API_BASE, because the demo backend's CORS
  * headers only allow cross-origin GETs and these endpoints POST.
  *
- * The business endpoints are unauthenticated development endpoints:
- * nothing there proves who the customer is. Request bodies (which include
- * phone numbers and, for sign-in, passwords) are never logged.
+ * The customer endpoints need the signed-in customer's session and act
+ * only for that customer's own records (the backend checks ownership); the
+ * worker endpoints are still unauthenticated development endpoints until
+ * worker authorization exists. Request bodies (which include phone numbers
+ * and, for sign-in, passwords) are never logged.
  *
  * Accounts (signUp / signIn / signOut / getCurrentAccount) use a session
  * cookie the backend sets HttpOnly: the browser sends it on these

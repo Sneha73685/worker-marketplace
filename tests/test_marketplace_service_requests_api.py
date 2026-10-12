@@ -1,6 +1,7 @@
 """
 Service-request API (/api/marketplace/service-requests and a customer's
-own list), against a temporary marketplace database.
+own list), against a temporary marketplace database, as a signed-in
+customer (cross-customer authorization: test_marketplace_customer_authorization.py).
 """
 
 import uuid
@@ -33,15 +34,9 @@ def client(db_path):
     return app.test_client()
 
 
-def _new_customer(client, name="Asha"):
-    response = client.post(CUSTOMERS, json={"name": name, "phone": "9800000000", "zone_id": "koramangala"})
-    assert response.status_code == 201
-    return response.get_json()
-
-
 @pytest.fixture
-def customer(client):
-    return _new_customer(client)
+def customer(client, customer_accounts):
+    return customer_accounts.sign_up(client)
 
 
 def _body(customer, **overrides):
@@ -130,10 +125,11 @@ def test_description_at_maximum_length_is_accepted(client, customer):
 
 
 @pytest.mark.parametrize("customer_id", [str(uuid.uuid4()), "customer_000001", None, 42])
-def test_create_rejects_unknown_customer(client, customer_id):
-    _new_customer(client)
+def test_create_rejects_any_customer_but_the_signed_in_one(client, customer, customer_id, db_path):
     body = {"customer_id": customer_id, "description": "Fix tap", "zone_id": "jayanagar"}
-    _assert_error(client.post(REQUESTS, json=body), 400, "unknown_customer")
+    _assert_error(client.post(REQUESTS, json=body), 403, "customer_mismatch")
+    with db.transaction(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM service_request").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("overrides", [
@@ -201,7 +197,7 @@ def test_get_returns_complete_representation(client, open_request):
 
 
 @pytest.mark.parametrize("request_id", [str(uuid.uuid4()), "task_000022", "nope"])
-def test_get_unknown_request(client, request_id):
+def test_get_unknown_request(client, customer, request_id):
     _assert_error(client.get(f"{REQUESTS}/{request_id}"), 404, "service_request_not_found")
 
 
@@ -209,13 +205,15 @@ def test_get_unknown_request(client, request_id):
 # CUSTOMER REQUEST LIST
 # ---------------------------------------------------------------------------
 
-def test_list_returns_only_that_customers_requests(client):
-    asha, bilal, chen = (_new_customer(client, name) for name in ("Asha", "Bilal", "Chen"))
+def test_list_returns_only_that_customers_requests(client, customer_accounts):
+    asha, bilal, chen = (customer_accounts.sign_up(client, name) for name in ("Asha", "Bilal", "Chen"))
+    customer_accounts.act_as(client, asha)
     asha_ids = {client.post(REQUESTS, json=_body(asha, description=f"Asha job {i}")).get_json()["id"] for i in range(3)}
+    customer_accounts.act_as(client, bilal)
     bilal_ids = {client.post(REQUESTS, json=_body(bilal, description="Bilal job")).get_json()["id"]}
 
     for owner, expected in ((asha, asha_ids), (bilal, bilal_ids)):
-        response = client.get(f"{CUSTOMERS}/{owner['id']}/service-requests")
+        response = customer_accounts.act_as(client, owner).get(f"{CUSTOMERS}/{owner['id']}/service-requests")
         assert response.status_code == 200
         body = response.get_json()
         assert body["customer_id"] == owner["id"]
@@ -223,6 +221,7 @@ def test_list_returns_only_that_customers_requests(client):
         assert {r["id"] for r in body["service_requests"]} == expected
         assert {r["customer_id"] for r in body["service_requests"]} == {owner["id"]}
 
+    customer_accounts.act_as(client, chen)
     assert client.get(f"{CUSTOMERS}/{chen['id']}/service-requests").get_json() == {
         "customer_id": chen["id"], "count": 0, "service_requests": [],
     }
@@ -237,7 +236,7 @@ def test_list_is_newest_first_and_includes_cancelled(client, customer):
     assert listed[1]["status"] == "CANCELLED"
 
 
-def test_list_for_unknown_customer(client):
+def test_list_for_unknown_customer(client, customer):
     _assert_error(client.get(f"{CUSTOMERS}/{uuid.uuid4()}/service-requests"), 404, "customer_not_found")
 
 
@@ -302,7 +301,7 @@ def test_patch_unknown_fields_rejected(client, open_request):
 @pytest.mark.parametrize("field", ("customer_id",) + SYSTEM_FIELDS)
 def test_patch_cannot_change_owned_fields(client, open_request, customer, field):
     value = {
-        "customer_id": _new_customer(client, "Other")["id"], "status": "CANCELLED", "requested_worker_id": str(uuid.uuid4()),
+        "customer_id": str(uuid.uuid4()), "status": "CANCELLED", "requested_worker_id": str(uuid.uuid4()),
     }.get(field, "2026-01-01T00:00:00+00:00")
     _assert_error(client.patch(f"{REQUESTS}/{open_request['id']}", json={field: value}), 400, "read_only_field")
     _assert_error(
@@ -311,7 +310,7 @@ def test_patch_cannot_change_owned_fields(client, open_request, customer, field)
     assert client.get(f"{REQUESTS}/{open_request['id']}").get_json() == open_request
 
 
-def test_patch_unknown_request(client):
+def test_patch_unknown_request(client, customer):
     _assert_error(client.patch(f"{REQUESTS}/{uuid.uuid4()}", json={"budget": 1}), 404, "service_request_not_found")
 
 
@@ -377,7 +376,7 @@ def test_cancel_non_open_request_rejected(client, open_request, db_path, statuse
     assert client.get(f"{REQUESTS}/{open_request['id']}").get_json() == before
 
 
-def test_cancel_unknown_request(client):
+def test_cancel_unknown_request(client, customer):
     _assert_error(client.post(f"{REQUESTS}/{uuid.uuid4()}/cancel"), 404, "service_request_not_found")
 
 
@@ -423,8 +422,8 @@ def test_db_update_rejects_non_open_and_owned_fields(db_path, client, open_reque
             db.update_service_request(conn, open_request["id"], budget=1)
 
 
-def test_db_list_for_customer(db_path, client, open_request, customer):
-    other = _new_customer(client, "Other")
+def test_db_list_for_customer(db_path, client, open_request, customer, customer_accounts):
+    other = customer_accounts.sign_up(client, "Other")
     client.post(REQUESTS, json=_body(other))
     with db.transaction(db_path) as conn:
         assert [r["id"] for r in db.list_service_requests_for_customer(conn, customer["id"])] == [open_request["id"]]
@@ -474,5 +473,5 @@ def test_malformed_json_returns_400(client, open_request, data):
     "/api/marketplace/service-requests/x/hire",
     "/api/marketplace/customers/x/payments",
 ])
-def test_unknown_marketplace_routes_return_404(client, path):
+def test_unknown_marketplace_routes_return_404(client, customer, path):
     assert client.get(path).status_code == 404

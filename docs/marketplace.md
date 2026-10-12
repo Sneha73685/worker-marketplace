@@ -51,18 +51,65 @@ simulator, whose worlds remain Parquet under `data/`.
   `marketplace/routes.py`, registered by `demo/app.py`). That is the only
   namespace that will accept writes; research routes stay GET-only.
 
-## Authentication exists; business endpoints are not protected yet
+## Authorization: customer endpoints protected (M3), worker endpoints not yet (M4)
 
-Customers and workers can now create accounts and sign in (see
-"Authentication" below), but **no business endpoint uses the session
-yet**. Every customer, worker, service-request, recommendation and hiring
-endpoint is still an **unauthenticated development endpoint**: the client
-supplies `customer_id` itself when creating a request, and nothing checks
-that a caller owns the customer, worker or request it reads or edits —
-anyone with an id can read or change that record. Customer ownership
-checks and worker ownership/assignment checks come in later milestones.
-Until then the marketplace is for local development only and **must not be
-deployed publicly or on a shared network**.
+Customers and workers can create accounts and sign in (see "Authentication"
+below).
+
+**Customer-owned endpoints are authorized (M3).** The ten endpoints that
+read or change a customer's own records — the customer's profile and
+request list, request creation and the idempotency-key lookup, reading,
+editing and cancelling a request, generating and reading its
+recommendations, and requesting a worker — need a signed-in **customer**
+account (401 `not_authenticated` without one, 403 `wrong_role` for a
+worker account). They act only for that account's own customer profile,
+taken from the session; a customer ID in a URL or body is never proof of
+ownership (see "Customer authorization" below).
+
+**Worker endpoints are still unauthenticated (M4).** Worker identity, the
+worker inbox, accept / decline / complete, and worker profiles do not use
+the session yet: anyone who knows a worker ID — and every recommendation
+shows worker IDs — can read that worker's inbox (which includes other
+customers' request descriptions and customer IDs), act as the assigned
+worker, or read and edit the worker's profile, phone included. So **not
+all customer data is private yet**, and the marketplace is for local
+development only: it **must stay on loopback and must not be deployed
+publicly or on a shared network** until M4 is implemented and reviewed.
+
+### Customer authorization
+
+- **Identity.** `@require_account("customer")` (`marketplace/routes.py`)
+  guards every customer-owned endpoint; the customer acted for is always
+  `current_identity().customer_id`. The identity is resolved in its own
+  short transaction before the endpoint runs (a database error there is a
+  500 `internal_error`, never a 401).
+- **Another customer's records read exactly like missing ones.** Another
+  customer's profile, request or idempotency key gets the same 404 — the
+  same error code and message shape — as one that does not exist, so IDs
+  cannot be probed. A foreign customer ID in a profile URL is refused
+  without that profile being looked up.
+- **Ownership is checked first.** Requests are loaded with an owner-scoped
+  query (`db.get_service_request_for_customer`) on the same connection and
+  in the same `transaction()` block as the change it guards, before any
+  status, worker, eligibility or recommender check: a foreign request never
+  reveals its status, whether a worker is available or eligible, or whether
+  the recommender is up. A request's `customer_id` is never updated and
+  requests are never deleted, so the check cannot go stale before the
+  change; status races remain with the compare-and-set updates.
+- **Creation.** `POST /service-requests` still requires `customer_id`, but
+  only as a check: a value other than the session's customer is 403
+  `customer_mismatch`, before any database access (whether that customer
+  exists is never looked up). The owner is always the session's customer.
+- **Idempotency keys** stay global (no schema change). A POST with a key
+  committed for another customer's request is 409 `idempotency_key_reused`
+  — the same answer as a different body, decided before the payload
+  fingerprint is compared — and never replays that request. The lookup
+  endpoint answers 404 `idempotency_key_not_found` for another customer's
+  key exactly as for one with nothing committed.
+- **No caching.** Every response of a customer-owned endpoint, successes
+  included, is `Cache-Control: no-store`.
+- **Legacy profiles.** `POST /customers` is unchanged: it still creates an
+  account-less profile, which no session can ever act for.
 
 ## Authentication
 
@@ -186,9 +233,9 @@ their own screen; "checking" while the session loads; and, when it can't
 be checked, the error with **Retry** (not a sign-in prompt).
 
 **These guards are not security.** They only choose what the browser
-shows. The marketplace's business endpoints still accept any caller, so
-anyone can call them directly with any customer or worker id, whatever the
-UI shows. Public or shared deployment remains prohibited.
+shows. The backend enforces customer ownership itself (M3), but the worker
+endpoints still accept any caller with any worker id, whatever the UI
+shows (M4). Public or shared deployment remains prohibited.
 
 **The pages use the signed-in identity.** Each guarded page gets its
 account from the session and is remounted for a different account, so
@@ -206,18 +253,18 @@ nothing in memory carries over between accounts.
   account signing in in the same tab never sees, sends, restores or
   changes them, and they are never removed by signing out.
 
-**Frontend migration is complete; backend authorization is not.** The
-frontend now uses the signed-in customer and worker, but that binds only
-what this browser sends. The backend still trusts the IDs it is given:
-- **customer ownership is not enforced** — any caller can create, read,
-  cancel or request a worker for any customer's request by ID (M3);
+**Frontend migration is complete; backend authorization is half done.**
+The frontend uses the signed-in customer and worker, but that binds only
+what this browser sends. On the backend:
+- **customer ownership is enforced (M3)** — the customer-owned endpoints
+  act only for the session's own customer (see "Customer authorization");
 - **worker ownership and assignment are not enforced against the
   session** — any caller can read any worker's inbox and accept, decline
   or complete as any worker by passing that worker's ID (M4).
 
 Direct callers bypass the frontend entirely. Public or shared deployment
-remains prohibited: the marketplace must stay on loopback until those
-milestones are complete.
+remains prohibited: the marketplace must stay on loopback until M4 is
+complete.
 
 ## Worker API
 
@@ -242,10 +289,10 @@ replaces the whole set (`[]` clears it); the update is all-or-nothing. `phone` f
 
 All marketplace endpoints return `{"error", "message"}`: 400
 (`malformed_request`, `missing_fields`, `invalid_field`, `unknown_field`,
-`read_only_field`, `empty_update`, `unknown_customer`,
+`read_only_field`, `empty_update`,
 `invalid_idempotency_key`, `missing_idempotency_key`), 401
 (`not_authenticated`, `invalid_credentials`), 403 (`wrong_role`,
-`cross_origin_request`), 404
+`customer_mismatch`, `cross_origin_request`), 404
 (`worker_not_found`, `customer_not_found`, `service_request_not_found`,
 `recommendation_not_found`, `idempotency_key_not_found`),
 405 (`method_not_allowed`, with an `Allow` header), 409
@@ -298,17 +345,18 @@ header forwarding, not a browser's own cookie handling.
 
 These measures only stop *other websites* from using a visitor's browser
 against the API. They are not authentication or authorization: the
-endpoints remain unauthenticated, and any client that can reach the server
-directly (curl, a script, another service) can read and change records by
-ID.
+customer endpoints are authorized separately (M3), and the worker
+endpoints remain unauthenticated — any client that can reach the server
+directly (curl, a script, another service) can use them with any worker
+ID (M4).
 
 ## Customer API
 
 | Method | Path | |
 |---|---|---|
-| POST | `/api/marketplace/customers` | create → 201 + the customer, `Location` header |
-| GET | `/api/marketplace/customers/<id>` | read one customer, or 404 `customer_not_found` |
-| GET | `/api/marketplace/customers/<id>/service-requests` | **that customer's** requests only, newest first: `{customer_id, count, service_requests}` |
+| POST | `/api/marketplace/customers` | LEGACY, unauthenticated: create an account-less customer → 201 + the customer, `Location` header |
+| GET | `/api/marketplace/customers/<id>` | the signed-in customer's **own** profile (phone included), else 404 `customer_not_found` |
+| GET | `/api/marketplace/customers/<id>/service-requests` | the signed-in customer's **own** requests only, newest first: `{customer_id, count, service_requests}`; another id is 404 `customer_not_found` |
 
 Required: `name` (non-empty, at most 100 characters), `phone` (10–15 digits, optional leading `+`,
 spaces/hyphens allowed), `zone_id` (from `zones.yaml`). `id` and
@@ -320,13 +368,18 @@ deliberately no endpoint that lists every customer's requests.
 | Method | Path | |
 |---|---|---|
 | POST | `/api/marketplace/service-requests` | create an **OPEN** request → 201, `Location` header; idempotent with an `Idempotency-Key` header (below) |
-| GET | `/api/marketplace/service-request-by-key` | the request created under the `Idempotency-Key` header's key |
-| GET | `/api/marketplace/service-requests/<id>` | read one request (any caller with the id, for now) |
-| PATCH | `/api/marketplace/service-requests/<id>` | edit an OPEN request |
+| GET | `/api/marketplace/service-request-by-key` | the signed-in customer's request created under the `Idempotency-Key` header's key |
+| GET | `/api/marketplace/service-requests/<id>` | read one of the signed-in customer's own requests |
+| PATCH | `/api/marketplace/service-requests/<id>` | edit an own OPEN request |
 | POST | `/api/marketplace/service-requests/<id>/cancel` | OPEN → CANCELLED (no body, or `{}`) |
 
-- **Create.** Required: `customer_id` (an existing marketplace customer —
-  otherwise 400 `unknown_customer`), `description` (non-empty, at most
+Every endpoint here needs a signed-in customer; another customer's request
+is 404 `service_request_not_found`, exactly like a missing one (see
+"Customer authorization").
+
+- **Create.** Required: `customer_id` (the signed-in customer's own
+  profile ID — any other value is 403 `customer_mismatch`; the session's
+  customer is always the owner), `description` (non-empty, at most
   1000 characters), `zone_id`. Optional: `category_id` (a taxonomy
   category, or null for "not sure"), `budget` (integer from 0 to
   1,000,000 rupees, or null),
@@ -364,31 +417,39 @@ travel only in that header, never in a URL.
 **`POST /api/marketplace/service-requests` with `Idempotency-Key`**, in
 order (`routes.create_service_request`):
 
+0. A signed-in customer — else 401 `not_authenticated` / 403 `wrong_role`.
 1. Header syntax — a canonical UUID (any case; stored lowercase), else
    400 `invalid_idempotency_key`.
 2. Body is a JSON object, else 400 `malformed_request`.
-3. In one `BEGIN IMMEDIATE` transaction, the key is looked up **before
+3. A body `customer_id` other than the session's customer → 403
+   `customer_mismatch`, with no database access.
+4. In one `BEGIN IMMEDIATE` transaction, the key is looked up **before
    the body is validated**:
+   - committed for **another customer's** request → **409
+     `idempotency_key_reused`**, the same answer as a different payload.
+     Ownership is checked before the fingerprint is compared; nothing of
+     that request is replayed or revealed.
    - committed, same payload → **200** with the request **as it is now**
      (e.g. CANCELLED if it was cancelled since), `Location`, and
      `Idempotent-Replayed: true`. Nothing is re-validated, so a committed
      key replays even if validation rules change.
    - committed, different payload → **409 `idempotency_key_reused`**,
      nothing written — whether or not the new body is valid.
-4. Key not found: permitted and required fields (400 `unknown_field`,
-   `read_only_field`, `missing_fields`), customer exists (400
-   `unknown_customer`), field values (400 `invalid_field`).
-5. The request and its `service_request_idempotency` row are inserted and
+5. Key not found: permitted and required fields (400 `unknown_field`,
+   `read_only_field`, `missing_fields`), field values (400
+   `invalid_field`).
+6. The request and its `service_request_idempotency` row are inserted and
    committed together → **201**. Any failure rolls back both.
 
-A 400 from steps 1–2 says nothing about the key. A 400 from step 4 means no
+Steps 0–3 say nothing about the key. A 400 from step 5 means no
 request existed for the key while this POST held the write lock and nothing
 was written; those checks are deterministic, so any other POST with the
 same key and body (including a delayed original) is rejected the same way.
 
 **Concurrency.** Because the lookup and the inserts share one immediate
 transaction, two POSTs with the same key are serialized: one creates (201),
-the other then finds the key (200, or 409 if its body differs). One that
+the other then finds the key (200, or 409 if its body differs or the key
+is another customer's). One that
 cannot get the lock within the busy timeout gets 500 `internal_error`
 having written nothing; retrying it converges on the same request. The
 primary key on the key and the `UNIQUE` request reference back this up.
@@ -401,16 +462,17 @@ not numbers). Strings are compared exactly (no trimming). The fingerprint
 only detects a key reused for a different body — the key, never the
 payload, identifies the submission.
 
-**Without the header** the create behaves exactly as before: not
-idempotent, every POST creates a request.
+**Without the header** the create is not idempotent: every POST creates a
+request (still for the signed-in customer only, after steps 0, 2, 3 and 5).
 
 **`GET /api/marketplace/service-request-by-key`** (key in the
 `Idempotency-Key` header; 400 `missing_idempotency_key` /
-`invalid_idempotency_key`) returns the request committed under the key —
-its current state, same shape as `GET /service-requests/<id>` — or 404
-`idempotency_key_not_found`. Every response is `Cache-Control: no-store`.
-It is a plain read with no lock: a 404 means only that **nothing is
-committed under the key yet**. It cannot prove that a delayed POST carrying
+`invalid_idempotency_key`; signed-in customer only) returns the signed-in
+customer's request committed under the key — its current state, same shape
+as `GET /service-requests/<id>` — or 404 `idempotency_key_not_found`, which
+another customer's key gets too. Every response is `Cache-Control:
+no-store`. It is a plain read with no lock: a 404 means only that
+**nothing is committed under the key for this customer yet**. It cannot prove that a delayed POST carrying
 the key will not still arrive, so a client must keep the key and retry the
 same POST — never start over with a new key because of a 404.
 
@@ -556,6 +618,11 @@ timestamps) until payments or ratings need a separate record.
 |---|---|---|
 | POST | `/api/marketplace/service-requests/<id>/recommendations` | rank real workers for an OPEN request → 201, a **new** recommendation set |
 | GET | `/api/marketplace/service-requests/<id>/recommendations` | the latest stored set (never re-ranks) |
+
+Both, and `POST …/request-worker`, need the signed-in customer who owns
+the request. Another customer's request is 404 `service_request_not_found`
+— never `recommendation_not_found`, a 409 status error, a worker error or
+503 `recommender_unavailable` — and nothing is written for it.
 
 **Flow.** Real `ServiceRequest` + the currently `available` real workers →
 `marketplace/recommender.py` → `simulator.candidate_filter` (W(q)) →
@@ -774,15 +841,15 @@ records and endpoints above, not on simulated research tasks:
   account-scoped request recovery.
 
 **Not built.**
-- **Authorization.** Accounts exist but no business endpoint uses them:
-  every customer, worker, request and hiring endpoint is still
-  unauthenticated. Customer and worker IDs are supplied by the client and
-  prove nothing about who is calling. The frontend sends only the signed-in
-  customer's and worker's own IDs, but a direct caller can pass any ID:
-  anyone with a worker ID can open that worker's inbox and act as them.
-  Backend customer ownership (M3) and worker ownership and assignment
-  (M4) enforcement are outstanding. `GET /workers/<id>` and
-  `GET /customers/<id>` return phone numbers.
+- **Worker authorization (M4).** Customer ownership is enforced on every
+  customer-owned endpoint (M3), but the worker endpoints are still
+  unauthenticated: worker IDs are supplied by the client and prove nothing
+  about who is calling, so anyone with a worker ID can open that worker's
+  inbox (with other customers' request descriptions in it), accept,
+  decline or complete as them, and read or edit the worker's profile.
+  `GET /workers/<id>` returns the worker's phone number to anyone;
+  `GET /customers/<id>` returns a phone number only to that customer
+  themself.
 - Phone verification: a registered phone proves nothing.
 - Payments and ratings.
 - Marketplace-derived ranking statistics: the ranker still uses synthetic
@@ -796,8 +863,9 @@ records and endpoints above, not on simulated research tasks:
 - `python -m marketplace.demo_seed` needs `--allow-demo-data`, an
   accidental-use guard only, not an environment check. It must never be
   run against a shared database: demo worker IDs are public in the source.
-- Ownership and authorization must be enforced on every business endpoint;
-  accounts alone protect nothing.
+- Worker ownership and assignment authorization (M4) must be enforced on
+  every worker endpoint; customer authorization (M3) alone leaves the
+  worker routes — and the customer data they expose — open.
 - A trusted TLS reverse proxy must exist, the session cookie must be forced
   `Secure` with a `__Host-` name, and forwarded headers trusted only from
   that proxy. Until then the marketplace runs on loopback HTTP only.
@@ -805,5 +873,5 @@ records and endpoints above, not on simulated research tasks:
   expensive).
 - The research app's `Access-Control-Allow-Origin: *` on its GET responses
   must be revisited (marketplace responses no longer carry it). The
-  browser-access measures above do not make the unauthenticated marketplace
-  safe to expose.
+  browser-access measures above do not make the still-unauthenticated
+  worker endpoints safe to expose.

@@ -77,8 +77,9 @@ the dev and preview servers run with Vite's CORS disabled (`cors: false`),
 so pages on other origins — other localhost ports included — cannot read
 marketplace responses. Cancel and recommendation generation also refuse
 non-JSON browser requests (415; see `docs/marketplace.md`). None of this
-is authentication: anyone who can reach the backend directly can still
-call these unauthenticated endpoints.
+is authentication. The customer endpoints are authorized on the backend
+(the signed-in customer's own records only), but anyone who can reach the
+backend directly can still call the unauthenticated worker endpoints.
 The customer's phone number is sent to `createCustomer` but never mapped
 into the returned record, and request bodies are never logged.
 
@@ -91,8 +92,9 @@ same-origin `/api/marketplace` proxy. The four account functions return
 profile }`, the profile's shape decided by the role — and refuse any
 response that is not exactly the documented shape (an unknown role, a
 missing or extra field such as a phone), so nothing unexpected reaches
-session state. Signing in does not yet protect anything: the business
-routes above are still unauthenticated on the backend.
+session state. The customer business routes above need the signed-in
+customer's session and act only on that customer's records; the worker
+routes are still unauthenticated on the backend.
 
 ## Fixtures
 

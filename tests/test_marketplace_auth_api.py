@@ -684,13 +684,15 @@ def _unsafe_requests(client, db_path):
     worker = client.post("/api/marketplace/workers", json=worker_body, headers=BROWSER).get_json()
     request_body = {"customer_id": signed_up["profile"]["id"], "description": "Tap", "zone_id": "jayanagar"}
     request = client.post("/api/marketplace/service-requests", json=request_body, headers=BROWSER).get_json()
+    # The owner's cancel goes first: signup, login and logout all end the
+    # session this token names.
     return token, [
+        ("post", f"/api/marketplace/service-requests/{request['id']}/cancel", {}),
         ("post", f"{AUTH}/signup", {**CUSTOMER, "phone": "9877777777"}),
         ("post", f"{AUTH}/login", {"phone": "9855555555", "password": PASSWORD}),
         ("post", f"{AUTH}/logout", {}),
         ("post", "/api/marketplace/customers", {"name": "Bo", "phone": "9888888888", "zone_id": "jayanagar"}),
         ("patch", f"/api/marketplace/workers/{worker['id']}", {"availability": "unavailable"}),
-        ("post", f"/api/marketplace/service-requests/{request['id']}/cancel", {}),
     ]
 
 
@@ -726,7 +728,7 @@ def test_same_origin_user_initiated_and_non_browser_writes_are_allowed(client, d
         getattr(_as(client, token), method)(path, json=body, headers=headers).status_code
         for method, path, body in requests
     ]
-    assert statuses == [201, 200, 200, 201, 200, 200]
+    assert statuses == [200, 201, 200, 200, 201, 200]
 
 
 def test_the_csrf_check_needs_no_database(client, monkeypatch):

@@ -172,8 +172,8 @@ function samePayload(a: PendingRequestPayload, b: PendingRequestPayload): boolea
  * re-sends that same key and payload instead of anything new, so a lost
  * response or a retry can never create a second request.
  *
- * Binding the page to the signed-in customer is not authorization: the
- * business endpoints don't check who is calling yet.
+ * Binding the page to the signed-in customer is not itself authorization:
+ * the backend enforces it, acting only for the session's own customer.
  */
 export function MarketplaceView({ account }: { account: CustomerAccount }) {
   const { zones, categories } = useReference()

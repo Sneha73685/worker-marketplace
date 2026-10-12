@@ -6,40 +6,50 @@ demo/app.py -- the only namespace that accepts writes; research routes stay
 GET-only. Errors use the research API's `{"error", "message"}` shape, but
 are handled here, never by changing demo/app.py's handlers.
 
-Accounts and sessions exist (the /auth endpoints below; docs/marketplace.md,
-"Authentication"), but the business endpoints do not use them yet: they are
-still UNAUTHENTICATED development endpoints -- clients supply customer_id
-themselves, and nothing checks that the caller owns the record it reads or
-edits (ownership checks arrive in later milestones).
+Accounts and sessions are the /auth endpoints below (docs/marketplace.md,
+"Authentication"). The CUSTOMER-owned endpoints (marked [C]) need a signed-in
+customer account -- 401 not_authenticated without one, 403 wrong_role for a
+worker account -- and act only for that account's own customer profile,
+taken from the session: never from a URL, body or header. Another
+customer's profile, request or idempotency key is answered exactly as one
+that does not exist (404). Their responses are never cached.
+
+The WORKER endpoints (marked [W]) are still UNAUTHENTICATED development
+endpoints until M4: anyone can name a worker id, read that worker's inbox
+(other customers' requests included), act as the assigned worker, or read
+and edit a worker profile. The marketplace must therefore stay
+loopback-only until M4 is done.
 
     POST  /api/marketplace/auth/signup                              create an account + its profile, sign in
     POST  /api/marketplace/auth/login                               sign in (generic 401 on any failure)
     POST  /api/marketplace/auth/logout                              sign out (idempotent)
     GET   /api/marketplace/auth/me                                  the signed-in account and profile
 
-    POST  /api/marketplace/workers                                  create a worker profile
-    GET   /api/marketplace/workers/<worker_id>                      read one profile
-    PATCH /api/marketplace/workers/<worker_id>                      update a profile
-    POST  /api/marketplace/customers                                create a customer
-    GET   /api/marketplace/customers/<customer_id>                  read one customer
-    GET   /api/marketplace/customers/<customer_id>/service-requests that customer's requests only
-    POST  /api/marketplace/service-requests                         create an OPEN request (optionally idempotent)
-    GET   /api/marketplace/service-request-by-key                   the request created under an Idempotency-Key
-    GET   /api/marketplace/service-requests/<request_id>            read one request
-    PATCH /api/marketplace/service-requests/<request_id>            edit an OPEN request
-    POST  /api/marketplace/service-requests/<request_id>/cancel     OPEN -> CANCELLED
-    POST  /api/marketplace/service-requests/<request_id>/recommendations  rank real workers (new set)
-    GET   /api/marketplace/service-requests/<request_id>/recommendations  latest stored set
-    POST  /api/marketplace/service-requests/<request_id>/request-worker   customer: OPEN -> REQUESTED
-    POST  /api/marketplace/service-requests/<request_id>/accept           worker:   REQUESTED -> ACCEPTED
-    POST  /api/marketplace/service-requests/<request_id>/decline          worker:   REQUESTED -> OPEN
-    POST  /api/marketplace/service-requests/<request_id>/complete         worker:   ACCEPTED -> COMPLETED
-    GET   /api/marketplace/workers/<worker_id>/service-requests           that worker's REQUESTED/ACCEPTED requests
+[W] POST  /api/marketplace/workers                                  create a worker profile
+[W] GET   /api/marketplace/workers/<worker_id>                      read one profile
+[W] PATCH /api/marketplace/workers/<worker_id>                      update a profile
+    POST  /api/marketplace/customers                                LEGACY: create an account-less customer profile
+                                                                    (no session can ever act for it)
+[C] GET   /api/marketplace/customers/<customer_id>                  the signed-in customer's own profile
+[C] GET   /api/marketplace/customers/<customer_id>/service-requests the signed-in customer's own requests
+[C] POST  /api/marketplace/service-requests                         create an OPEN request (optionally idempotent)
+[C] GET   /api/marketplace/service-request-by-key                   own request created under an Idempotency-Key
+[C] GET   /api/marketplace/service-requests/<request_id>            read one own request
+[C] PATCH /api/marketplace/service-requests/<request_id>            edit an own OPEN request
+[C] POST  /api/marketplace/service-requests/<request_id>/cancel     OPEN -> CANCELLED
+[C] POST  /api/marketplace/service-requests/<request_id>/recommendations  rank real workers (new set)
+[C] GET   /api/marketplace/service-requests/<request_id>/recommendations  latest stored set
+[C] POST  /api/marketplace/service-requests/<request_id>/request-worker   customer: OPEN -> REQUESTED
+[W] POST  /api/marketplace/service-requests/<request_id>/accept           worker:   REQUESTED -> ACCEPTED
+[W] POST  /api/marketplace/service-requests/<request_id>/decline          worker:   REQUESTED -> OPEN
+[W] POST  /api/marketplace/service-requests/<request_id>/complete         worker:   ACCEPTED -> COMPLETED
+[W] GET   /api/marketplace/workers/<worker_id>/service-requests           that worker's REQUESTED/ACCEPTED requests
     GET   /api/marketplace/dev/demo-workers                               DEVELOPMENT: the seeded demo profiles only
                                                                           (404 unless MARKETPLACE_DEV_ENDPOINTS=1)
 
-Until identity exists, the acting worker is named by `worker_id` in the
-body of accept/decline/complete; it must be the request's assigned worker.
+Until worker identity exists (M4), the acting worker is named by
+`worker_id` in the body of accept/decline/complete; it must be the
+request's assigned worker, but nothing proves the caller is that worker.
 
 Recommendations use the research app's selected ranker (M10 LightGBM by
 default; demo/app.py's MARKETPLACE_RANKING_STRATEGY), handed over through
@@ -129,9 +139,18 @@ REPLAYED_HEADER = "Idempotent-Replayed"
 
 RECOMMENDER_CONFIG_KEY = "MARKETPLACE_RECOMMENDER"
 
+# The customer-owned endpoints: each needs a signed-in customer account and
+# acts only on that customer's own records (require_account("customer")),
+# and none of their responses is ever cached.
+CUSTOMER_ENDPOINTS = frozenset(f"marketplace.{name}" for name in (
+    "get_customer", "list_customer_service_requests", "create_service_request", "get_service_request_by_key",
+    "get_service_request", "update_service_request", "cancel_service_request", "create_recommendations",
+    "get_recommendations", "request_worker",
+))
+
 # What a customer may see of a worker they have not hired: the profile
 # without contact details (no phone). /workers/<id> still returns the full
-# development profile until authentication exists.
+# development profile until worker authorization exists (M4).
 PUBLIC_WORKER_FIELDS = (
     "id", "name", "zone_id", "service_radius_km", "category_id", "years_experience", "price", "bio",
     "verification_status", "availability", "skills",
@@ -279,13 +298,6 @@ def _customer_or_404(conn, customer_id: str) -> dict:
     return customer
 
 
-def _service_request_or_404(conn, request_id: str) -> dict:
-    service_request = db.get_service_request(conn, request_id)
-    if service_request is None:
-        raise ApiError(404, "service_request_not_found", f"no service request with id {request_id!r}")
-    return service_request
-
-
 def _require_open(service_request: dict, action: str) -> None:
     if service_request["status"] != lifecycle.OPEN:
         raise ApiError(
@@ -379,9 +391,91 @@ def _check_new_service_request_fields(body: dict) -> None:
     _require_fields(body, SERVICE_REQUEST_REQUIRED)
 
 
-def _require_request_customer(conn, body: dict) -> None:
-    if not isinstance(body["customer_id"], str) or db.get_customer(conn, body["customer_id"]) is None:
-        raise ApiError(400, "unknown_customer", f"no customer with id {body['customer_id']!r}")
+def _idempotency_key_reused() -> ApiError:
+    # The one answer for a committed key this POST may not replay: another
+    # body, or another customer's request (never told apart).
+    return ApiError(
+        409, "idempotency_key_reused",
+        f"this {IDEMPOTENCY_HEADER} was already used to create a request with a different body",
+    )
+
+
+# Identity -------------------------------------------------------------------
+
+_UNRESOLVED = object()
+
+
+def current_identity() -> auth.Identity | None:
+    """The signed-in identity behind this request's session cookie, or None.
+    Resolved lazily -- only routes that ask open the database -- and once per
+    request (cached on flask.g). A missing cookie or a malformed token is
+    anonymous without any database access; a database error propagates (a
+    500), it never reads as anonymous. A presented cookie that does not
+    resolve is cleared on the way out."""
+    identity = g.get("_mp_identity", _UNRESOLVED)
+    if identity is not _UNRESOLVED:
+        return identity
+    token = request.cookies.get(SESSION_COOKIE)
+    identity = None
+    if auth.is_well_formed_token(token):
+        db.init_db()
+        with db.transaction() as conn:
+            identity = auth.resolve_session(conn, token, now=auth.utc_now())
+    if token is not None and identity is None:
+        g._mp_clear_session_cookie = True
+    g._mp_identity = identity
+    return identity
+
+
+def _auth_error(status: int, error: str, message: str):
+    response = jsonify({"error": error, "message": message})
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
+def require_account(*roles: str):
+    """Route decorator: 401 not_authenticated without a valid session, 403
+    wrong_role when `roles` are given and the account has another role.
+    Returns its own responses (no blueprint error handler needed), before
+    the view reads its body or touches any business record."""
+    for role in roles:
+        require_role(role)
+
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            identity = current_identity()
+            if identity is None:
+                return _auth_error(401, "not_authenticated", "sign in to continue")
+            if roles and identity.role not in roles:
+                return _auth_error(403, "wrong_role", f"this needs a {' or '.join(roles)} account")
+            return view(*args, **kwargs)
+        return wrapped
+    return decorator
+
+
+def _current_customer_id() -> str:
+    """The signed-in customer's own profile id -- the only customer a
+    customer route ever acts for. Only behind require_account("customer"),
+    which has already resolved the identity (so no database access here)."""
+    return current_identity().customer_id
+
+
+def _require_own_customer_id(customer_id: str) -> None:
+    """Another customer's id gets exactly the 404 a nonexistent one does,
+    without that profile ever being looked up."""
+    if customer_id != _current_customer_id():
+        raise ApiError(404, "customer_not_found", f"no customer with id {customer_id!r}")
+
+
+def _owned_service_request_or_404(conn, request_id: str) -> dict:
+    """The signed-in customer's own request, or the 404 a nonexistent one
+    gets -- another customer's request is indistinguishable from none, so
+    this runs before any status, worker or recommender check."""
+    service_request = db.get_service_request_for_customer(conn, request_id, _current_customer_id())
+    if service_request is None:
+        raise ApiError(404, "service_request_not_found", f"no service request with id {request_id!r}")
+    return service_request
 
 
 # ---------------------------------------------------------------------------
@@ -445,16 +539,21 @@ def create_customer():
 
 
 @marketplace_bp.get("/customers/<customer_id>")
+@require_account("customer")
 def get_customer(customer_id: str):
+    """The signed-in customer's own profile only."""
+    _require_own_customer_id(customer_id)
     db.init_db()
     with db.transaction() as conn:
         return jsonify(_customer_or_404(conn, customer_id))
 
 
 @marketplace_bp.get("/customers/<customer_id>/service-requests")
+@require_account("customer")
 def list_customer_service_requests(customer_id: str):
-    """Only this customer's requests -- there is deliberately no endpoint
-    that lists every customer's requests."""
+    """Only the signed-in customer's own requests -- there is deliberately
+    no endpoint that lists every customer's requests."""
+    _require_own_customer_id(customer_id)
     db.init_db()
     with db.transaction() as conn:
         _customer_or_404(conn, customer_id)
@@ -465,58 +564,70 @@ def list_customer_service_requests(customer_id: str):
 # Service requests -------------------------------------------------------------
 
 @marketplace_bp.post("/service-requests")
+@require_account("customer")
 def create_service_request():
-    """Always created OPEN; status and the requested worker are never
-    client-supplied.
+    """Always created OPEN, for the signed-in customer; status and the
+    requested worker are never client-supplied. The body still carries
+    customer_id, but only as a check: the owner is always the session's
+    customer, never the submitted value.
 
     With an Idempotency-Key header the create is idempotent: the key names
     one logical submission, and every POST carrying it converges on one
     request. In order --
 
+      0. a signed-in customer       -> 401 not_authenticated / 403 wrong_role
       1. header syntax              -> 400 invalid_idempotency_key
       2. body is a JSON object      -> 400 malformed_request
-      3. BEGIN IMMEDIATE, look the key up (under the write lock):
+      3. a body customer_id other than the session's customer
+                                    -> 403 customer_mismatch (no database
+                                       access: whether that customer
+                                       exists is never looked up)
+      4. BEGIN IMMEDIATE, look the key up (under the write lock):
+         - found, another customer's request
+                                    -> 409 idempotency_key_reused (checked
+           before the fingerprint, and the same answer as a different
+           body: nothing of that request is replayed or revealed)
          - found, same fingerprint  -> 200, the request as it is now
            (Idempotent-Replayed: true; nothing is re-validated, so a
            committed key replays even if validation rules change)
          - found, other fingerprint -> 409 idempotency_key_reused
-      4. key not found: permitted and required fields (400 unknown_field /
-         read_only_field / missing_fields), customer exists (400
-         unknown_customer), field values (400 invalid_field)
-      5. insert the request and its idempotency row, commit -> 201
+      5. key not found: permitted and required fields (400 unknown_field /
+         read_only_field / missing_fields), field values (400 invalid_field)
+      6. insert the request and its idempotency row, commit -> 201
 
-    Steps 1-2 say nothing about whether the key is in use. A 400 from step
-    4 means the key had no request while this POST held the lock and
+    Steps 0-3 say nothing about whether the key is in use. A 400 from step
+    5 means the key had no request while this POST held the lock and
     nothing was written; those checks are deterministic, so any other POST
     with the same key and body is rejected the same way. Without the header
-    the create behaves exactly as before (no idempotency)."""
+    the create is not idempotent; steps 0, 2, 3, 5 and 6 still apply."""
+    customer_id = _current_customer_id()
     idempotency_key = _idempotency_key(required=False)
     body = _json_object()
+    if "customer_id" in body and body["customer_id"] != customer_id:
+        raise ApiError(403, "customer_mismatch", "customer_id must be the signed-in customer's own id")
     if idempotency_key is None:
         _check_new_service_request_fields(body)
         db.init_db()
         with db.transaction() as conn:
-            _require_request_customer(conn, body)
-            service_request = db.create_service_request(conn, **body)
+            service_request = db.create_service_request(conn, **(body | {"customer_id": customer_id}))
         return _created(service_request, ".get_service_request", request_id=service_request["id"])
 
+    # The body's customer_id is the session's (or absent), so legitimate
+    # bodies fingerprint exactly as they always have.
     payload_sha256 = db.service_request_fingerprint(body)
     db.init_db()
     with db.transaction(immediate=True) as conn:
         existing = db.get_idempotency_record(conn, idempotency_key)
         if existing is None:
             _check_new_service_request_fields(body)
-            _require_request_customer(conn, body)
             service_request = db.create_keyed_service_request(
-                conn, idempotency_key=idempotency_key, payload_sha256=payload_sha256, **body,
-            )
-        elif existing["payload_sha256"] != payload_sha256:
-            raise ApiError(
-                409, "idempotency_key_reused",
-                f"this {IDEMPOTENCY_HEADER} was already used to create a request with a different body",
+                conn, idempotency_key=idempotency_key, payload_sha256=payload_sha256,
+                **(body | {"customer_id": customer_id}),
             )
         else:
-            service_request = db.get_service_request(conn, existing["request_id"])
+            service_request = db.get_service_request_for_customer(conn, existing["request_id"], customer_id)
+            if service_request is None or existing["payload_sha256"] != payload_sha256:
+                raise _idempotency_key_reused()
     if existing is None:
         return _created(service_request, ".get_service_request", request_id=service_request["id"])
     response = jsonify(service_request)
@@ -526,86 +637,31 @@ def create_service_request():
 
 
 @marketplace_bp.get("/service-request-by-key")
+@require_account("customer")
 def get_service_request_by_key():
-    """The request created under the Idempotency-Key header's key, as it is
-    now; 404 idempotency_key_not_found if none is committed.
+    """The signed-in customer's request created under the Idempotency-Key
+    header's key, as it is now; 404 idempotency_key_not_found if none is
+    committed -- and, identically, if the key's request is another
+    customer's.
 
     A plain read, deliberately without a lock: it sees only committed rows,
     and no lock could know about a POST still in transit. A 404 therefore
-    means only "nothing committed under this key yet" -- never that a
-    delayed POST carrying it cannot still arrive and commit. Clients must
+    means only "nothing committed under this key for you yet" -- never that
+    a delayed POST carrying it cannot still arrive and commit. Clients must
     keep the key and retry the same POST, not start over with a new one.
-    Responses are never cached (Cache-Control: no-store)."""
+    (A retried POST with another customer's key is a 409, never a replay.)"""
     idempotency_key = _idempotency_key(required=True)
     db.init_db()
     with db.transaction() as conn:
-        service_request = db.get_service_request_by_idempotency_key(conn, idempotency_key)
+        service_request = db.get_service_request_by_idempotency_key_for_customer(
+            conn, idempotency_key, _current_customer_id(),
+        )
     if service_request is None:
         raise ApiError(404, "idempotency_key_not_found", f"no request has been created under this {IDEMPOTENCY_HEADER}")
     return jsonify(service_request)
 
 
-@marketplace_bp.after_request
-def _never_cache_key_lookups(response):
-    # Every answer for the lookup endpoint, errors included.
-    if request.endpoint == "marketplace.get_service_request_by_key":
-        response.headers["Cache-Control"] = "no-store"
-    return response
-
-
 # Authentication -----------------------------------------------------------------
-
-_UNRESOLVED = object()
-
-
-def current_identity() -> auth.Identity | None:
-    """The signed-in identity behind this request's session cookie, or None.
-    Resolved lazily -- only routes that ask open the database -- and once per
-    request (cached on flask.g). A missing cookie or a malformed token is
-    anonymous without any database access; a database error propagates (a
-    500), it never reads as anonymous. A presented cookie that does not
-    resolve is cleared on the way out."""
-    identity = g.get("_mp_identity", _UNRESOLVED)
-    if identity is not _UNRESOLVED:
-        return identity
-    token = request.cookies.get(SESSION_COOKIE)
-    identity = None
-    if auth.is_well_formed_token(token):
-        db.init_db()
-        with db.transaction() as conn:
-            identity = auth.resolve_session(conn, token, now=auth.utc_now())
-    if token is not None and identity is None:
-        g._mp_clear_session_cookie = True
-    g._mp_identity = identity
-    return identity
-
-
-def _auth_error(status: int, error: str, message: str):
-    response = jsonify({"error": error, "message": message})
-    response.headers["Cache-Control"] = "no-store"
-    return response, status
-
-
-def require_account(*roles: str):
-    """Route decorator: 401 not_authenticated without a valid session, 403
-    wrong_role when `roles` are given and the account has another role.
-    Returns its own responses (no blueprint error handler needed). The
-    business routes do not use it yet -- ownership checks come later."""
-    for role in roles:
-        require_role(role)
-
-    def decorator(view):
-        @wraps(view)
-        def wrapped(*args, **kwargs):
-            identity = current_identity()
-            if identity is None:
-                return _auth_error(401, "not_authenticated", "sign in to continue")
-            if roles and identity.role not in roles:
-                return _auth_error(403, "wrong_role", f"this needs a {' or '.join(roles)} account")
-            return view(*args, **kwargs)
-        return wrapped
-    return decorator
-
 
 def _set_session_cookie(response, token: str) -> None:
     response.set_cookie(
@@ -616,6 +672,15 @@ def _set_session_cookie(response, token: str) -> None:
 
 def _clear_session_cookie(response) -> None:
     response.delete_cookie(SESSION_COOKIE, path="/", secure=request.is_secure, httponly=True, samesite="Strict")
+
+
+@marketplace_bp.after_request
+def _never_cache_customer_responses(response):
+    # Every answer of a customer-owned endpoint, successes and errors alike:
+    # they carry one customer's private records.
+    if request.endpoint in CUSTOMER_ENDPOINTS:
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @marketplace_bp.after_request
@@ -769,14 +834,16 @@ def me():
 
 
 @marketplace_bp.get("/service-requests/<request_id>")
+@require_account("customer")
 def get_service_request(request_id: str):
-    """Readable by anyone with the id for now -- no authorization exists yet."""
+    """The signed-in customer's own request (worker access comes with M4)."""
     db.init_db()
     with db.transaction() as conn:
-        return jsonify(_service_request_or_404(conn, request_id))
+        return jsonify(_owned_service_request_or_404(conn, request_id))
 
 
 @marketplace_bp.patch("/service-requests/<request_id>")
+@require_account("customer")
 def update_service_request(request_id: str):
     body = _json_object()
     _reject_unknown_fields(body, SERVICE_REQUEST_PATCHABLE, SERVICE_REQUEST_READ_ONLY)
@@ -785,11 +852,17 @@ def update_service_request(request_id: str):
 
     db.init_db()
     with db.transaction() as conn:
-        _require_open(_service_request_or_404(conn, request_id), "edited")
+        _require_open(_owned_service_request_or_404(conn, request_id), "edited")
         return jsonify(db.update_service_request(conn, request_id, **body))
 
 
+# Ownership is checked on the same connection, in the same transaction()
+# block, as the change it guards. A request's customer_id is never updated
+# and requests are never deleted, so the check cannot go stale before the
+# change; status races stay with the compare-and-set updates in db.py.
+
 @marketplace_bp.post("/service-requests/<request_id>/cancel")
+@require_account("customer")
 def cancel_service_request(request_id: str):
     """The customer's cancel: OPEN -> CANCELLED through the lifecycle. A
     request already REQUESTED or ACCEPTED is not cancellable here, even
@@ -799,20 +872,23 @@ def cancel_service_request(request_id: str):
 
     db.init_db()
     with db.transaction() as conn:
+        _owned_service_request_or_404(conn, request_id)
         return jsonify(db.cancel_service_request(conn, request_id))
 
 
 # Recommendations --------------------------------------------------------------
 
 @marketplace_bp.post("/service-requests/<request_id>/recommendations")
+@require_account("customer")
 def create_recommendations(request_id: str):
-    """Rank the currently available real workers for an OPEN request and
-    store the result as a new recommendation set (top 8)."""
+    """Rank the currently available real workers for the signed-in
+    customer's OPEN request and store the result as a new recommendation
+    set (top 8)."""
     _no_body_fields()
 
     db.init_db()
     with db.transaction() as conn:
-        service_request = _service_request_or_404(conn, request_id)
+        service_request = _owned_service_request_or_404(conn, request_id)
         _require_open(service_request, "recommended for")
         recommender = _recommender()
         as_of = datetime.now(timezone.utc)
@@ -833,12 +909,15 @@ def create_recommendations(request_id: str):
 
 
 @marketplace_bp.get("/service-requests/<request_id>/recommendations")
+@require_account("customer")
 def get_recommendations(request_id: str):
-    """The latest stored set, with current worker profiles in its stored
-    rank order. Never re-runs the recommender."""
+    """The latest stored set for the signed-in customer's own request, with
+    current worker profiles in its stored rank order. Never re-runs the
+    recommender. Another customer's request is service_request_not_found,
+    never recommendation_not_found."""
     db.init_db()
     with db.transaction() as conn:
-        service_request = _service_request_or_404(conn, request_id)
+        service_request = _owned_service_request_or_404(conn, request_id)
         recommendation_set = db.get_latest_recommendation_set(conn, request_id)
         if recommendation_set is None:
             raise ApiError(404, "recommendation_not_found", f"no recommendations have been generated for request {request_id!r}")
@@ -848,11 +927,14 @@ def get_recommendations(request_id: str):
 # Hiring -----------------------------------------------------------------------
 
 @marketplace_bp.post("/service-requests/<request_id>/request-worker")
+@require_account("customer")
 def request_worker(request_id: str):
-    """The customer chooses a worker. Any currently eligible worker may be
-    requested -- being recommended is not required; recommendation rank is
-    guidance, not authorization. Eligibility is the recommender's own
-    candidate filter (the ranker is not run)."""
+    """The signed-in customer chooses a worker for their own request. Any
+    currently eligible worker may be requested -- being recommended is not
+    required; recommendation rank is guidance, not authorization.
+    Eligibility is the recommender's own candidate filter (the ranker is not
+    run). Ownership is checked before the request's status, the worker or
+    the recommender."""
     worker_id = _worker_id_body()
     as_of = datetime.now(timezone.utc)
 
@@ -861,6 +943,7 @@ def request_worker(request_id: str):
 
     db.init_db()
     with db.transaction() as conn:
+        _owned_service_request_or_404(conn, request_id)
         return jsonify(db.request_worker(conn, request_id, worker_id, is_eligible=is_eligible))
 
 

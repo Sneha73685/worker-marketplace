@@ -57,10 +57,9 @@ def worker(client):
 
 
 @pytest.fixture
-def customer(client):
-    response = client.post(CUSTOMERS, json=_customer_body())
-    assert response.status_code == 201
-    return response.get_json()
+def customer(client, customer_accounts):
+    """A signed-in customer: `client` acts as it."""
+    return customer_accounts.sign_up(client, "Asha", "jayanagar")
 
 
 def _request_body(customer, **overrides) -> dict:

@@ -1,6 +1,8 @@
 """
 Customer API (/api/marketplace/customers), against a temporary marketplace
-database -- never the developer's instance/marketplace.db.
+database -- never the developer's instance/marketplace.db. POST /customers
+is the LEGACY, unauthenticated way to create an account-less profile; GET
+/customers/<id> shows a signed-in customer only their own profile.
 """
 
 import uuid
@@ -104,20 +106,34 @@ def test_create_rejects_client_supplied_system_fields(client, field):
 # GET
 # ---------------------------------------------------------------------------
 
-def test_get_existing_customer(client):
-    customer = client.post(CUSTOMERS, json=_body()).get_json()
+def test_get_own_customer(client, customer_accounts):
+    customer = customer_accounts.sign_up(client, "Asha Rao")
     response = client.get(f"{CUSTOMERS}/{customer['id']}")
     assert response.status_code == 200
+    assert set(customer) == {"id", "name", "phone", "zone_id", "created_at"}  # the shape is unchanged, phone included
     assert response.get_json() == customer
+    assert customer["name"] == "Asha Rao"
 
 
-def test_get_unknown_customer(client):
+def test_get_needs_a_signed_in_customer(client):
+    customer = client.post(CUSTOMERS, json=_body()).get_json()
+    _assert_error(client.get(f"{CUSTOMERS}/{customer['id']}"), 401, "not_authenticated")
+
+
+def test_get_unknown_customer(client, customer_accounts):
+    customer_accounts.sign_up(client)
     _assert_error(client.get(f"{CUSTOMERS}/{uuid.uuid4()}"), 404, "customer_not_found")
 
 
+def test_a_legacy_account_less_customer_is_nobodys(client, customer_accounts):
+    legacy = client.post(CUSTOMERS, json=_body()).get_json()
+    customer_accounts.sign_up(client)
+    _assert_error(client.get(f"{CUSTOMERS}/{legacy['id']}"), 404, "customer_not_found")
+
+
 @pytest.mark.parametrize("simulated_id", ["customer_000001", "customer_0001", "cust_1"])
-def test_simulated_customer_id_does_not_resolve(client, simulated_id):
-    client.post(CUSTOMERS, json=_body())
+def test_simulated_customer_id_does_not_resolve(client, customer_accounts, simulated_id):
+    customer_accounts.sign_up(client)
     _assert_error(client.get(f"{CUSTOMERS}/{simulated_id}"), 404, "customer_not_found")
 
 
@@ -136,8 +152,8 @@ def test_simulated_customer_id_does_not_resolve(client, simulated_id):
     ("POST", "requests", "GET"),
     ("DELETE", "requests", "GET"),
 ])
-def test_unsupported_methods_return_405(client, method, path_kind, allowed):
-    customer_id = client.post(CUSTOMERS, json=_body()).get_json()["id"]
+def test_unsupported_methods_return_405(client, customer_accounts, method, path_kind, allowed):
+    customer_id = customer_accounts.sign_up(client)["id"]
     path = {
         "collection": CUSTOMERS,
         "item": f"{CUSTOMERS}/{customer_id}",

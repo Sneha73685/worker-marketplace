@@ -335,7 +335,7 @@ def test_bridge_skills_and_unavailability_follow_the_candidate_filter(db_path):
 # The real ranking pipeline
 # ---------------------------------------------------------------------------
 
-def test_seeded_workers_are_ranked_by_the_real_m10_pipeline(client, app, db_path):
+def test_seeded_workers_are_ranked_by_the_real_m10_pipeline(client, app, db_path, customer_accounts):
     import demo.app as demo
 
     context = demo.get_context()
@@ -344,7 +344,7 @@ def test_seeded_workers_are_ranked_by_the_real_m10_pipeline(client, app, db_path
         taxonomy=context.taxonomy, zones=context.zones, model_version=demo.marketplace_model_version(context),
     )
     _seed()
-    customer = client.post("/api/marketplace/customers", json={"name": "Asha", "phone": "9800000000", "zone_id": "koramangala"}).get_json()
+    customer = customer_accounts.sign_up(client, "Asha", "koramangala")
     request = client.post("/api/marketplace/service-requests", json={
         "customer_id": customer["id"], "description": "Switchboard sparks when the fan is turned on",
         "zone_id": "koramangala", "category_id": "electrical", "budget": 500,
@@ -444,7 +444,7 @@ def test_post_workers_cannot_choose_an_id(client):
         assert response.status_code == 400
 
 
-def test_a_selected_demo_worker_sees_requests_sent_to_them(client, app, dev_endpoints):
+def test_a_selected_demo_worker_sees_requests_sent_to_them(client, app, dev_endpoints, customer_accounts):
     import demo.app as demo
 
     context = demo.get_context()
@@ -453,7 +453,7 @@ def test_a_selected_demo_worker_sees_requests_sent_to_them(client, app, dev_endp
         taxonomy=context.taxonomy, zones=context.zones, model_version=demo.marketplace_model_version(context),
     )
     _seed()
-    customer = client.post("/api/marketplace/customers", json={"name": "Asha", "phone": "9800000000", "zone_id": "hsr_layout"}).get_json()
+    customer = customer_accounts.sign_up(client, "Asha", "hsr_layout")
     request = client.post("/api/marketplace/service-requests", json={
         "customer_id": customer["id"], "description": "Kitchen and bathroom deep clean", "zone_id": "hsr_layout",
         "category_id": "cleaning",
