@@ -41,6 +41,9 @@ from marketplace.validation import (  # noqa: F401 -- ValidationError re-exporte
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = REPO_ROOT / "instance" / "marketplace.db"
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+# Marketplace M6's additive event ledger, applied after SCHEMA_PATH (which it
+# never changes): see "Lifecycle events" below.
+EVENTS_SCHEMA_PATH = Path(__file__).resolve().parent / "schema_events.sql"
 
 # Research-owned directories the marketplace database may never live in.
 RESEARCH_DATA_DIRS = (REPO_ROOT / "data", REPO_ROOT / "runs")
@@ -59,6 +62,23 @@ WORKER_FIELDS = (
     "name", "phone", "zone_id", "service_radius_km", "category_id", "years_experience",
     "price", "bio", "verification_status", "availability",
 )
+
+# Marketplace M6 lifecycle events (schema_events.sql; "Lifecycle events" below).
+EVENT_CREATED = "created"
+EVENT_WORKER_REQUESTED = "worker_requested"
+EVENT_ACCEPTED = "accepted"
+EVENT_DECLINED = "declined"
+EVENT_COMPLETED = "completed"
+EVENT_CANCELLED = "cancelled"
+EVENT_TYPES = (EVENT_CREATED, EVENT_WORKER_REQUESTED, EVENT_ACCEPTED, EVENT_DECLINED, EVENT_COMPLETED, EVENT_CANCELLED)
+
+# Who caused an event: the signed-in customer or worker whose operation it
+# is, or "system" for a direct call outside those operations (scripts,
+# tests). Never taken from a request body.
+ACTOR_CUSTOMER = "customer"
+ACTOR_WORKER = "worker"
+ACTOR_SYSTEM = "system"
+ACTOR_ROLES = (ACTOR_CUSTOMER, ACTOR_WORKER, ACTOR_SYSTEM)
 
 
 class NotFound(LookupError):
@@ -135,7 +155,17 @@ def transaction(db_path: str | os.PathLike | None = None, *, immediate: bool = F
 @contextmanager
 def _savepoint(conn: sqlite3.Connection, name: str) -> Iterator[None]:
     """All-or-nothing block inside the caller's transaction: on any error
-    every write made inside it is undone, and the error propagates."""
+    every write made inside it is undone, and the error propagates.
+
+    A SAVEPOINT opened while no transaction is active starts one of its own,
+    and RELEASE of that outermost savepoint COMMITS it -- before the
+    caller's transaction() has decided anything. So when nothing is open yet
+    (a deferred transaction() that has only read so far), the caller's
+    transaction is begun first, deferred exactly as the savepoint would have
+    begun it; the savepoint then nests inside it, and only transaction()
+    commits or rolls back."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
     conn.execute(f"SAVEPOINT {name}")
     try:
         yield
@@ -157,9 +187,12 @@ def begin_immediate(conn: sqlite3.Connection) -> None:
 
 
 def init_db(db_path: str | os.PathLike | None = None) -> Path:
-    """Create the schema if it does not exist yet. Safe to call repeatedly."""
+    """Create the schema if it does not exist yet. Safe to call repeatedly.
+    Also adds the Marketplace M6 event ledger (EVENTS_SCHEMA_PATH) to a
+    database created before it, leaving existing rows untouched."""
     with transaction(db_path) as conn:
         conn.executescript(SCHEMA_PATH.read_text())
+        conn.executescript(EVENTS_SCHEMA_PATH.read_text())
     return resolve_db_path(db_path)
 
 
@@ -304,10 +337,15 @@ def create_service_request(
     category_id: str | None = None,
     budget: int | None = None,
     urgency: str | None = None,
+    actor_role: str = ACTOR_SYSTEM,
 ) -> dict:
-    """A new request, always created OPEN. Status changes go through
+    """A new request, always created OPEN, together with its `created`
+    event (all-or-nothing). Status changes go through
     `transition_service_request` only. A nonexistent `customer_id` fails the
-    customer foreign key (sqlite3.IntegrityError)."""
+    customer foreign key (sqlite3.IntegrityError). `actor_role` is who
+    created it: the customer route passes ACTOR_CUSTOMER, never a client
+    value."""
+    _check_actor_role(actor_role)
     validate_service_request(
         {"description": description, "zone_id": zone_id, "category_id": category_id, "budget": budget, "urgency": urgency},
     )
@@ -315,13 +353,18 @@ def create_service_request(
         "id": _new_id(), "customer_id": customer_id, "description": description, "category_id": category_id,
         "zone_id": zone_id, "budget": budget, "urgency": urgency, "status": lifecycle.OPEN, "created_at": _now(),
     }
-    conn.execute(
-        """INSERT INTO service_request (id, customer_id, description, category_id, zone_id, budget, urgency,
-                                        status, created_at)
-           VALUES (:id, :customer_id, :description, :category_id, :zone_id, :budget, :urgency,
-                   :status, :created_at)""",
-        request,
-    )
+    with _savepoint(conn, "create_service_request"):
+        conn.execute(
+            """INSERT INTO service_request (id, customer_id, description, category_id, zone_id, budget, urgency,
+                                            status, created_at)
+               VALUES (:id, :customer_id, :description, :category_id, :zone_id, :budget, :urgency,
+                       :status, :created_at)""",
+            request,
+        )
+        _insert_event(
+            conn, request_id=request["id"], event_type=EVENT_CREATED, from_status=None, to_status=lifecycle.OPEN,
+            actor_role=actor_role, occurred_at=request["created_at"],
+        )
     return get_service_request(conn, request["id"])
 
 
@@ -540,16 +583,22 @@ def update_service_request(conn: sqlite3.Connection, request_id: str, **changes)
 
 def transition_service_request(
     conn: sqlite3.Connection, request_id: str, next_status: str, *, worker_id: str | None = None,
+    actor_role: str = ACTOR_SYSTEM,
 ) -> dict:
     """The one status-mutation primitive: move a request to `next_status`
     through lifecycle.transition_request, stamping the matching timestamp.
     Requesting a worker (OPEN -> REQUESTED) needs `worker_id`; a decline
     (REQUESTED -> OPEN) clears it.
 
+    The status change and its lifecycle event (record_transition_event) are
+    written together or not at all; the event's occurred_at is the same
+    moment as the status timestamp.
+
     It checks only the lifecycle, not who is acting. Routes never call it:
     they use the explicit operations below (cancel_service_request,
     request_worker, accept/decline/complete_service_request), which verify
-    the actor first."""
+    the actor first and pass their own `actor_role`."""
+    _check_actor_role(actor_role)
     current = get_service_request(conn, request_id)
     if current is None:
         raise NotFound(f"no service request with id {request_id!r}")
@@ -573,12 +622,16 @@ def transition_service_request(
         changes["cancelled_at"] = now
 
     assignments = ", ".join(f"{field} = :{field}" for field in changes)  # fixed field names only
-    updated = conn.execute(
-        f"UPDATE service_request SET {assignments} WHERE id = :id AND status = :expected_status",
-        {**changes, "id": request_id, "expected_status": current["status"]},
-    )
-    if updated.rowcount != 1:
-        raise lifecycle.InvalidTransition(f"request {request_id!r} changed status concurrently")
+    with _savepoint(conn, "transition_service_request"):
+        updated = conn.execute(
+            f"UPDATE service_request SET {assignments} WHERE id = :id AND status = :expected_status",
+            {**changes, "id": request_id, "expected_status": current["status"]},
+        )
+        if updated.rowcount != 1:
+            raise lifecycle.InvalidTransition(f"request {request_id!r} changed status concurrently")
+        record_transition_event(
+            conn, current, next_status, worker_id=worker_id, actor_role=actor_role, occurred_at=now,
+        )
     return get_service_request(conn, request_id)
 
 
@@ -640,6 +693,145 @@ def get_latest_recommendation_set(conn: sqlite3.Connection, request_id: str) -> 
 
 
 # ---------------------------------------------------------------------------
+# Lifecycle events (Marketplace M6; docs/marketplace.md, "Lifecycle events").
+# An append-only ledger: one service_request_event row per committed
+# creation or status change, inserted by create_service_request and
+# transition_service_request inside the same savepoint as the change, so a
+# rollback removes both. Rows are never updated or deleted (the schema's
+# triggers refuse it).
+# ---------------------------------------------------------------------------
+
+# Each lifecycle transition and the one event type that records it.
+TRANSITION_EVENTS = {
+    (lifecycle.OPEN, lifecycle.REQUESTED): EVENT_WORKER_REQUESTED,
+    (lifecycle.REQUESTED, lifecycle.ACCEPTED): EVENT_ACCEPTED,
+    (lifecycle.REQUESTED, lifecycle.OPEN): EVENT_DECLINED,
+    (lifecycle.ACCEPTED, lifecycle.COMPLETED): EVENT_COMPLETED,
+    (lifecycle.OPEN, lifecycle.CANCELLED): EVENT_CANCELLED,
+    (lifecycle.REQUESTED, lifecycle.CANCELLED): EVENT_CANCELLED,
+    (lifecycle.ACCEPTED, lifecycle.CANCELLED): EVENT_CANCELLED,
+}
+
+# The events that end a worker-request attempt; an attempt has at most one.
+ATTEMPT_ENDING_EVENTS = (EVENT_DECLINED, EVENT_COMPLETED, EVENT_CANCELLED)
+
+
+def _check_actor_role(actor_role: str) -> None:
+    if actor_role not in ACTOR_ROLES:
+        raise ValueError(f"actor_role must be one of {list(ACTOR_ROLES)}, got {actor_role!r}")
+
+
+def _insert_event(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str,
+    event_type: str,
+    from_status: str | None,
+    to_status: str,
+    actor_role: str,
+    occurred_at: str,
+    worker_id: str | None = None,
+    recommendation_set_id: str | None = None,
+    recommended_rank: int | None = None,
+    worker_request_event_id: str | None = None,
+) -> dict:
+    """Append one event. Its `sequence` is the next for its request; the
+    caller has already written in this transaction (the request insert or
+    its status change), so it holds the database write lock and no other
+    writer can take the same number (UNIQUE (request_id, sequence) backs
+    this up)."""
+    (sequence,) = conn.execute(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM service_request_event WHERE request_id = ?", (request_id,),
+    ).fetchone()
+    event = {
+        "id": _new_id(), "request_id": request_id, "sequence": sequence, "event_type": event_type,
+        "from_status": from_status, "to_status": to_status, "worker_id": worker_id, "actor_role": actor_role,
+        "occurred_at": occurred_at, "recommendation_set_id": recommendation_set_id,
+        "recommended_rank": recommended_rank, "worker_request_event_id": worker_request_event_id,
+    }
+    conn.execute(
+        """INSERT INTO service_request_event (id, request_id, sequence, event_type, from_status, to_status, worker_id,
+                                              actor_role, occurred_at, recommendation_set_id, recommended_rank,
+                                              worker_request_event_id)
+           VALUES (:id, :request_id, :sequence, :event_type, :from_status, :to_status, :worker_id,
+                   :actor_role, :occurred_at, :recommendation_set_id, :recommended_rank,
+                   :worker_request_event_id)""",
+        event,
+    )
+    return event
+
+
+def recommendation_attribution(conn: sqlite3.Connection, request_id: str, worker_id: str) -> tuple[str | None, int | None]:
+    """(set id, rank) for requesting `worker_id` now: the request's latest
+    stored recommendation set -- the one GET .../recommendations serves,
+    get_latest_recommendation_set's order -- and the worker's rank in it.
+    (set id, None) if the worker is not in that set; (None, None) if the
+    request has no set. Reads stored rows only; never runs the ranker."""
+    latest = get_latest_recommendation_set(conn, request_id)
+    if latest is None:
+        return None, None
+    rank = next((row["rank"] for row in latest["recommendations"] if row["worker_id"] == worker_id), None)
+    return latest["id"], rank
+
+
+def active_worker_request_event_id(conn: sqlite3.Connection, request_id: str, worker_id: str) -> str | None:
+    """The worker_requested event of the attempt that currently holds
+    `request_id` for `worker_id`: that worker's most recent
+    worker_requested event for the request that no declined, completed or
+    cancelled event has ended yet. None when the assignment predates the
+    ledger (partial history)."""
+    row = conn.execute(
+        """SELECT attempt.id FROM service_request_event AS attempt
+           WHERE attempt.request_id = ? AND attempt.worker_id = ? AND attempt.event_type = ?
+             AND NOT EXISTS (
+                 SELECT 1 FROM service_request_event AS ending
+                 WHERE ending.worker_request_event_id = attempt.id AND ending.event_type IN (?, ?, ?))
+           ORDER BY attempt.sequence DESC LIMIT 1""",
+        (request_id, worker_id, EVENT_WORKER_REQUESTED, *ATTEMPT_ENDING_EVENTS),
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def record_transition_event(
+    conn: sqlite3.Connection, current: dict, next_status: str, *, worker_id: str | None, actor_role: str,
+    occurred_at: str,
+) -> dict:
+    """Append the event for moving `current` (the request as read before its
+    compare-and-set update) to `next_status`. Called by
+    transition_service_request inside its savepoint, after the update.
+
+    - worker_requested: `worker_id` with its recommendation attribution.
+    - accepted / declined / completed, and cancelled from REQUESTED or
+      ACCEPTED: the assigned worker (current.requested_worker_id, which a
+      decline is about to clear) and the attempt being advanced or ended.
+    - cancelled from OPEN: no worker, no attempt."""
+    from_status = current["status"]
+    event_type = TRANSITION_EVENTS[(from_status, next_status)]
+    request_id = current["id"]
+    if event_type == EVENT_WORKER_REQUESTED:
+        set_id, rank = recommendation_attribution(conn, request_id, worker_id)
+        return _insert_event(
+            conn, request_id=request_id, event_type=event_type, from_status=from_status, to_status=next_status,
+            actor_role=actor_role, occurred_at=occurred_at, worker_id=worker_id, recommendation_set_id=set_id,
+            recommended_rank=rank,
+        )
+    assigned = current["requested_worker_id"] if from_status in (lifecycle.REQUESTED, lifecycle.ACCEPTED) else None
+    attempt = active_worker_request_event_id(conn, request_id, assigned) if assigned is not None else None
+    return _insert_event(
+        conn, request_id=request_id, event_type=event_type, from_status=from_status, to_status=next_status,
+        actor_role=actor_role, occurred_at=occurred_at, worker_id=assigned, worker_request_event_id=attempt,
+    )
+
+
+def list_service_request_events(conn: sqlite3.Connection, request_id: str) -> list[dict]:
+    """One request's events in commit order. Read-only; no route serves it."""
+    rows = conn.execute(
+        "SELECT * FROM service_request_event WHERE request_id = ? ORDER BY sequence", (request_id,),
+    )
+    return [dict(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
 # Hiring -- one explicit operation per action. Each loads the current state,
 # checks the actor and preconditions, moves the status through
 # transition_service_request (and so lifecycle.transition_request), and is
@@ -679,7 +871,7 @@ def cancel_service_request(conn: sqlite3.Connection, request_id: str) -> dict:
                 "request_not_cancellable",
                 f"a {service_request['status']} request can no longer be cancelled",
             )
-        return transition_service_request(conn, request_id, lifecycle.CANCELLED)
+        return transition_service_request(conn, request_id, lifecycle.CANCELLED, actor_role=ACTOR_CUSTOMER)
 
 
 def worker_can_receive_requests(conn: sqlite3.Connection, worker_id: str) -> bool:
@@ -717,7 +909,9 @@ def request_worker(
             )
         if check_assignment is not None:
             check_assignment(service_request, worker)
-        return transition_service_request(conn, request_id, lifecycle.REQUESTED, worker_id=worker_id)
+        return transition_service_request(
+            conn, request_id, lifecycle.REQUESTED, worker_id=worker_id, actor_role=ACTOR_CUSTOMER,
+        )
 
 
 def _assigned_worker_transition(
@@ -733,7 +927,7 @@ def _assigned_worker_transition(
             )
         if service_request["requested_worker_id"] != worker_id:
             raise Conflict("worker_not_assigned", f"worker {worker_id!r} is not the worker this request is assigned to")
-        return transition_service_request(conn, request_id, next_status)
+        return transition_service_request(conn, request_id, next_status, actor_role=ACTOR_WORKER)
 
 
 def accept_service_request(conn: sqlite3.Connection, request_id: str, worker_id) -> dict:

@@ -75,7 +75,7 @@ config → simulator → data → features → models → evaluation → experim
   `simulator.hidden_state`/`suitability`/`world_builder` directly.
 
 This boundary is enforced mechanically (`tests/test_no_leakage_imports.py`
-statically scans for forbidden imports, 7/7 checks passing), not by
+statically scans for forbidden imports, 9/9 checks passing), not by
 convention alone.
 
 `demo/` sits outside this pipeline as a read-only **adapter/presentation
@@ -291,28 +291,27 @@ npm run dev
 Serves at `http://localhost:5173`, and reads the backend at the URL in
 `VITE_DEMO_API_BASE` (`frontend/.env`, default `http://localhost:8000`).
 
-`frontend/` is a React 19 + TypeScript + Vite app — a visual presentation
-layer over the pipeline, not a second backend — with two surfaces: a
-Marketplace customer view and the Research Workbench. `/` redirects to
-`/brief`, the Workbench's entry point.
+`frontend/` is a React 19 + TypeScript + Vite app with two surfaces: the
+Marketplace (customer and worker screens over the marketplace's own
+records) and the Research Workbench, a visual presentation layer over the
+pipeline. `/` redirects to `/marketplace`; unknown paths go to `/brief`, the
+Workbench's entry point.
 
-**Marketplace (customer view) — `/marketplace`.** A read-only,
-customer-facing view of the synthetic marketplace, backed by the live demo
-backend only, with its own header instead of the Workbench navigation. A
-customer describes the job they need done (service, area, optional budget);
-because the backend ranks only the simulated city's own requests
-(`GET /api/tasks`), the request is matched to the closest one, and the page
-says so. The workers `M10HistoryLGBMRanker` puts in that request's top-N
-(`GET /api/ranking/<task_id>`) appear as customer-readable worker cards:
-declared profile, served rating, price and plain "Why they fit" points drawn
-from observable worker facts — not model explanations (M10 reports no
-per-feature contributions). It is explicitly a research demonstration, not a
-transactional marketplace: "Request worker" sends nothing, there is no
-payment or account flow, and nothing is fabricated (no names or photos).
-Technical recommendation details stay in the Workbench, reached through each
-card's Inspect link and a small developer footer, using the Workbench's own
-task state. With the backend down it says the marketplace is offline and
-shows nothing in its place.
+**Marketplace — `/marketplace`, `/marketplace/worker-inbox`,
+`/marketplace/sign-in`.** A local-development product layer on the
+marketplace's own SQLite records (`marketplace/`, `/api/marketplace`), not
+on simulated research tasks. Customers and workers sign up and sign in; a
+signed-in customer creates a service request, gets recommended workers
+(ranked by the research app's trained `M10HistoryLGBMRanker` by default, or
+the B1 heuristic), requests one and can cancel. The requested worker
+accepts or declines in the Worker Inbox, then completes the job. Cards show
+public profile facts only — no scores, no ratings (the marketplace has
+none yet), no model explanations. There are no payments. Since Marketplace
+M6 every request's lifecycle is kept in an append-only event ledger, and
+`python -m marketplace.outcomes --db-path …` prints a read-only,
+descriptive outcome report by model version. It must stay on loopback.
+`docs/marketplace.md` is the full specification: API, authorization,
+security controls, the ledger, the report and its limitations.
 
 **Research Workbench.** The research chain, one route per stage:
 
@@ -339,19 +338,21 @@ the legacy-URL redirects.
 
 ## Testing
 
-Validated state at the time of this release:
+Validated state as of Marketplace M6:
 
-- **1991 Python tests passing** (`pytest`, 71 test files under `tests/`).
-- **Leakage suite: 7/7 passing** (`tests/test_no_leakage_imports.py`,
+- **3754 Python tests passing** (`pytest`, 96 test files under `tests/`).
+- **Leakage suite: 9/9 passing** (`tests/test_no_leakage_imports.py`,
   mechanically enforcing the architecture boundaries above).
+- **Frontend unit tests passing**: 267 Vitest tests in 10 files (`npm test`).
 - **Frontend TypeScript build passing** (`npx tsc -b`).
 - **Vite production build passing** (`npm run build`).
-- **3 pre-existing oxlint warnings** (`npm run lint`) — all
-  `react(only-export-components)` fast-refresh warnings on files that
-  intentionally export both a component and shared constants; not errors,
-  not regressions introduced by this release.
-- **Live backend smoke test passing** — `demo/app.py` serving real
-  responses on every endpoint above to the frontend's live stages.
+- **1 pre-existing oxlint warning** (`npm run lint`) — a
+  `react(only-export-components)` fast-refresh warning on a file that
+  intentionally exports both a component and shared constants; not an
+  error.
+- **Live backend smoke test** — `demo/app.py` serving real responses on
+  every endpoint above to the frontend's live stages; last run for the
+  research-console release, not repeated for Marketplace M6.
 
 These are the counts as of this release; treat them as the validation
 snapshot at release time, not a hard-coded invariant — they will change as
@@ -404,10 +405,9 @@ npm install
 npm run dev      # development server
 npm run build    # tsc -b && vite build
 npm run lint     # oxlint
+npm test         # vitest run (unit tests)
 npx tsc -b       # typecheck only
 ```
-
-No `test` script is currently configured for the frontend.
 
 ## Repository structure
 
@@ -423,9 +423,11 @@ worker-marketplace/
 ├── evaluation/                 # oracle/exposure/funnel metrics, IPS/SNIPS/DR, paired bootstrap significance
 ├── experiments/                # run orchestration (run_single, run_multi) and executed milestones (M8–M24)
 ├── runs/                       # persisted run artifacts from executed experiments
-├── demo/                       # read-only Flask adapter over the pipeline (M11) — python -m demo.app
-├── tests/                      # pytest suite (71 files, 1991 tests)
-└── frontend/                   # The Signal Deck — Marketplace customer view (live) + research workbench (stages 01–07 live, Experiments fixture-backed)
+├── demo/                       # Flask app: read-only research routes (M11) + the marketplace routes — python -m demo.app
+├── marketplace/                # product layer: SQLite store, accounts, hiring, lifecycle event ledger, outcome report
+├── docs/                       # marketplace.md — the marketplace product layer's specification
+├── tests/                      # pytest suite (96 files, 3754 tests)
+└── frontend/                   # The Signal Deck — Marketplace (customer + worker screens) + research workbench (stages 01–07 live, Experiments fixture-backed)
 ```
 
 ## Design language, briefly
@@ -461,7 +463,7 @@ This is a completed implementation cycle, not an ongoing product build:
   Exposure, Behavior, Evaluation and Inference stages are wired together
   and verified against a live data contract; Experiments and the explicit
   Fixture tabs are honestly fixture-backed, not silently presented as live.
-- 1991/1991 Python tests and the 7/7 leakage suite pass, alongside a
+- 3754/3754 Python tests and the 9/9 leakage suite pass, alongside a
   passing TypeScript/Vite frontend build.
 
 This is not a production-ready marketplace, not a state-of-the-art

@@ -116,9 +116,10 @@ def test_worker_api_writes_only_the_marketplace_database(tmp_path, monkeypatch, 
         tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert tables == {
             "customer", "worker", "worker_skill", "service_request", "service_request_idempotency", "recommendation_set",
-            "recommendation", "account", "auth_session",
+            "recommendation", "account", "auth_session", "service_request_event",
         }
         assert conn.execute("SELECT COUNT(*) FROM service_request").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM service_request_event").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM service_request_idempotency").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM customer").fetchone()[0] == 0
 
@@ -148,6 +149,8 @@ def test_customer_and_request_api_writes_only_the_marketplace_database(tmp_path,
         assert conn.execute("SELECT COUNT(*) FROM customer").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM service_request").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM worker").fetchone()[0] == 0
+        events = conn.execute("SELECT event_type FROM service_request_event ORDER BY sequence").fetchall()
+        assert [row[0] for row in events] == ["created", "cancelled"]  # the edit is not a lifecycle event
 
 
 def test_recommendation_api_writes_only_the_marketplace_database(tmp_path, monkeypatch, customer_accounts):
@@ -226,12 +229,13 @@ def test_recommender_adapter_uses_exactly_the_audited_components():
 
 
 def test_marketplace_core_modules_load_no_research_code():
-    """db/validation/lifecycle stay research-free even at runtime."""
+    """db/validation/lifecycle, and the Marketplace M6 outcome report, stay
+    research-free even at runtime."""
     import subprocess
     import sys
 
     code = (
-        "import sys; import marketplace.db, marketplace.validation, marketplace.lifecycle; "
+        "import sys; import marketplace.db, marketplace.validation, marketplace.lifecycle, marketplace.outcomes; "
         "loaded = sorted(m for m in sys.modules if m.split('.')[0] in "
         f"{sorted(set(RESEARCH_PACKAGES) | {'demo'})!r}); print(loaded); sys.exit(1 if loaded else 0)"
     )

@@ -804,7 +804,9 @@ def create_service_request():
         db.init_db()
         with db.transaction(immediate=True) as conn:
             _check_service_request_quotas(conn, customer_id, _utc_now())
-            service_request = db.create_service_request(conn, **(body | {"customer_id": customer_id}))
+            service_request = db.create_service_request(
+                conn, **(body | {"customer_id": customer_id, "actor_role": db.ACTOR_CUSTOMER}),
+            )
         return _created(service_request, ".get_service_request", request_id=service_request["id"])
 
     # The body's customer_id is the session's (or absent), so legitimate
@@ -823,7 +825,7 @@ def create_service_request():
             _check_service_request_quotas(conn, customer_id, _utc_now())
             service_request = db.create_keyed_service_request(
                 conn, idempotency_key=idempotency_key, payload_sha256=payload_sha256,
-                **(body | {"customer_id": customer_id}),
+                **(body | {"customer_id": customer_id, "actor_role": db.ACTOR_CUSTOMER}),
             )
         else:
             service_request = db.get_service_request_for_customer(conn, existing["request_id"], customer_id)

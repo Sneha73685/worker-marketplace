@@ -14,13 +14,17 @@ sits **alongside** the research system (`simulator/`, `features/`,
   `/api/marketplace/health` calls before touching the database.
 - Schema: `marketplace/schema.sql` — `customer`, `worker`, `worker_skill`,
   `service_request`, `service_request_idempotency`, `recommendation_set`,
-  `recommendation`. IDs are UUID strings, never simulator IDs such as
+  `recommendation`, `account`, `auth_session` — plus Marketplace M6's
+  additive `marketplace/schema_events.sql` (`service_request_event`, see
+  "Lifecycle events"). IDs are UUID strings, never simulator IDs such as
   `worker_000017` or `task_*`. Every statement is `CREATE … IF NOT EXISTS`,
   so `init_db()` also upgrades an existing database by adding any table it
   lacks (existing rows are untouched).
 - Transactions: `db.transaction()` is one connection and one transaction,
   owned by whoever opens it (the functions in `db.py` only nest savepoints
-  inside it). `transaction(immediate=True)` begins with `BEGIN IMMEDIATE`,
+  inside it, and begin the caller's deferred transaction first if nothing
+  has been written yet, so a savepoint never commits on its own).
+  `transaction(immediate=True)` begins with `BEGIN IMMEDIATE`,
   taking the write lock before the first read; a connection waits up to
   `db.BUSY_TIMEOUT_SECONDS` (5 s) for a lock, then fails with
   `database is locked` (→ 500 `internal_error`) having written nothing.
@@ -43,8 +47,8 @@ simulator, whose worlds remain Parquet under `data/`.
 - No research package imports `marketplace/`. Within `marketplace/`, only
   `recommender.py` imports research code, and only
   `simulator.candidate_filter`, `features.feature_sets` and
-  `evaluation.harness`; `db.py`, `validation.py` and `lifecycle.py` load
-  none (`tests/test_marketplace_isolation.py`,
+  `evaluation.harness`; `db.py`, `validation.py`, `lifecycle.py` and the
+  read-only `outcomes.py` report load none (`tests/test_marketplace_isolation.py`,
   `tests/test_no_leakage_imports.py`). `demo/app.py` registers the
   marketplace routes and hands them its trained ranker.
 - HTTP: marketplace routes live under `/api/marketplace` (blueprint in
@@ -715,7 +719,10 @@ OPEN | REQUESTED | ACCEPTED → CANCELLED
 The hire lives on `service_request` itself (`requested_worker_id` and the
 timestamps) until payments or ratings need a separate record. The
 customer's cancel offers OPEN, REQUESTED and ACCEPTED → CANCELLED (M5); the
-lifecycle itself is unchanged.
+lifecycle itself is unchanged. Since Marketplace M6 every creation and
+transition also appends one event to the request's history, in the same
+transaction (see "Lifecycle events") — including declines, which the
+request row itself forgets.
 
 ### Requesting a worker
 
@@ -875,8 +882,296 @@ only `marketplace.db` — never `data/`, `runs/`, interactions or exposure
 
 **Later.** Replace the synthetic price medians and empty-history priors
 with marketplace-derived statistics as real requests, hires and ratings
-accumulate; logged recommendation sets are the record such evaluation and
-training will need.
+accumulate; logged recommendation sets, and since Marketplace M6 the
+lifecycle events that link them to hires and outcomes (below), are the
+record such evaluation and training will need. Nothing reads that record
+back into ranking yet.
+
+## Lifecycle events (Marketplace M6)
+
+"Marketplace M6" is this product layer's sixth milestone, not the research
+milestones M8–M24. It records what happens to every service request in an
+**append-only event ledger**, `service_request_event`, so that outcomes can
+later be analyzed by recommendation model version and rank. It is a
+data-recording milestone: ranking, eligibility, the API's request and
+response shapes, authorization and the lifecycle itself are unchanged.
+
+**Schema.** `marketplace/schema_events.sql`, applied by `db.init_db()`
+right after `schema.sql` (which Marketplace M6 does not change). Like the
+rest of the schema it is `CREATE … IF NOT EXISTS`, so initializing an
+existing database adds the ledger and changes no existing row; nothing is
+backfilled. One row per event:
+
+| Column | |
+|---|---|
+| `id` | UUID |
+| `request_id` | the service request |
+| `sequence` | 1, 2, 3, … per request, in commit order; `UNIQUE (request_id, sequence)` is also the ordered-retrieval index |
+| `event_type` | below |
+| `from_status`, `to_status` | the lifecycle statuses the event moves between (`from_status` is NULL for `created`) |
+| `worker_id` | the worker concerned, or NULL (below) |
+| `actor_role` | `customer`, `worker` or `system` |
+| `occurred_at` | ISO-8601 UTC — the same instant as the status timestamp it records (`created_at`, `requested_at`, …) |
+| `recommendation_set_id`, `recommended_rank` | `worker_requested` only: attribution (below) |
+| `worker_request_event_id` | the attempt an outcome belongs to (below) |
+
+Events hold identifiers, statuses, timestamps and attribution only — never
+a description, name, phone, password, session or recommendation score.
+
+| `event_type` | Recorded when | `worker_id` | `actor_role` |
+|---|---|---|---|
+| `created` | a request is created (OPEN) | NULL | `customer` |
+| `worker_requested` | the customer requests a worker (OPEN → REQUESTED) | the requested worker | `customer` |
+| `accepted` | REQUESTED → ACCEPTED | the assigned worker | `worker` |
+| `declined` | REQUESTED → OPEN | the worker who declined (the request row clears it; the event keeps it) | `worker` |
+| `completed` | ACCEPTED → COMPLETED | the assigned worker | `worker` |
+| `cancelled` | OPEN, REQUESTED or ACCEPTED → CANCELLED | the assigned worker, or NULL from OPEN | `customer` |
+
+Editing an OPEN request (PATCH) is not a lifecycle event and is not
+recorded; what the recommender saw is in each set's `request_snapshot`.
+
+**Actors.** `actor_role` is fixed by the operation, never read from a
+request: the customer routes pass `customer` for creation (after the body
+is merged, so a body field cannot override it — and an `actor_role` field
+is refused as `unknown_field` anyway); `db.cancel_service_request` and
+`db.request_worker` are the customer's operations and
+`accept`/`decline`/`complete_service_request` the worker's, each reached
+only through its role's `require_account` guard. A direct call to
+`db.create_service_request` or `db.transition_service_request` outside
+those operations (scripts, tests) records `system`.
+
+**Transactional guarantees.** Every status change goes through one
+function, `db.transition_service_request` (the request insert through
+`db.create_service_request`); each now writes its event in the **same
+savepoint** as the change, after the compare-and-set update. So:
+- every committed creation and status change has exactly one event, and
+  every event belongs to a committed change;
+- a refused operation (4xx) writes no event; a failure after the event
+  insert, or anywhere later in the caller's transaction, rolls back the
+  change and its event together. This holds for a plain deferred
+  `db.transaction()` too: when a savepoint would be its first write,
+  `db._savepoint` begins the caller's transaction before opening it (a
+  SAVEPOINT opened outside a transaction would start one of its own and
+  commit it on RELEASE);
+- an idempotent replay of a create (200 `Idempotent-Replayed`) writes no
+  second `created` event.
+All routes that change status already hold the write lock
+(`BEGIN IMMEDIATE`) from their checks to their commit, so the event's
+`sequence`, its attribution and its attempt link are read under the same
+lock as the change they describe.
+
+Three layers keep the history sound, each covering only what it says:
+- **The application** (the lifecycle and these transactions) only ever
+  writes events for real transitions, in lifecycle order, with each
+  outcome linked to the attempt it belongs to.
+- **Database constraints** enforce, per row and per attempt: a `CHECK` ties
+  each event type to its statuses and fields (and attribution to
+  `worker_requested` only); a request has at most one `created` event and
+  unique sequence numbers; an attempt has at most one acceptance and at
+  most one ending (declined, completed or cancelled); foreign keys make
+  every referenced request, worker, set and linked event exist; triggers
+  refuse any `UPDATE` or `DELETE` of an event. They do **not** enforce
+  order across events (a decline after an acceptance of the same attempt
+  passes them), that a linked event is a `worker_requested` event of the
+  same request and worker, or that the events agree with the
+  `service_request` row.
+- **The outcome report** detects what the constraints cannot: impossible
+  outcome combinations (`inconsistent` attempts) and links to anything but
+  an attempt of the same request and worker
+  (`outcome_events_with_invalid_attempt_link`). Neither can be produced by
+  the application; only direct SQL could write them.
+
+No endpoint reads, edits or deletes events.
+
+### Worker-request attempts
+
+A request can be declined, reopened and assigned again — even to the same
+worker. Each `worker_requested` event is one **attempt**, and every later
+outcome of that assignment names it in `worker_request_event_id`:
+`accepted`, `declined`, `completed`, and a `cancelled` from REQUESTED or
+ACCEPTED. The attempt is found at the moment of the outcome, under the
+write lock: the assigned worker's most recent `worker_requested` event for
+the request that no `declined`, `completed` or `cancelled` event has ended
+(`db.active_worker_request_event_id`). A cancel from OPEN has no attempt.
+Outcomes are therefore never joined by request or worker alone.
+
+### Recommendation attribution
+
+When a worker is requested, inside the same transaction, the event records
+the request's **latest stored recommendation set** — the one
+`GET …/recommendations` serves (`db.get_latest_recommendation_set`:
+newest `generated_at`) — and the worker's rank in it:
+- the worker is in that set → `recommendation_set_id` and
+  `recommended_rank`;
+- a set exists but the worker is not in it ("off-list", e.g. a worker who
+  joined after the set was stored) → the set and a NULL rank;
+- no set → both NULL.
+Stored rows only: the ranker is never run for this, and the client sends
+nothing new. **Limitation:** the frontend shows the latest set, but a
+customer could still request a worker from an older set that a newer
+search has since replaced (another tab, a stale page); that request is
+attributed to the latest set, as off-list or at the worker's rank there.
+Attribution says which stored set was current, not which list the customer
+actually had on screen.
+
+### History before Marketplace M6
+
+Requests created before the ledger existed have no `created` event, and
+their earlier transitions (including any decline) are lost; nothing is
+reconstructed or fabricated. Their later transitions are recorded normally,
+but an outcome of an assignment made before the ledger has a NULL
+`worker_request_event_id`. The report counts both as partial history.
+
+**Retention.** Events are kept indefinitely, like requests and
+recommendation sets: the ledger only grows, and there is no archiving,
+retention or deletion procedure.
+
+## Outcome report (Marketplace M6)
+
+    python -m marketplace.outcomes --db-path instance/marketplace.db
+
+`marketplace/outcomes.py` summarizes recommendation sets and the worker
+requests made from them, **grouped by the set's `model_version`**. It opens
+the existing file with SQLite's read-only URI mode (`mode=ro`) plus
+`PRAGMA query_only`, so it never creates, initializes, migrates or writes
+the database (it works on a read-only file in a read-only directory). It
+uses the standard library only — no research package, Flask or
+`marketplace.db`. JSON goes to stdout. A missing file, a file that is not
+SQLite, or a database without the marketplace tables exits with status 2
+and a fixed one-line message on stderr (never the exception's text); any
+other failure exits with status 1 and `marketplace.outcomes: internal
+error; no report was produced` — never a traceback, and never a partial
+or empty report on stdout.
+
+**One snapshot.** All of the report's queries run in one read transaction,
+begun before the first of them and always ended with a rollback, so they
+see one consistent state even while the server is writing. In SQLite's
+rollback-journal mode (the marketplace's), a server commit that arrives
+mid-report waits until the report's read lock is released — the report is
+a few queries over small tables, well inside the server's 5 s busy
+timeout — and is then wholly visible to the next report. The
+output holds counts, rates and `model_version` strings only: no request,
+worker or set IDs, names, phones, descriptions or scores. A database from
+before Marketplace M6 is reported with `"ledger_present": false` and all of
+its requests as partial history.
+
+**Output.**
+
+```
+{
+  "report": "marketplace-outcomes/1",
+  "generated_at": "<UTC time of the run>",
+  "ledger_present": true,
+  "policy": {"serving": "deterministic", "randomized_exposure": false,
+             "impressions_logged": false, "off_policy_estimates_supported": false},
+  "limitations": ["…"],
+  "totals": {"service_requests", "service_requests_with_partial_history", "lifecycle_events",
+             "recommendation_sets", "worker_request_attempts",
+             "outcome_events_without_attempt", "outcome_events_with_invalid_attempt_link",
+             "inconsistent_attempts"},
+  "attempts_without_recommendation_set": {"worker_request_attempts", "outcomes": <outcomes>},
+  "by_model_version": {
+    "<model_version>": {
+      "recommendation_sets", "empty_sets", "empty_set_share",
+      "candidate_count": {"min", "max", "mean", "median", "histogram": {"<value>": <sets>}},
+      "service_requests", "service_requests_with_partial_history",
+      "worker_request_attempts", "attempts_per_recommendation_set",
+      "recommendation_sets_with_attempt", "share_of_recommendation_sets_with_attempt",
+      "requested_rank_distribution": {"<rank>": <attempts>},
+      "off_list_attempts", "off_list_share",
+      "outcomes": <outcomes>,
+      "outcomes_by_rank": {"<rank>": <outcomes>, …, "off_list": <outcomes>}
+    }
+  }
+}
+
+<outcomes> = {"attempts", "awaiting_response", "accepted_in_progress", "declined", "completed",
+              "cancelled_before_acceptance", "cancelled_after_acceptance", "accepted", "unresolved",
+              "inconsistent_excluded", "acceptance_rate", "decline_rate", "completion_rate",
+              "cancellation_rate"}
+```
+
+**Definitions.** Every rate is `null` when its denominator is 0.
+
+- **Recommendation set**: one stored `recommendation_set`. **Empty set**:
+  one with no stored recommendation rows (with the current recommender,
+  exactly those with `candidate_count` 0).
+- **Attempt**: one `worker_requested` event. **Attributed** if it names a
+  set; it then belongs to that set's `model_version`. Attempts with no set
+  are reported apart, under `attempts_without_recommendation_set`.
+  **On-list** if it also has a rank; **off-list** if not.
+- **Attempt state** — exactly one, from the events linked to the attempt:
+  `awaiting_response` (no answer yet), `accepted_in_progress` (accepted,
+  not yet completed or cancelled), `declined`, `completed` (accepted, then
+  completed), `cancelled_before_acceptance` (cancelled by the customer
+  while REQUESTED), `cancelled_after_acceptance` (accepted, then
+  cancelled), or `inconsistent` (a combination the lifecycle cannot
+  produce, such as declined after accepted — counted in
+  `totals.inconsistent_attempts`, and excluded from every rate and
+  denominator). The application never writes one, but the database
+  constraints alone do not rule every such combination out (see
+  "Lifecycle events"), so the report checks.
+- **Invalid attempt link**: an outcome event whose `worker_request_event_id`
+  names an event that is not a `worker_requested` event of the same
+  request and worker (the foreign key only proves the event exists).
+  Counted in `totals.outcome_events_with_invalid_attempt_link` and
+  attributed to no attempt, model version or rank — so it is neither an
+  outcome of the attempt it points at, nor a pre-ledger outcome, nor an
+  `inconsistent` attempt.
+- **accepted** = `accepted_in_progress` + `completed` +
+  `cancelled_after_acceptance`: attempts that reached ACCEPTED. An attempt
+  can never count as both accepted and declined. A cancellation after
+  acceptance counts as accepted **and** as cancelled, never as completed or
+  declined.
+- **unresolved** = `awaiting_response` + `accepted_in_progress`.
+- Over a bucket's **attempts** (all of its attempts, unresolved ones
+  included):
+  - `acceptance_rate` = accepted / attempts
+  - `decline_rate` = declined / attempts
+  - `completion_rate` = completed / attempts
+  - `cancellation_rate` = (cancelled_before_acceptance +
+    cancelled_after_acceptance) / attempts
+
+  An unresolved attempt is in the denominator and in no numerator. It is
+  neither a failure nor a success yet, so each rate is the share reached
+  so far: a lower bound on the eventual rate, until `unresolved` is 0.
+- Per `model_version`:
+  - `empty_set_share` = empty sets / sets.
+  - `candidate_count`: over its sets; `min`, `max` and the histogram's
+    counts are integers, `mean` and `median` always floats (`3.0`, `3.5`).
+  - `service_requests`: distinct requests with at least one of its sets;
+    `service_requests_with_partial_history`: those without a `created`
+    event.
+  - `worker_request_attempts`: attempts attributed to its sets.
+  - `attempts_per_recommendation_set` = attempts / sets (**all** sets,
+    empty ones included). A set can have several attempts (a decline, then
+    another worker from the same list), so this is a rate per set, not a
+    probability.
+  - `share_of_recommendation_sets_with_attempt` = sets with at least one
+    attributed attempt / sets.
+  - `requested_rank_distribution`: on-list attempts per rank.
+  - `off_list_share` = off-list attempts / attempts.
+  - `outcomes`, `outcomes_by_rank`: the outcome counts and rates above,
+    over all its attempts and per rank (plus `off_list`), counting
+    **attempts, not requests**.
+- Totals: `service_requests_with_partial_history` counts requests without a
+  `created` event (created before the ledger);
+  `outcome_events_without_attempt` counts accepted, declined and completed
+  events, and cancels from REQUESTED or ACCEPTED, whose attempt predates
+  the ledger.
+
+**What the report cannot say.** Serving is **deterministic**: each request
+gets exactly the stored ranking, so every logged propensity is 0 or 1.
+There is no randomized exposure and no impression log: a stored set is not
+proof that the customer viewed every, or any, recommended worker, and
+attribution uses the latest set, not the one on screen. These are
+descriptive rates, **not causal estimates of ranking quality**. They do not
+show that one `model_version` is better than another: strategies serve
+different time periods and requests, and rank, position and model are
+confounded. **IPS, SNIPS and doubly robust estimates are not supported by
+this data as collected**: they need logged propensities with overlap,
+which a deterministic policy does not provide. The report states this in
+its `policy` and `limitations` fields.
 
 ## Loopback, Host and logging
 
@@ -1102,6 +1397,10 @@ records and endpoints above, not on simulated research tasks:
   signup limits, per-customer quotas, the decline cooldown, a live-session
   cap, version-4 idempotency keys and JSON nesting limits (see "Loopback,
   Host and logging" and "Abuse controls").
+- Marketplace M6: an append-only lifecycle event ledger with
+  worker-request attempts and recommendation attribution, and a read-only
+  outcome report by model version (see "Lifecycle events" and "Outcome
+  report").
 
 **Not built / accepted limitations.**
 - **Account-less and disabled workers** stay in the recommendation pool
@@ -1115,7 +1414,13 @@ records and endpoints above, not on simulated research tasks:
 - Password change and recovery, account deletion and data export.
 - Payments and ratings.
 - Marketplace-derived ranking statistics: the ranker still uses synthetic
-  price medians and empty-history priors (see "Recommendations").
+  price medians and empty-history priors (see "Recommendations"); the
+  Marketplace M6 ledger is not read back into ranking.
+- Off-policy evaluation of marketplace data: serving is deterministic and
+  impressions are not logged, so the outcome report is descriptive only
+  (see "Outcome report"). Attribution uses the latest stored set at request
+  time, not the set the customer saw. Requests from before Marketplace M6
+  have partial history.
 - SQLite lock contention: a writer that cannot get the lock within 5 s
   answers 500 having written nothing. Request-worker and cancel now take the
   write lock up front, so they too can meet it.
@@ -1145,8 +1450,8 @@ public deployment:
   resetting passwords exist only as database functions (`db.disable_account`,
   `auth.revoke_all_sessions`, `db.set_account_password_hash`) with no
   operator tool; there is no retention or deletion of old requests,
-  recommendation sets, idempotency rows or revoked sessions (beyond the
-  stale-session purge at sign-in).
+  recommendation sets, idempotency rows, lifecycle events or revoked
+  sessions (beyond the stale-session purge at sign-in).
 - **Dependency pinning**: `requirements.txt` names unpinned packages and
   the backend has no lockfile (Flask ≥ 3.1 is required for the per-request
   body limit); the frontend has `package-lock.json` but `package.json`
