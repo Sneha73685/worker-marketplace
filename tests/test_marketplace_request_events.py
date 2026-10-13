@@ -116,7 +116,11 @@ def _request_worker(client, request, worker):
 
 
 def _act(client, request, worker, action):
-    return _worker_client(client, worker).post(f"{REQUESTS}/{request['id']}/{action}", json={"worker_id": worker["id"]})
+    # M8: accepting needs consent to share the worker's own profile phone.
+    consent = {"share_contact": True, "contact_phone": worker["phone"]} if action == "accept" else {}
+    return _worker_client(client, worker).post(
+        f"{REQUESTS}/{request['id']}/{action}", json={"worker_id": worker["id"]} | consent,
+    )
 
 
 def _cancel(client, request):
@@ -869,7 +873,8 @@ def _m5_database(path):
 def _rows(path):
     conn = sqlite3.connect(path)
     tables = [row[0] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'service_request_event' ORDER BY name",
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+        " AND name NOT IN ('service_request_event', 'assignment_contact_share') ORDER BY name",
     )]
     rows = {table: sorted(conn.execute(f"SELECT * FROM {table}").fetchall()) for table in tables}
     conn.close()
@@ -898,7 +903,7 @@ def test_transitions_of_pre_ledger_requests_record_partial_history(tmp_path):
     _m5_database(path)
     db.init_db(path)
     with db.transaction(path, immediate=True) as conn:
-        db.accept_service_request(conn, "r-requested", "w1")
+        db.accept_service_request(conn, "r-requested", "w1", share_contact=False)
         db.cancel_service_request(conn, "r-accepted")
     accepted = _events(path, "r-requested")
     cancelled = _events(path, "r-accepted")

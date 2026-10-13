@@ -488,7 +488,7 @@ def test_a_selected_demo_worker_sees_requests_sent_to_them(client, app, dev_endp
     inbox = worker_client.get(f"/api/marketplace/workers/{top['id']}/service-requests").get_json()
     assert [r["id"] for r in inbox["service_requests"]] == [request["id"]]
     assert inbox["service_requests"][0]["status"] == "REQUESTED"
-    accepted = worker_client.post(f"/api/marketplace/service-requests/{request['id']}/accept", json={"worker_id": top["id"]})
+    accepted = worker_client.post(f"/api/marketplace/service-requests/{request['id']}/accept", json={"worker_id": top["id"], "share_contact": True, "contact_phone": credentials[top["id"]]["phone"]})
     assert accepted.status_code == 200 and accepted.get_json()["status"] == "ACCEPTED"
     completed = worker_client.post(f"/api/marketplace/service-requests/{request['id']}/complete", json={"worker_id": top["id"]})
     assert completed.status_code == 200 and completed.get_json()["status"] == "COMPLETED"

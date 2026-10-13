@@ -86,7 +86,7 @@ def history(tmp_path):
         _hire(conn, r[1], w2)
         db.decline_service_request(conn, r[1]["id"], w2["id"])
         _hire(conn, r[1], w1)
-        db.accept_service_request(conn, r[1]["id"], w1["id"])
+        db.accept_service_request(conn, r[1]["id"], w1["id"], share_contact=True, contact_phone=w1["phone"])
         db.complete_service_request(conn, r[1]["id"], w1["id"])
 
         _set(conn, r[2], "model-a", 2, 0, [])
@@ -94,7 +94,7 @@ def history(tmp_path):
 
         _set(conn, r[3], "model-a", 3, 5, [w1])
         _hire(conn, r[3], w1)
-        db.accept_service_request(conn, r[3]["id"], w1["id"])
+        db.accept_service_request(conn, r[3]["id"], w1["id"], share_contact=True, contact_phone=w1["phone"])
         db.cancel_service_request(conn, r[3]["id"])
 
         _set(conn, r[4], "model-a", 4, 2, [w3, w1])
@@ -103,14 +103,14 @@ def history(tmp_path):
 
         _set(conn, r[5], "model-b", 5, 2, [w2, w1])
         _hire(conn, r[5], w1)
-        db.accept_service_request(conn, r[5]["id"], w1["id"])
+        db.accept_service_request(conn, r[5]["id"], w1["id"], share_contact=True, contact_phone=w1["phone"])
 
         _set(conn, r[6], "model-b", 6, 1, [w3])
         _set(conn, r[6], "model-b", 7, 1, [w4])
         _hire(conn, r[6], w3)
         db.decline_service_request(conn, r[6]["id"], w3["id"])
         _hire(conn, r[6], w3)
-        db.accept_service_request(conn, r[6]["id"], w3["id"])
+        db.accept_service_request(conn, r[6]["id"], w3["id"], share_contact=True, contact_phone=w3["phone"])
         db.complete_service_request(conn, r[6]["id"], w3["id"])
 
         _hire(conn, r[7], w1)
@@ -125,7 +125,7 @@ def history(tmp_path):
             (customer["id"], DESCRIPTIONS[7], w2["id"], _ts(0), _ts(0)),
         )
         _set(conn, {"id": "r8-pre-ledger"}, "model-a", 0, 1, [w2])
-        db.accept_service_request(conn, "r8-pre-ledger", w2["id"])
+        db.accept_service_request(conn, "r8-pre-ledger", w2["id"], share_contact=False)
 
         db.cancel_service_request(conn, r[9]["id"])
     ids = {customer["id"], w1["id"], w2["id"], w3["id"], w4["id"], "r8-pre-ledger", *(x["id"] for x in r.values())}

@@ -978,7 +978,7 @@ def test_cancel_waits_for_a_concurrent_accept_and_never_overwrites_it(app, clien
         patch.setattr(db, "BUSY_TIMEOUT_SECONDS", 0.5)
         patch.setattr(db, "get_service_request_for_worker", paused)
         accept = threading.Thread(target=lambda: outcome.update(accept=worker_client.post(
-            f"{REQUESTS}/{request['id']}/accept", json={"worker_id": worker["id"]})))
+            f"{REQUESTS}/{request['id']}/accept", json={"worker_id": worker["id"], "share_contact": True, "contact_phone": worker["phone"]})))
         accept.start()
         try:
             assert loaded.wait(timeout=30)

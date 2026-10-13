@@ -6,10 +6,24 @@ import { EmptyState, ErrorState, LoadingState } from '../ui/StateViews'
 import { MarketplaceApiError } from '../lib/api'
 import { categoryLabel, zoneName } from '../lib/derive'
 import { dateTime, rupees } from '../lib/format'
-import type { Category, MarketplaceServiceRequest, ServiceRequestStatus, Zone } from '../lib/types'
+import type { AcceptAnswer, Category, MarketplaceServiceRequest, ServiceRequestStatus, Zone } from '../lib/types'
 import { useReference } from '../stages/shared/useReference'
 import { STATUS_LABEL, URGENCY_OPTIONS } from './labels'
+import {
+  CONSENT_TEXT,
+  CUSTOMER_DETAILS_TEXT,
+  loadConsentPhone,
+  loadCustomerDetails,
+  offeredAnswer,
+  offeredChoice,
+  SESSION_LOST_TEXT,
+  stepAfterFailure,
+  submitAccept,
+} from './jobHandoff'
+import type { AcceptChoice, ConsentStep, CustomerDetails } from './jobHandoff'
+import { useMarketplaceSession } from './sessionContext'
 import { bindWorkerActions } from './workerInbox'
+import { WorkerJobHistory } from './WorkerJobHistory'
 import { AVAILABILITY_SCOPE, AVAILABILITY_TEXT, availabilityStatus, INBOX_AVAILABILITY_TEXT } from './workerProfile'
 import type { WorkerAccount } from './workerInbox'
 import styles from './Marketplace.module.css'
@@ -20,7 +34,8 @@ const INBOX_STATUSES: readonly ServiceRequestStatus[] = ['REQUESTED', 'ACCEPTED'
 type Action = 'accept' | 'decline' | 'complete'
 
 /** Actions that change the request irreversibly for this worker: the
- * page asks for an inline confirmation first. Accept stays direct. */
+ * page asks for an inline confirmation first. Accept has its own
+ * confirmation: the worker's consent to share their contact phone. */
 type ConfirmedAction = 'decline' | 'complete'
 
 /** The status each action is valid from (marketplace/db.py). */
@@ -61,12 +76,19 @@ function errorMessage(error: unknown): string {
 }
 
 /** What a successful action means, in the inbox's own terms. */
-function successText(action: Action, request: MarketplaceServiceRequest): string {
+function successText(action: Action, request: MarketplaceServiceRequest, shared = true): string {
   const job = `“${shortText(request.description)}”`
-  if (action === 'accept') return `You accepted ${job}. It stays in your inbox until you mark it as completed.`
+  if (action === 'accept') {
+    return shared
+      ? `You accepted ${job}. The customer can now see your contact phone. It stays in your inbox until you mark it as completed.`
+      : `You accepted ${job} without sharing contact details. It stays in your inbox until you mark it as completed.`
+  }
   if (action === 'decline') return `You declined ${job}. It’s open for the customer again and has left your inbox.`
-  return `You marked ${job} as completed. Completed jobs leave your inbox.`
+  return `You marked ${job} as completed. It has moved to your past jobs.`
 }
+
+/** One open accept: the request and where its consent stands. */
+type Consent = { requestId: string; step: ConsentStep }
 
 /**
  * Worker Inbox — the requests customers have sent to one worker (REQUESTED)
@@ -85,6 +107,7 @@ function successText(action: Action, request: MarketplaceServiceRequest): string
  */
 export function WorkerInboxView({ account }: { account: WorkerAccount }) {
   const { zones, categories } = useReference()
+  const session = useMarketplaceSession()
   const [actions] = useState(() => bindWorkerActions(account))
   const [inbox, setInbox] = useState<InboxState>({ status: 'loading' })
   const [refreshing, setRefreshing] = useState(false)
@@ -93,13 +116,33 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
   const [announcement, setAnnouncement] = useState('')
   // At most one open confirmation, scoped to one request and one action.
   const [confirming, setConfirming] = useState<{ requestId: string; action: ConfirmedAction } | null>(null)
+  // At most one open accept (consent), never alongside a decline/complete confirmation.
+  const [consent, setConsent] = useState<Consent | null>(null)
+  // An accept whose answer never arrived, per request: the answer it sent
+  // (its choice, and the phone it named). Until the inbox shows the request
+  // is no longer waiting, Accept offers only that same answer again — a
+  // retry never changes the choice or the phone.
+  const [unresolved, setUnresolved] = useState<Record<string, AcceptAnswer>>({})
+  // The customer's name for each accepted job, as its endpoint answered.
+  const [customers, setCustomers] = useState<Record<string, CustomerDetails>>({})
+  // Bumped to reload the past jobs (after a completion, or Refresh).
+  const [historyKey, setHistoryKey] = useState(0)
 
   const actingRef = useRef(false)
   const controllerRef = useRef<AbortController | null>(null)
+  const phoneControllerRef = useRef<AbortController | null>(null)
+  const customerControllers = useRef(new Map<string, AbortController>())
   const headingRef = useRef<HTMLHeadingElement>(null)
   const focusHeading = useRef(false)
 
-  useEffect(() => () => controllerRef.current?.abort(), [])
+  useEffect(
+    () => () => {
+      controllerRef.current?.abort()
+      phoneControllerRef.current?.abort()
+      for (const controller of customerControllers.current.values()) controller.abort()
+    },
+    [],
+  )
 
   // Open the signed-in worker's inbox. Focus stays where it is on first
   // load (the shell's skip link), as on any page.
@@ -131,7 +174,7 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
     else setInbox({ status: 'loading' })
     try {
       const result = await actions.loadInbox(signal)
-      setInbox({ status: 'ready', requests: result.serviceRequests })
+      applyInbox(result.serviceRequests)
       if (focus) focusHeading.current = true
       setAnnouncement(
         result.count === 0 ? 'Your inbox is empty.' : `${result.count} ${result.count === 1 ? 'request' : 'requests'} in your inbox.`,
@@ -151,6 +194,35 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
     }
   }
 
+  /** Show a freshly read inbox. An accept that is no longer possible (the
+   * request left REQUESTED, or the inbox) is closed and forgotten; every
+   * accepted job's customer name is read again, so none outlives its job. */
+  function applyInbox(requests: MarketplaceServiceRequest[]) {
+    setInbox({ status: 'ready', requests })
+    const waiting = new Set(requests.filter((r) => r.status === 'REQUESTED').map((r) => r.id))
+    setConsent((c) => (c && waiting.has(c.requestId) ? c : null))
+    setUnresolved((u) => Object.fromEntries(Object.entries(u).filter(([id]) => waiting.has(id))))
+    loadCustomers(requests.filter((r) => r.status === 'ACCEPTED').map((r) => r.id))
+  }
+
+  /** (Re)load the customer's name for these accepted jobs, dropping every
+   * other one: a name is only ever shown for a job the inbox shows as ACCEPTED. */
+  function loadCustomers(requestIds: string[]) {
+    for (const controller of customerControllers.current.values()) controller.abort()
+    customerControllers.current.clear()
+    setCustomers(Object.fromEntries(requestIds.map((id) => [id, { status: 'loading' } as CustomerDetails])))
+    for (const id of requestIds) void loadCustomer(id)
+  }
+
+  async function loadCustomer(requestId: string) {
+    customerControllers.current.get(requestId)?.abort()
+    const controller = new AbortController()
+    customerControllers.current.set(requestId, controller)
+    setCustomers((c) => ({ ...c, [requestId]: { status: 'loading' } }))
+    const details = await loadCustomerDetails(actions, session, requestId, controller.signal)
+    if (details) setCustomers((c) => (requestId in c ? { ...c, [requestId]: details } : c))
+  }
+
   /** Re-read the inbox after a refused action. The backend deliberately
    * doesn't say why a request that is no longer this worker's was refused
    * (it answers "not found"), so the message doesn't claim to know its
@@ -159,7 +231,7 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
     let text = `This request can’t be ${ACTION[action].verb} any more. It may have changed, or may no longer be assigned to you.`
     try {
       const fresh = await actions.loadInbox(signal)
-      setInbox({ status: 'ready', requests: fresh.serviceRequests })
+      applyInbox(fresh.serviceRequests)
       text += ' Your inbox has been updated.'
     } catch {
       if (signal.aborted) return
@@ -168,17 +240,13 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
     setFeedback({ kind: 'error', text })
   }
 
-  async function act(request: MarketplaceServiceRequest, action: Action) {
+  async function act(request: MarketplaceServiceRequest, action: ConfirmedAction) {
     if (actingRef.current) return
-    if (action !== 'accept') {
-      // Only an open, still-valid confirmation for this exact request may submit.
-      const current = inbox.status === 'ready' ? inbox.requests.find((r) => r.id === request.id) : undefined
-      if (confirming?.requestId !== request.id || confirming.action !== action || current?.status !== VALID_FROM[action]) {
-        setConfirming(null)
-        return
-      }
-    } else {
+    // Only an open, still-valid confirmation for this exact request may submit.
+    const current = inbox.status === 'ready' ? inbox.requests.find((r) => r.id === request.id) : undefined
+    if (confirming?.requestId !== request.id || confirming.action !== action || current?.status !== VALID_FROM[action]) {
       setConfirming(null)
+      return
     }
     actingRef.current = true
     const signal = begin()
@@ -204,6 +272,9 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
       setFeedback({ kind: 'success', text })
       setAnnouncement(text)
       focusHeading.current = true
+      // A completed job leaves the inbox for the past jobs, and its customer's name goes with it.
+      setCustomers((c) => Object.fromEntries(Object.entries(c).filter(([id]) => id !== updated.id)))
+      if (action === 'complete') setHistoryKey((k) => k + 1)
     } catch (error) {
       if (signal.aborted) return
       setAnnouncement('')
@@ -226,7 +297,142 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
   function openConfirm(request: MarketplaceServiceRequest, action: ConfirmedAction) {
     if (actingRef.current || request.status !== VALID_FROM[action]) return
     setFeedback(null)
+    closeConsent()
     setConfirming({ requestId: request.id, action })
+  }
+
+  // -- Accepting, with consent -----------------------------------------------
+
+  function closeConsent() {
+    phoneControllerRef.current?.abort()
+    setConsent((c) => (c?.step.step === 'submitting' ? c : null))
+  }
+
+  /** Open Accept for a waiting request. After an accept whose answer never
+   * arrived it goes straight back to that same answer; otherwise it first
+   * reads the contact phone a consent would share — nothing can be sent
+   * until the worker has seen it. */
+  async function openAccept(request: MarketplaceServiceRequest) {
+    if (actingRef.current || request.status !== 'REQUESTED') return
+    setConfirming(null)
+    setFeedback(null)
+    const pendingAnswer = unresolved[request.id]
+    if (pendingAnswer !== undefined) {
+      setConsent({ requestId: request.id, step: { step: 'outcome-unknown', answer: pendingAnswer, message: CONSENT_TEXT.unresolved } })
+      return
+    }
+    await readConsentPhone(request.id, false)
+  }
+
+  /** Read the profile phone a consent would share and show it for
+   * confirmation. `phoneChanged`: the backend refused the number shown
+   * before, so the worker is told why they are asked again. */
+  async function readConsentPhone(requestId: string, phoneChanged: boolean) {
+    phoneControllerRef.current?.abort()
+    const controller = new AbortController()
+    phoneControllerRef.current = controller
+    setConsent({ requestId, step: { step: 'checking-phone', phoneChanged } })
+    const next = await loadConsentPhone(actions, session, controller.signal, phoneChanged)
+    if (!next) return
+    if (next.step === 'session-lost') {
+      setConsent(null)
+      setFeedback({ kind: 'error', text: SESSION_LOST_TEXT })
+      return
+    }
+    setConsent((c) => (c?.requestId === requestId && c.step.step === 'checking-phone' ? { requestId, step: next } : c))
+  }
+
+  /** Send the one answer the open step offers, for this exact request,
+   * while the inbox still shows it waiting. Never retried on its own. */
+  async function submitConsent(request: MarketplaceServiceRequest, choice: AcceptChoice) {
+    if (actingRef.current || consent?.requestId !== request.id || offeredChoice(consent.step) !== choice) return
+    const answer = offeredAnswer(consent.step)
+    if (answer === null) return
+    const current = inbox.status === 'ready' ? inbox.requests.find((r) => r.id === request.id) : undefined
+    if (current?.status !== 'REQUESTED') {
+      setConsent(null)
+      return
+    }
+    actingRef.current = true
+    const signal = begin()
+    setActing({ requestId: request.id, action: 'accept' })
+    setConsent({ requestId: request.id, step: { step: 'submitting', answer } })
+    setFeedback(null)
+    setAnnouncement('Accepting request…')
+    try {
+      const outcome = await submitAccept(actions, session, request.id, answer, signal)
+      if (!outcome) return
+      const forget = () => setUnresolved((u) => Object.fromEntries(Object.entries(u).filter(([id]) => id !== request.id)))
+      switch (outcome.kind) {
+        case 'accepted': {
+          forget()
+          setConsent(null)
+          setInbox((state) =>
+            state.status !== 'ready'
+              ? state
+              : { status: 'ready', requests: state.requests.map((r) => (r.id === outcome.request.id ? outcome.request : r)) },
+          )
+          if (outcome.request.status === 'ACCEPTED') void loadCustomer(outcome.request.id)
+          const text = successText('accept', outcome.request, outcome.shared)
+          setFeedback({ kind: 'success', text })
+          setAnnouncement(text)
+          focusHeading.current = true
+          return
+        }
+        case 'unknown':
+          // Remember what was sent: a retry sends exactly this again.
+          setUnresolved((u) => ({ ...u, [request.id]: answer }))
+          setConsent({ requestId: request.id, step: stepAfterFailure(outcome, answer)! })
+          setAnnouncement('')
+          return
+        case 'phone-changed':
+          // Definite: nothing was accepted. Show the profile's number now and
+          // ask again; nothing is sent until the worker confirms it.
+          forget()
+          setAnnouncement(CONSENT_TEXT.phoneChanged)
+          if (stepAfterFailure(outcome, answer) === null) {
+            setConsent(null)
+            return
+          }
+          await readConsentPhone(request.id, true)
+          return
+        case 'no-sharing-possible': {
+          forget()
+          const next = stepAfterFailure(outcome, answer)
+          setConsent(next ? { requestId: request.id, step: next } : null)
+          setAnnouncement(next ? CONSENT_TEXT.noShareQuestion : '')
+          return
+        }
+        case 'conflict':
+          forget()
+          setConsent(null)
+          setAnnouncement('')
+          focusHeading.current = true
+          await explainConflict('accept', signal)
+          return
+        case 'session-lost':
+          forget()
+          setConsent(null)
+          setAnnouncement('')
+          setFeedback({ kind: 'error', text: SESSION_LOST_TEXT })
+          return
+        case 'consent-required':
+          forget()
+          setConsent(null)
+          setAnnouncement('')
+          setFeedback({ kind: 'error', text: CONSENT_TEXT.consentRequired })
+          return
+        case 'refused':
+          forget()
+          setConsent(null)
+          setAnnouncement('')
+          setFeedback({ kind: 'error', text: `Couldn’t accept “${shortText(request.description)}”: ${outcome.message}` })
+          return
+      }
+    } finally {
+      actingRef.current = false
+      if (!signal.aborted) setActing(null)
+    }
   }
 
   const busy = acting !== null || refreshing || inbox.status === 'loading'
@@ -278,6 +484,12 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
             confirming={confirming}
             onOpenConfirm={openConfirm}
             onCloseConfirm={() => setConfirming(null)}
+            consent={consent}
+            onOpenAccept={(request) => void openAccept(request)}
+            onSubmitConsent={(request, choice) => void submitConsent(request, choice)}
+            onCloseConsent={closeConsent}
+            customers={customers}
+            onRetryCustomer={(requestId) => void loadCustomer(requestId)}
             onRetry={() => void load({ keepList: false, focus: true })}
           />
 
@@ -288,6 +500,7 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
                 className={styles.secondaryButton}
                 onClick={() => {
                   setFeedback(null)
+                  setHistoryKey((k) => k + 1)
                   void load({ keepList: true, focus: false })
                 }}
                 disabled={busy}
@@ -295,10 +508,12 @@ export function WorkerInboxView({ account }: { account: WorkerAccount }) {
               >
                 {refreshing ? 'Refreshing…' : 'Refresh'}
               </button>
-              <span className={styles.poolNote}>Only requests waiting for you and jobs you’ve accepted are shown.</span>
+              <span className={styles.poolNote}>Only requests waiting for you and jobs you’ve accepted are shown here. Finished jobs are under Past jobs.</span>
             </div>
           ) : null}
         </section>
+
+        <WorkerJobHistory key={historyKey} actions={actions} session={session} zones={zones} categories={categories} />
       </div>
     </>
   )
@@ -340,17 +555,29 @@ function InboxBody({
   confirming,
   onOpenConfirm,
   onCloseConfirm,
+  consent,
+  onOpenAccept,
+  onSubmitConsent,
+  onCloseConsent,
+  customers,
+  onRetryCustomer,
 }: {
   inbox: InboxState
   zones: Zone[]
   categories: Category[]
   acting: { requestId: string; action: Action } | null
   busy: boolean
-  onAct: (request: MarketplaceServiceRequest, action: Action) => void
+  onAct: (request: MarketplaceServiceRequest, action: ConfirmedAction) => void
   onRetry: () => void
   confirming: { requestId: string; action: ConfirmedAction } | null
   onOpenConfirm: (request: MarketplaceServiceRequest, action: ConfirmedAction) => void
   onCloseConfirm: () => void
+  consent: Consent | null
+  onOpenAccept: (request: MarketplaceServiceRequest) => void
+  onSubmitConsent: (request: MarketplaceServiceRequest, choice: AcceptChoice) => void
+  onCloseConsent: () => void
+  customers: Record<string, CustomerDetails>
+  onRetryCustomer: (requestId: string) => void
 }) {
   if (inbox.status === 'loading') return <LoadingState label="Loading your inbox…" minHeight={160} />
   if (inbox.status === 'error') {
@@ -395,6 +622,14 @@ function InboxBody({
             }
             onOpenConfirm={onOpenConfirm}
             onCloseConfirm={onCloseConfirm}
+            // Consent shows only while the request is still waiting for this worker.
+            consentStep={consent?.requestId === request.id && request.status === 'REQUESTED' ? consent.step : null}
+            onOpenAccept={onOpenAccept}
+            onSubmitConsent={onSubmitConsent}
+            onCloseConsent={onCloseConsent}
+            // A customer's name only for a job shown as ACCEPTED, as its own endpoint answered.
+            customer={request.status === 'ACCEPTED' ? (customers[request.id] ?? null) : null}
+            onRetryCustomer={onRetryCustomer}
           />
         </li>
       ))}
@@ -412,16 +647,28 @@ function InboxItem({
   confirmAction,
   onOpenConfirm,
   onCloseConfirm,
+  consentStep,
+  onOpenAccept,
+  onSubmitConsent,
+  onCloseConsent,
+  customer,
+  onRetryCustomer,
 }: {
   request: MarketplaceServiceRequest
   zones: Zone[]
   categories: Category[]
   pending: Action | null
   disabled: boolean
-  onAct: (request: MarketplaceServiceRequest, action: Action) => void
+  onAct: (request: MarketplaceServiceRequest, action: ConfirmedAction) => void
   confirmAction: ConfirmedAction | null
   onOpenConfirm: (request: MarketplaceServiceRequest, action: ConfirmedAction) => void
   onCloseConfirm: () => void
+  consentStep: ConsentStep | null
+  onOpenAccept: (request: MarketplaceServiceRequest) => void
+  onSubmitConsent: (request: MarketplaceServiceRequest, choice: AcceptChoice) => void
+  onCloseConsent: () => void
+  customer: CustomerDetails | null
+  onRetryCustomer: (requestId: string) => void
 }) {
   const headingId = useId()
   const questionId = useId()
@@ -429,19 +676,26 @@ function InboxItem({
   const keepRef = useRef<HTMLButtonElement>(null)
   const triggerRefs = useRef<Partial<Record<Action, HTMLButtonElement | null>>>({})
   // Which trigger to give focus back to after "Keep request" / Escape.
-  const restoreFocusTo = useRef<ConfirmedAction | null>(null)
+  const restoreFocusTo = useRef<Action | null>(null)
   const confirmPending = confirmAction !== null && pending === confirmAction
+  const consentOpen = consentStep !== null
 
   // Opening a confirmation moves focus to the non-destructive choice;
   // closing it without submitting returns focus to the button that opened it.
   useEffect(() => {
     if (confirmAction) {
       keepRef.current?.focus()
-    } else if (restoreFocusTo.current) {
+    } else if (!consentOpen && restoreFocusTo.current) {
       triggerRefs.current[restoreFocusTo.current]?.focus()
       restoreFocusTo.current = null
     }
-  }, [confirmAction])
+  }, [confirmAction, consentOpen])
+
+  function closeConsent() {
+    if (consentStep?.step === 'submitting') return
+    restoreFocusTo.current = 'accept'
+    onCloseConsent()
+  }
 
   function keep() {
     if (confirmPending || !confirmAction) return
@@ -480,6 +734,7 @@ function InboxItem({
         ) : null}
       </p>
       <dl className={styles.detailList}>
+        {customer ? <CustomerName requestId={request.id} details={customer} onRetry={onRetryCustomer} /> : null}
         {request.requestedAt ? (
           <div>
             <dt>Sent to you</dt>
@@ -493,7 +748,16 @@ function InboxItem({
           </div>
         ) : null}
       </dl>
-      {confirmAction ? (
+      {consentStep ? (
+        <ConsentPanel
+          request={request}
+          step={consentStep}
+          disabled={disabled}
+          onSubmit={onSubmitConsent}
+          onClose={closeConsent}
+          onRetryPhone={onOpenAccept}
+        />
+      ) : confirmAction ? (
         <div
           className={`${styles.statusActions} ${styles.inlineConfirm}`}
           role="group"
@@ -531,8 +795,8 @@ function InboxItem({
                 ref={(el) => {
                   triggerRefs.current[action] = el
                 }}
-                // Accept is direct; decline and complete ask first (no request sent yet).
-                onClick={() => (action === 'accept' ? onAct(request, action) : onOpenConfirm(request, action))}
+                // Every action asks first (no request sent yet): accept for consent to share the contact phone.
+                onClick={() => (action === 'accept' ? onOpenAccept(request) : onOpenConfirm(request, action))}
                 disabled={disabled}
                 aria-busy={pending === action}
                 aria-describedby={headingId}
@@ -544,5 +808,125 @@ function InboxItem({
         </footer>
       ) : null}
     </article>
+  )
+}
+
+/** The accepted job's customer name: shown only from its endpoint's
+ * success; every other answer shows no name. */
+function CustomerName({ requestId, details, onRetry }: { requestId: string; details: CustomerDetails; onRetry: (requestId: string) => void }) {
+  return (
+    <div>
+      <dt>Customer</dt>
+      <dd>
+        {details.status === 'ready' ? (
+          details.name
+        ) : details.status === 'error' ? (
+          <>
+            {details.message}{' '}
+            <button type="button" className={styles.secondaryButton} onClick={() => onRetry(requestId)}>
+              Try again
+            </button>
+          </>
+        ) : (
+          CUSTOMER_DETAILS_TEXT[details.status]
+        )}
+      </dd>
+    </div>
+  )
+}
+
+/** Accepting a job: the worker sees the exact phone that would be shared
+ * and agrees to it, or — only after the backend said sharing isn't
+ * possible for this job — accepts without sharing. One choice per step;
+ * nothing is sent until its button is pressed. */
+function ConsentPanel({
+  request,
+  step,
+  disabled,
+  onSubmit,
+  onClose,
+  onRetryPhone,
+}: {
+  request: MarketplaceServiceRequest
+  step: ConsentStep
+  disabled: boolean
+  onSubmit: (request: MarketplaceServiceRequest, choice: AcceptChoice) => void
+  onClose: () => void
+  onRetryPhone: (request: MarketplaceServiceRequest) => void
+}) {
+  const questionId = useId()
+  const detailId = useId()
+  const firstRef = useRef<HTMLButtonElement>(null)
+  const submitting = step.step === 'submitting'
+  const choice = offeredChoice(step)
+
+  // Each new step moves focus into the panel (its safe choice first: "Not now").
+  useEffect(() => {
+    firstRef.current?.focus()
+  }, [step.step])
+
+  let question: string
+  let detail: string | null = null
+  if (step.step === 'checking-phone') question = step.phoneChanged ? CONSENT_TEXT.phoneChanged : 'Checking the contact phone on your profile…'
+  else if (step.step === 'phone-error') {
+    question = 'Your contact phone couldn’t be checked'
+    detail = step.message
+  } else if (step.step === 'confirm') {
+    question = CONSENT_TEXT.question
+    detail = CONSENT_TEXT.detail(step.phone)
+  } else if (step.step === 'no-sharing-possible') {
+    question = CONSENT_TEXT.noShareQuestion
+    detail = CONSENT_TEXT.noShareDetail
+  } else if (step.step === 'outcome-unknown') {
+    question = 'We couldn’t confirm this acceptance'
+    detail = `${step.message} ${CONSENT_TEXT.retry(step.answer)}`
+  } else {
+    question = step.answer.shareContact ? 'Accepting and sharing your contact phone…' : 'Accepting without sharing…'
+  }
+
+  const label = choice === null ? null : step.step === 'outcome-unknown' ? 'Try again' : choice === 'share' ? CONSENT_TEXT.confirm : CONSENT_TEXT.noShareConfirm
+
+  return (
+    <div
+      className={`${styles.statusActions} ${styles.inlineConfirm}`}
+      role="group"
+      aria-labelledby={questionId}
+      aria-describedby={detail ? detailId : undefined}
+      aria-busy={submitting || step.step === 'checking-phone'}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.stopPropagation()
+          onClose()
+        }
+      }}
+    >
+      {step.step === 'confirm' && step.phoneChanged ? (
+        <p className={styles.cardError} role="alert">
+          {CONSENT_TEXT.phoneChanged}
+        </p>
+      ) : null}
+      <p className={styles.confirmQuestion} id={questionId}>
+        {question}
+      </p>
+      {detail ? (
+        <p className={styles.confirmDetail} id={detailId}>
+          {detail}
+        </p>
+      ) : null}
+      {step.step === 'confirm' ? <p className={styles.fieldHint}>{CONSENT_TEXT.phoneNote}</p> : null}
+      {step.step === 'phone-error' ? (
+        <button type="button" className={styles.primaryButton} onClick={() => onRetryPhone(request)} disabled={disabled}>
+          Check again
+        </button>
+      ) : null}
+      {choice !== null && label !== null ? (
+        <button type="button" className={styles.primaryButton} onClick={() => onSubmit(request, choice)} disabled={disabled}>
+          {label}
+        </button>
+      ) : null}
+      <button type="button" className={styles.secondaryButton} onClick={onClose} disabled={submitting} ref={firstRef}>
+        Not now
+      </button>
+    </div>
   )
 }

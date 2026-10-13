@@ -120,6 +120,67 @@ export interface WorkerInbox {
 }
 
 // ---------------------------------------------------------------------------
+// Accepted-job handoff (Marketplace M8). A worker accepts a job only with
+// consent to share their profile contact phone with its customer; the
+// customer then sees that phone, and the worker the customer's name, while
+// that job stays ACCEPTED. Nothing else crosses.
+// ---------------------------------------------------------------------------
+
+/** A worker's answer when accepting a job: share their profile contact
+ * phone — naming the exact number they were shown — or, only where the
+ * backend says sharing isn't possible, accept without sharing. */
+export type AcceptAnswer = { shareContact: true; contactPhone: string } | { shareContact: false }
+
+/** Why an assignment response carries no contact phone. `contact_not_shared`
+ * covers both "accepted without sharing" and "the worker's account is
+ * unavailable" — deliberately not told apart. */
+export type ContactUnavailableReason = 'no_worker_assigned' | 'not_accepted' | 'job_closed' | 'contact_not_shared'
+
+/** A customer's own request's assigned worker
+ * (GET /api/marketplace/service-requests/<id>/assignment). `contactPhone`
+ * is set exactly when `contactUnavailableReason` is null. */
+export interface ServiceRequestAssignment {
+  requestId: string
+  status: ServiceRequestStatus
+  worker: PublicWorkerProfile | null
+  contactPhone: string | null
+  contactUnavailableReason: ContactUnavailableReason | null
+}
+
+/** The customer of a worker's own accepted, consented job
+ * (GET /api/marketplace/workers/<id>/service-requests/<request_id>/customer):
+ * the name only — never an ID or a phone. */
+export interface AcceptedJobCustomer {
+  requestId: string
+  customerName: string
+}
+
+/** One finished job in a worker's history: the job itself, never the customer. */
+export interface WorkerJob {
+  id: string
+  description: string
+  categoryId: string | null
+  zoneId: string
+  budget: number | null
+  urgency: ServiceRequestUrgency | null
+  status: 'COMPLETED' | 'CANCELLED'
+  createdAt: string
+  requestedAt: string | null
+  acceptedAt: string | null
+  completedAt: string | null
+  cancelledAt: string | null
+}
+
+/** A worker's job history (GET /api/marketplace/workers/<id>/jobs):
+ * COMPLETED jobs and jobs CANCELLED while assigned to them, most recently
+ * finished first. */
+export interface WorkerJobHistory {
+  workerId: string
+  count: number
+  jobs: WorkerJob[]
+}
+
+// ---------------------------------------------------------------------------
 // Accounts (POST /api/marketplace/auth/signup | login, GET /auth/me). The
 // session itself is an HttpOnly cookie the browser holds: no token ever
 // appears in these types or in JavaScript.

@@ -114,7 +114,9 @@ def _request_worker(customer, request, worker):
 
 def _act(worker, request, action, **body):
     client, profile = worker
-    return client.post(f"{REQUESTS}/{request['id']}/{action}", json={"worker_id": profile["id"]} | body)
+    # M8: accepting needs consent to share the worker's own profile phone.
+    consent = {"share_contact": True, "contact_phone": profile["phone"]} if action == "accept" else {}
+    return client.post(f"{REQUESTS}/{request['id']}/{action}", json={"worker_id": profile["id"]} | consent | body)
 
 
 def _assigned(customer, worker, status):
@@ -145,15 +147,18 @@ def _snapshot(db_path) -> str:
 
 
 def _worker_routes(worker_id, request_id, body_worker_id=None):
-    """The six session-protected worker endpoints, as (endpoint, method, path, kwargs)."""
+    """The eight session-protected worker endpoints, as (endpoint, method, path, kwargs)."""
     body = {"json": {"worker_id": body_worker_id or worker_id}}
     return [
         ("get_worker", "GET", f"{WORKERS}/{worker_id}", {}),
         ("update_worker", "PATCH", f"{WORKERS}/{worker_id}", {"json": {"availability": "unavailable"}}),
         ("list_worker_service_requests", "GET", f"{WORKERS}/{worker_id}/service-requests", {}),
-        ("accept_service_request", "POST", f"{REQUESTS}/{request_id}/accept", body),
+        ("accept_service_request", "POST", f"{REQUESTS}/{request_id}/accept",
+         {"json": body["json"] | {"share_contact": True, "contact_phone": "9000000000"}}),
         ("decline_service_request", "POST", f"{REQUESTS}/{request_id}/decline", body),
         ("complete_service_request", "POST", f"{REQUESTS}/{request_id}/complete", body),
+        ("get_accepted_job_customer", "GET", f"{WORKERS}/{worker_id}/service-requests/{request_id}/customer", {}),
+        ("list_worker_jobs", "GET", f"{WORKERS}/{worker_id}/jobs", {}),
     ]
 
 

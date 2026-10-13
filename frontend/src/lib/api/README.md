@@ -57,7 +57,10 @@ functions (not `Resource` loaders — they create records) and throw
 | `GET /api/marketplace/workers/<id>` | `getWorkerProfile` (the signed-in worker's own full profile, phone included; exactly the backend's fields) |
 | `PATCH /api/marketplace/workers/<id>` | `updateWorkerProfile` (only `WorkerProfileChanges` fields — never `skills`, `id`, `created_at` or `verification_status`; a `phone` change is the profile's, not the login phone) |
 | `GET /api/marketplace/workers/<id>/service-requests` | `getWorkerInbox` (REQUESTED + ACCEPTED only) |
-| `POST /api/marketplace/service-requests/<id>/accept` | `acceptServiceRequest` (REQUESTED → ACCEPTED) |
+| `POST /api/marketplace/service-requests/<id>/accept` | `acceptServiceRequest` (REQUESTED → ACCEPTED; a required `shareContact` answer, sent as `share_contact`) |
+| `GET /api/marketplace/service-requests/<id>/assignment` | `getServiceRequestAssignment` (the customer's assigned worker; contact phone only when shared) |
+| `GET /api/marketplace/workers/<id>/service-requests/<request_id>/customer` | `getAcceptedJobCustomer` (the customer's name for the worker's own accepted, consented job) |
+| `GET /api/marketplace/workers/<id>/jobs` | `getWorkerJobHistory` (completed, and cancelled-while-assigned, jobs; no customer fields) |
 | `POST /api/marketplace/service-requests/<id>/decline` | `declineServiceRequest` (REQUESTED → OPEN) |
 | `POST /api/marketplace/service-requests/<id>/complete` | `completeServiceRequest` (ACCEPTED → COMPLETED) |
 | `POST /api/marketplace/auth/signup` | `signUp` (a new customer or worker account and its profile, signed in) |

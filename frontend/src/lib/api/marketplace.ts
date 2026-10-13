@@ -1,5 +1,8 @@
 import type {
+  AcceptAnswer,
+  AcceptedJobCustomer,
   AccountRole,
+  ContactUnavailableReason,
   CustomerServiceRequests,
   CustomerSessionProfile,
   MarketplaceAccount,
@@ -7,12 +10,15 @@ import type {
   MarketplaceServiceRequest,
   NewServiceRequest,
   PublicWorkerProfile,
+  ServiceRequestAssignment,
   WorkerInbox,
   ServiceRequestStatus,
   ServiceRequestUrgency,
   SignedInAccount,
   SignUpInput,
   WorkerAvailability,
+  WorkerJob,
+  WorkerJobHistory,
   WorkerProfile,
   WorkerProfileChanges,
   WorkerSessionProfile,
@@ -139,6 +145,21 @@ const OWN_WORKER_PROFILE_KEYS = [
   'verification_status', 'years_experience', 'zone_id',
 ]
 const CUSTOMER_REQUESTS_KEYS = ['count', 'customer_id', 'service_requests']
+// Marketplace M8 (marketplace/routes.py), sorted. Exactly these: no other
+// field -- a login phone, an account record, a customer ID -- can slip in.
+const PUBLIC_WORKER_KEYS = [
+  'availability', 'bio', 'category_id', 'id', 'name', 'price', 'service_radius_km', 'skills', 'verification_status',
+  'years_experience', 'zone_id',
+]
+const ASSIGNMENT_KEYS = ['contact_phone', 'contact_unavailable_reason', 'request_id', 'status', 'worker']
+const CONTACT_UNAVAILABLE: readonly ContactUnavailableReason[] = ['no_worker_assigned', 'not_accepted', 'job_closed', 'contact_not_shared']
+const ACCEPTED_JOB_CUSTOMER_KEYS = ['customer_name', 'request_id']
+const WORKER_JOBS_KEYS = ['count', 'jobs', 'worker_id']
+const WORKER_JOB_KEYS = [
+  'accepted_at', 'budget', 'cancelled_at', 'category_id', 'completed_at', 'created_at', 'description', 'id', 'requested_at',
+  'status', 'urgency', 'zone_id',
+]
+const FINISHED: readonly WorkerJob['status'][] = ['COMPLETED', 'CANCELLED']
 
 function mapper(route: string) {
   const read = shapeReader(route)
@@ -285,7 +306,62 @@ function mapper(route: string) {
     if (r.signed_out !== true) fail('response.signed_out', 'true')
   }
 
-  return { serviceRequest, recommendations, inbox, demoWorkers, signedIn, signedOut, workerProfile, customerRequests }
+  const assignment = (raw: unknown): ServiceRequestAssignment => {
+    const r = obj(raw, 'response')
+    exactly(r, ASSIGNMENT_KEYS, 'response')
+    let assigned: PublicWorkerProfile | null = null
+    if (r.worker !== null) {
+      exactly(obj(r.worker, 'worker'), PUBLIC_WORKER_KEYS, 'worker')
+      assigned = worker(r.worker, 'worker')
+    }
+    const status = oneOf(STATUSES, r, 'status', 'response')
+    const reason = r.contact_unavailable_reason === null ? null : oneOf(CONTACT_UNAVAILABLE, r, 'contact_unavailable_reason', 'response')
+    const contactPhone = optStr(r, 'contact_phone', 'response')
+    // A phone exactly when no reason is given -- and only for an ACCEPTED
+    // job with a worker. Anything else is refused, never half-shown.
+    if ((contactPhone === null) === (reason === null)) fail('response.contact_phone', 'set exactly when contact_unavailable_reason is null')
+    if (contactPhone !== null && (status !== 'ACCEPTED' || assigned === null)) fail('response.contact_phone', 'null unless an assigned worker has accepted')
+    return { requestId: str(r, 'request_id', 'response'), status, worker: assigned, contactPhone, contactUnavailableReason: reason }
+  }
+
+  const acceptedJobCustomer = (raw: unknown): AcceptedJobCustomer => {
+    const r = obj(raw, 'response')
+    exactly(r, ACCEPTED_JOB_CUSTOMER_KEYS, 'response')
+    return { requestId: str(r, 'request_id', 'response'), customerName: str(r, 'customer_name', 'response') }
+  }
+
+  const workerJob = (raw: unknown, path: string): WorkerJob => {
+    const r = obj(raw, path)
+    exactly(r, WORKER_JOB_KEYS, path)
+    return {
+      id: str(r, 'id', path),
+      description: str(r, 'description', path),
+      categoryId: optStr(r, 'category_id', path),
+      zoneId: str(r, 'zone_id', path),
+      budget: opt(r, 'budget', path),
+      urgency: r.urgency === null ? null : oneOf(URGENCIES, r, 'urgency', path),
+      status: oneOf(FINISHED, r, 'status', path),
+      createdAt: str(r, 'created_at', path),
+      requestedAt: optStr(r, 'requested_at', path),
+      acceptedAt: optStr(r, 'accepted_at', path),
+      completedAt: optStr(r, 'completed_at', path),
+      cancelledAt: optStr(r, 'cancelled_at', path),
+    }
+  }
+
+  const workerJobs = (raw: unknown): WorkerJobHistory => {
+    const r = obj(raw, 'response')
+    exactly(r, WORKER_JOBS_KEYS, 'response')
+    const jobs = read.arr(r.jobs, 'jobs').map((entry, i) => workerJob(entry, `jobs[${i}]`))
+    const count = int(r, 'count', 'response')
+    if (count !== jobs.length) fail('response.count', `the number of jobs (${jobs.length})`)
+    return { workerId: str(r, 'worker_id', 'response'), count, jobs }
+  }
+
+  return {
+    serviceRequest, recommendations, inbox, demoWorkers, signedIn, signedOut, workerProfile, customerRequests, assignment,
+    acceptedJobCustomer, workerJobs,
+  }
 }
 
 /** Runs a mapper; a shape error becomes a MarketplaceApiError like any other. */
@@ -557,22 +633,93 @@ export async function listDemoWorkers(signal?: AbortSignal): Promise<PublicWorke
 
 type WorkerAction = 'accept' | 'decline' | 'complete'
 
-async function workerAction(action: WorkerAction, requestId: string, workerId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
-  const raw = await call('POST', `/service-requests/${encodeURIComponent(requestId)}/${action}`, { worker_id: workerId }, signal)
+async function workerAction(action: WorkerAction, requestId: string, body: object, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  const raw = await call('POST', `/service-requests/${encodeURIComponent(requestId)}/${action}`, body, signal)
   return mapped(() => mapper(`POST /api/marketplace/service-requests/<id>/${action}`).serviceRequest(raw, 'response'))
 }
 
-/** POST …/accept — REQUESTED → ACCEPTED, by the assigned worker only. */
-export function acceptServiceRequest(requestId: string, workerId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
-  return workerAction('accept', requestId, workerId, signal)
+/** The 409 codes of an accept that the worker's contact-sharing answer
+ * decides (Marketplace M8). */
+export const CONTACT_SHARE_REQUIRED = 'contact_share_required'
+export const CONTACT_SHARE_UNAVAILABLE = 'contact_share_unavailable'
+export const CONTACT_PHONE_CHANGED = 'contact_phone_changed'
+
+/** POST …/accept — REQUESTED → ACCEPTED, by the assigned worker only.
+ * `answer` is required: the worker's answer to sharing their profile
+ * contact phone with this job's customer, naming the exact number they
+ * were shown when sharing. A job assigned since the event log began is
+ * accepted only with a sharing answer (else 409 `contact_share_required`);
+ * one assigned before it only without (sharing is 409
+ * `contact_share_unavailable`); a number that is no longer the profile's
+ * is 409 `contact_phone_changed`. Nothing changes on any refusal. */
+export function acceptServiceRequest(requestId: string, workerId: string, answer: AcceptAnswer, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
+  if (answer?.shareContact === true && typeof answer.contactPhone === 'string' && answer.contactPhone !== '') {
+    return workerAction('accept', requestId, { worker_id: workerId, share_contact: true, contact_phone: answer.contactPhone }, signal)
+  }
+  if (answer?.shareContact === false && !('contactPhone' in answer)) {
+    return workerAction('accept', requestId, { worker_id: workerId, share_contact: false }, signal)
+  }
+  throw new Error('Accepting a job needs an explicit contact-sharing answer, with the phone shown when sharing.')
 }
 
 /** POST …/decline — REQUESTED → OPEN (the worker is unassigned). */
 export function declineServiceRequest(requestId: string, workerId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
-  return workerAction('decline', requestId, workerId, signal)
+  return workerAction('decline', requestId, { worker_id: workerId }, signal)
 }
 
 /** POST …/complete — ACCEPTED → COMPLETED, by the assigned worker only. */
 export function completeServiceRequest(requestId: string, workerId: string, signal?: AbortSignal): Promise<MarketplaceServiceRequest> {
-  return workerAction('complete', requestId, workerId, signal)
+  return workerAction('complete', requestId, { worker_id: workerId }, signal)
+}
+
+// ---------------------------------------------------------------------------
+// Accepted-job handoff (Marketplace M8)
+// ---------------------------------------------------------------------------
+
+/** GET /api/marketplace/service-requests/<id>/assignment — the signed-in
+ * customer's own request's assigned worker (public profile), and their
+ * contact phone only while an accepted job's worker has agreed to share
+ * it. Another customer's request is 404 `service_request_not_found`. A
+ * response about another request, with fields beyond the documented ones,
+ * or with a phone where none is allowed, is refused. */
+export async function getServiceRequestAssignment(requestId: string, signal?: AbortSignal): Promise<ServiceRequestAssignment> {
+  const raw = await call('GET', `/service-requests/${encodeURIComponent(requestId)}/assignment`, undefined, signal)
+  return mapped(() => {
+    const route = 'GET /api/marketplace/service-requests/<id>/assignment'
+    const assignment = mapper(route).assignment(raw)
+    if (assignment.requestId !== requestId) shapeReader(route).fail('response.request_id', 'the request that was asked for')
+    return assignment
+  })
+}
+
+/** GET /api/marketplace/workers/<id>/service-requests/<request_id>/customer —
+ * the customer's name for the signed-in worker's own accepted job, only
+ * after they agreed to share their contact phone on it. 409
+ * `customer_details_unavailable` otherwise; 404 `service_request_not_found`
+ * for a request not assigned to them. */
+export async function getAcceptedJobCustomer(workerId: string, requestId: string, signal?: AbortSignal): Promise<AcceptedJobCustomer> {
+  const raw = await call(
+    'GET', `/workers/${encodeURIComponent(workerId)}/service-requests/${encodeURIComponent(requestId)}/customer`, undefined, signal,
+  )
+  return mapped(() => {
+    const route = 'GET /api/marketplace/workers/<id>/service-requests/<request_id>/customer'
+    const customer = mapper(route).acceptedJobCustomer(raw)
+    if (customer.requestId !== requestId) shapeReader(route).fail('response.request_id', 'the request that was asked for')
+    return customer
+  })
+}
+
+/** The 409 code for a worker's own job whose customer details aren't shared. */
+export const CUSTOMER_DETAILS_UNAVAILABLE = 'customer_details_unavailable'
+
+/** GET /api/marketplace/workers/<id>/jobs — the signed-in worker's own
+ * finished jobs, most recently finished first; no customer fields. */
+export async function getWorkerJobHistory(workerId: string, signal?: AbortSignal): Promise<WorkerJobHistory> {
+  const raw = await call('GET', `/workers/${encodeURIComponent(workerId)}/jobs`, undefined, signal)
+  return mapped(() => {
+    const route = 'GET /api/marketplace/workers/<id>/jobs'
+    const history = mapper(route).workerJobs(raw)
+    if (history.workerId !== workerId) shapeReader(route).fail('response.worker_id', 'the worker that was asked for')
+    return history
+  })
 }

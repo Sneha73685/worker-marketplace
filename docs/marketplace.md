@@ -60,11 +60,12 @@ simulator, whose worlds remain Parquet under `data/`.
 Customers and workers can create accounts and sign in (see "Authentication"
 below).
 
-**Customer-owned endpoints are authorized (M3).** The ten endpoints that
+**Customer-owned endpoints are authorized (M3).** The eleven endpoints that
 read or change a customer's own records — the customer's profile and
 request list, request creation and the idempotency-key lookup, reading,
 editing and cancelling a request, generating and reading its
-recommendations, and requesting a worker — need a signed-in **customer**
+recommendations, requesting a worker, and (Marketplace M8) reading its
+assignment — need a signed-in **customer**
 account (401 `not_authenticated` without one, 403 `wrong_role` for a
 worker account). They act only for that account's own customer profile,
 taken from the session; a customer ID in a URL or body is never proof of
@@ -357,7 +358,9 @@ exist.
 | GET | `/api/marketplace/workers/<id>` | the signed-in worker's **own** profile (skills sorted, phone included), else 404 `worker_not_found` |
 | PATCH | `/api/marketplace/workers/<id>` | update the signed-in worker's **own** profile: any of name, phone, zone_id, service_radius_km, category_id, years_experience, price, bio, skills, availability |
 | GET | `/api/marketplace/workers/<id>/service-requests` | the signed-in worker's **own** inbox (REQUESTED and ACCEPTED requests addressed to them), else 404 `worker_not_found` |
-| POST | `/api/marketplace/service-requests/<id>/accept`, `…/decline`, `…/complete` | the assigned worker's actions; body `{"worker_id": <own id>}` (else 403 `worker_mismatch`); not assigned to the signed-in worker → 404 `service_request_not_found`; wrong state → 409 `invalid_request_state` |
+| POST | `/api/marketplace/service-requests/<id>/accept`, `…/decline`, `…/complete` | the assigned worker's actions; body `{"worker_id": <own id>}` (else 403 `worker_mismatch`) — accept also takes `"share_contact": true\|false` and, with true, `"contact_phone"` (M8, see "Accepted-job handoff API"); not assigned to the signed-in worker → 404 `service_request_not_found`; wrong state → 409 `invalid_request_state` |
+| GET | `/api/marketplace/workers/<id>/service-requests/<request_id>/customer` | M8: the customer's name for the signed-in worker's **own** accepted, consented job (see "Accepted-job handoff API") |
+| GET | `/api/marketplace/workers/<id>/jobs` | M8: the signed-in worker's **own** job history (see "Accepted-job handoff API") |
 
 See "Worker authorization" for the rules. A real worker's profile is
 created by signup; a profile `phone` change does not change the login
@@ -383,7 +386,7 @@ All marketplace endpoints return `{"error", "message"}`:
 | 403 | `wrong_role`, `customer_mismatch`, `worker_mismatch`, `cross_origin_request`; app-wide `loopback_only` |
 | 404 | `worker_not_found`, `customer_not_found`, `service_request_not_found`, `recommendation_not_found`, `idempotency_key_not_found`, `not_found` (a disabled development route) |
 | 405 | `method_not_allowed`, with an `Allow` header |
-| 409 | `request_not_open` (edit, recommend or request a worker for a non-OPEN request), `request_not_cancellable` (cancel a COMPLETED or CANCELLED request), `invalid_transition`, `invalid_request_state` (a worker action in the wrong state), `worker_not_available`, `worker_not_eligible`, `worker_not_requestable`, `too_many_open_requests`, `idempotency_key_reused`, `phone_already_registered` |
+| 409 | `request_not_open` (edit, recommend or request a worker for a non-OPEN request), `request_not_cancellable` (cancel a COMPLETED or CANCELLED request), `invalid_transition`, `invalid_request_state` (a worker action in the wrong state), `contact_share_required`, `contact_share_unavailable`, `contact_phone_changed` (accept, M8), `customer_details_unavailable` (M8), `worker_not_available`, `worker_not_eligible`, `worker_not_requestable`, `too_many_open_requests`, `idempotency_key_reused`, `phone_already_registered` |
 | 413 | `request_too_large` |
 | 415 | `unsupported_media_type` (below) |
 | 429 | `too_many_attempts`, `daily_request_limit`, `recommendation_cooldown`, `daily_recommendation_limit`, `daily_worker_request_limit`, `worker_request_cooldown` — each with `Retry-After` (seconds) |
@@ -462,6 +465,7 @@ deliberately no endpoint that lists every customer's requests.
 | GET | `/api/marketplace/service-requests/<id>` | read one of the signed-in customer's own requests |
 | PATCH | `/api/marketplace/service-requests/<id>` | edit an own OPEN request |
 | POST | `/api/marketplace/service-requests/<id>/cancel` | OPEN, REQUESTED or ACCEPTED → CANCELLED (no body, or `{}`) |
+| GET | `/api/marketplace/service-requests/<id>/assignment` | M8: the request's assigned worker, and their contact phone once an accepted job's worker consented (see "Accepted-job handoff API") |
 
 Every endpoint here needs a signed-in customer; another customer's request
 is 404 `service_request_not_found`, exactly like a missing one (see
@@ -503,6 +507,88 @@ is 404 `service_request_not_found`, exactly like a missing one (see
   inbox, and their accept/decline/complete on it is 409
   `invalid_request_state`. A cancel that cannot get the lock in time (a
   worker action holding it) is a 500 having written nothing.
+
+## Accepted-job handoff API (Marketplace M8)
+
+A worker who accepts a job agrees, with that acceptance, to share their
+profile **contact phone** with that job's customer; the worker then sees the
+customer's **name**. Nothing else crosses: never the customer's phone (their
+login phone), ids beyond the request's, or any account record. The consent
+is one append-only `assignment_contact_share` row per worker-request
+attempt (`marketplace/schema_handoff.sql`), written in the same transaction
+as the acceptance and its `accepted` event. Disclosure is decided on every
+read: only while the request is ACCEPTED **for that attempt** — so
+completion, cancellation, a decline and a reassignment all end it, and a
+consent never carries over to another attempt. The lifecycle, the M6 ledger
+and the outcome report are unchanged. Every response is `Cache-Control:
+no-store`; contact details are never logged.
+
+**Accept.** `POST /service-requests/<id>/accept` with `{"worker_id": <own
+id>, "share_contact": true, "contact_phone": "<the profile phone shown>"}`.
+`share_contact` is optional (false when omitted) and must be a JSON boolean
+(else 400 `invalid_field`). With `true`, `contact_phone` is required (400
+`missing_fields`) and must be a non-empty string (400 `invalid_field`): the
+exact profile contact phone the worker was shown and agreed to share, as
+`GET /workers/<id>` returned it. Without `true` it is refused (400
+`invalid_field`). Any other field is still 400 `unknown_field` /
+`read_only_field`, and decline and complete still take exactly
+`{"worker_id"}`. After the existing body, `worker_mismatch`, assignment
+(404) and state (409 `invalid_request_state`) checks, in the same `BEGIN
+IMMEDIATE` transaction and before anything is written:
+- an attempt recorded in the ledger (every assignment made since
+  Marketplace M6) is accepted **only** with `share_contact: true` — else 409
+  `contact_share_required`, nothing changed;
+- an assignment made before the ledger has no attempt to attach consent to:
+  it is accepted without `share_contact` (or with false), never discloses
+  anything, and `share_contact: true` is 409 `contact_share_unavailable`,
+  nothing changed;
+- consent is to one number: if `contact_phone` is not exactly the worker's
+  current profile phone (it changed after it was shown — in another tab,
+  say), 409 `contact_phone_changed`: nothing accepted, no event, no
+  consent, the request still REQUESTED and assigned. The write lock keeps
+  the phone from changing between this comparison and the commit.
+The response is unchanged (the request). The server never retries it.
+
+**After acceptance** the customer sees the worker's **current** profile
+contact phone: a later change to it changes the number the customer sees
+(the consent wording says so). Nothing stores the number that was shown.
+
+**`GET /service-requests/<id>/assignment`** (signed-in customer; another
+customer's request is the 404 `service_request_not_found` a missing one
+gets):
+
+    {"request_id", "status",
+     "worker": <public worker profile, PUBLIC_WORKER_FIELDS> | null,
+     "contact_phone": "<worker's profile phone>" | null,
+     "contact_unavailable_reason": null | "no_worker_assigned" | "not_accepted" | "job_closed" | "contact_not_shared"}
+
+`worker` is the request's assigned worker (none while OPEN, or once
+cancelled from OPEN). `contact_phone` is set, and the reason null, only
+while the request is ACCEPTED, its current attempt carries the worker's
+consent, and the worker's account exists and is not disabled. Otherwise:
+`no_worker_assigned` (no worker), `not_accepted` (REQUESTED), `job_closed`
+(COMPLETED, or CANCELLED while assigned), `contact_not_shared` (ACCEPTED
+without consent for this attempt — accepted before M8 — or the worker's
+account is unavailable; the two are deliberately not told apart). One read
+snapshot; nothing is written.
+
+**`GET /workers/<id>/service-requests/<request_id>/customer`** (signed-in
+worker; another worker's id is the 404 `worker_not_found` an unknown one
+gets, without a lookup) → `{"request_id", "customer_name"}`, only while the
+request is ACCEPTED by this worker for an attempt they consented on. A
+request not assigned to this worker is 404 `service_request_not_found`,
+like a missing one; this worker's own assigned request without that
+handoff (REQUESTED, finished, or accepted before M8) is 409
+`customer_details_unavailable`.
+
+**`GET /workers/<id>/jobs`** (signed-in worker; same 404 rule) → `{"worker_id",
+"count", "jobs"}`: COMPLETED requests and requests CANCELLED while assigned
+to this worker, most recently finished first. Each job has exactly `id`,
+`description`, `category_id`, `zone_id`, `budget`, `urgency`, `status`,
+`created_at`, `requested_at`, `accepted_at`, `completed_at`,
+`cancelled_at` — no customer id, name or phone (the free-text description
+is shown as the customer wrote it). A decline unassigns the worker, so a
+declined request never appears; nor does another worker's.
 
 ## Idempotent creation
 

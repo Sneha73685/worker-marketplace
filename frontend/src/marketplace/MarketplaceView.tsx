@@ -32,6 +32,8 @@ import { readAccountRecovery, recoveryOwner, restoreOwnedRequest, settleOwnedPen
 import type { CustomerAccount, RestoreApi, SavedRequest, Settled } from './accountRecovery'
 import { customerSessionLost } from './access'
 import { useMarketplaceSession } from './sessionContext'
+import { AssignedWorker } from './AssignedWorker'
+import { bindAssignment } from './jobHandoff'
 import { WorkerCard } from './WorkerCard'
 import styles from './Marketplace.module.css'
 
@@ -203,6 +205,7 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
   // request): only asked to re-check who is signed in — after a lost
   // session, or before a 404 may release this account's saved request.
   const auth = useMarketplaceSession()
+  const [assignmentCalls] = useState(() => bindAssignment(account))
   // Who this page acts for: from the session, fixed for this mount (the
   // page is keyed by account).
   const [owner] = useState(() => recoveryOwner(account))
@@ -1106,6 +1109,20 @@ export function MarketplaceView({ account }: { account: CustomerAccount }) {
               }}
               onConfirmCancel={handleCancel}
             />
+
+            {serviceRequest.status !== 'OPEN' ? (
+              // Keyed by request and status: any change starts from nothing,
+              // so no phone from an earlier answer outlives its job.
+              <AssignedWorker
+                key={`${serviceRequest.id}:${serviceRequest.status}`}
+                calls={assignmentCalls}
+                session={auth}
+                requestId={serviceRequest.id}
+                status={serviceRequest.status}
+                zones={zones}
+                categories={categories}
+              />
+            ) : null}
 
             <Recommendations
               recs={recs}

@@ -151,7 +151,8 @@ def _in_status(client, request, status, worker, worker_client):
     if status in (lifecycle.REQUESTED, lifecycle.ACCEPTED, lifecycle.COMPLETED):
         assert client.post(f"{path}/request-worker", json={"worker_id": worker["id"]}).status_code == 200
     if status in (lifecycle.ACCEPTED, lifecycle.COMPLETED):
-        assert worker_client.post(f"{path}/accept", json={"worker_id": worker["id"]}).status_code == 200
+        assert worker_client.post(f"{path}/accept", json={"worker_id": worker["id"], "share_contact": True,
+                                                                   "contact_phone": worker["phone"]}).status_code == 200
     if status == lifecycle.COMPLETED:
         assert worker_client.post(f"{path}/complete", json={"worker_id": worker["id"]}).status_code == 200
     current = client.get(path).get_json()
@@ -171,7 +172,7 @@ def _send(client, method, path, kwargs):
 
 
 def _customer_routes(customer_id, request_id, key, worker_id):
-    """All ten customer-owned endpoints, as (endpoint, method, path, kwargs)."""
+    """All eleven customer-owned endpoints, as (endpoint, method, path, kwargs)."""
     request = f"{REQUESTS}/{request_id}"
     return [
         ("get_customer", "GET", f"{CUSTOMERS}/{customer_id}", {}),
@@ -187,11 +188,12 @@ def _customer_routes(customer_id, request_id, key, worker_id):
         ("create_recommendations", "POST", f"{request}/recommendations", {}),
         ("get_recommendations", "GET", f"{request}/recommendations", {}),
         ("request_worker", "POST", f"{request}/request-worker", {"json": {"worker_id": worker_id}}),
+        ("get_service_request_assignment", "GET", f"{request}/assignment", {}),
     ]
 
 
 def _resource_routes(customer_id, request_id, key, worker_id):
-    """The nine that READ or act on an existing resource (not the create)."""
+    """The ten that READ or act on an existing resource (not the create)."""
     return [route for route in _customer_routes(customer_id, request_id, key, worker_id) if route[0] != "create_service_request"]
 
 
@@ -210,9 +212,9 @@ def _assert_identical_404(foreign, unknown, foreign_id, unknown_id):
 # Coverage: the list above is exactly the protected set
 # ---------------------------------------------------------------------------
 
-def test_the_ten_customer_routes_are_exactly_the_protected_endpoints(app):
+def test_the_eleven_customer_routes_are_exactly_the_protected_endpoints(app):
     covered = {f"marketplace.{name}" for name, *_ in _customer_routes("c", "r", "k", "w")}
-    assert len(covered) == 10
+    assert len(covered) == 11
     assert covered == routes.CUSTOMER_ENDPOINTS
     assert covered <= set(app.view_functions)
 
@@ -634,7 +636,7 @@ def test_a_failing_ownership_query_is_500_never_404(a, worker, monkeypatch, db_p
         response = _send(a_client, method, path, kwargs)
         assert (response.status_code, response.get_json()) == (500, INTERNAL_ERROR), name
         checked += 1
-    assert checked == (1 if failing.endswith("key_for_customer") else 7)
+    assert checked == (1 if failing.endswith("key_for_customer") else 8)
     monkeypatch.undo()
     assert _snapshot(db_path) == before
 

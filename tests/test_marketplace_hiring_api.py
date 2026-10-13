@@ -144,10 +144,13 @@ def worker_b(client):
 def _action(client, request_id, action, worker_id=None, body=..., as_worker=None):
     """request-worker from the customer's `client`; accept/decline/complete
     from a client signed in as `as_worker` (default: the body's worker)."""
-    if body is ...:
-        body = {"worker_id": worker_id}
     if action in WORKER_ACTIONS:
         client = _worker_client(client, as_worker or worker_id)
+    if body is ...:
+        body = {"worker_id": worker_id}
+        if action == "accept":  # M8: consent to share the signed-in worker's own profile phone
+            phone = client.get(f"/api/marketplace/workers/{as_worker or worker_id}").get_json().get("phone")
+            body |= {"share_contact": True, "contact_phone": phone}
     return client.post(f"{REQUESTS}/{request_id}/{action}", json=body)
 
 

@@ -44,6 +44,9 @@ SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 # Marketplace M6's additive event ledger, applied after SCHEMA_PATH (which it
 # never changes): see "Lifecycle events" below.
 EVENTS_SCHEMA_PATH = Path(__file__).resolve().parent / "schema_events.sql"
+# Marketplace M8's additive contact-share consents, applied after both: see
+# "Accepted-job handoff" below.
+HANDOFF_SCHEMA_PATH = Path(__file__).resolve().parent / "schema_handoff.sql"
 
 # Research-owned directories the marketplace database may never live in.
 RESEARCH_DATA_DIRS = (REPO_ROOT / "data", REPO_ROOT / "runs")
@@ -176,6 +179,16 @@ def _savepoint(conn: sqlite3.Connection, name: str) -> Iterator[None]:
     conn.execute(f"RELEASE SAVEPOINT {name}")
 
 
+def begin_read(conn: sqlite3.Connection) -> None:
+    """Begin a deferred transaction on a `transaction()` connection that has
+    not started one, so every later read in it sees one snapshot (sqlite3
+    opens no transaction for reads on its own). Takes no write lock.
+    RuntimeError if a transaction is already open."""
+    if conn.in_transaction:
+        raise RuntimeError("begin_read needs a connection with no open transaction")
+    conn.execute("BEGIN")
+
+
 def begin_immediate(conn: sqlite3.Connection) -> None:
     """Take the write lock now, on a `transaction()` connection that has
     only read so far (sqlite3 opens no transaction for reads). For work that
@@ -188,11 +201,13 @@ def begin_immediate(conn: sqlite3.Connection) -> None:
 
 def init_db(db_path: str | os.PathLike | None = None) -> Path:
     """Create the schema if it does not exist yet. Safe to call repeatedly.
-    Also adds the Marketplace M6 event ledger (EVENTS_SCHEMA_PATH) to a
-    database created before it, leaving existing rows untouched."""
+    Also adds the Marketplace M6 event ledger (EVENTS_SCHEMA_PATH) and the
+    Marketplace M8 contact-share table (HANDOFF_SCHEMA_PATH) to a database
+    created before them, leaving existing rows untouched."""
     with transaction(db_path) as conn:
         conn.executescript(SCHEMA_PATH.read_text())
         conn.executescript(EVENTS_SCHEMA_PATH.read_text())
+        conn.executescript(HANDOFF_SCHEMA_PATH.read_text())
     return resolve_db_path(db_path)
 
 
@@ -916,10 +931,14 @@ def request_worker(
 
 def _assigned_worker_transition(
     conn: sqlite3.Connection, request_id: str, worker_id, *, expected_status: str, next_status: str, action: str,
+    before_transition=None,
 ) -> dict:
+    """`before_transition(service_request, worker)`, if given, runs after the
+    assignment and status checks and before anything is written, and may
+    raise to refuse the action (accept_service_request's consent checks)."""
     with _savepoint(conn, action):
         service_request = _service_request_or_raise(conn, request_id)
-        _worker_or_raise(conn, worker_id)
+        worker = _worker_or_raise(conn, worker_id)
         if service_request["status"] != expected_status:
             raise Conflict(
                 "invalid_request_state",
@@ -927,14 +946,66 @@ def _assigned_worker_transition(
             )
         if service_request["requested_worker_id"] != worker_id:
             raise Conflict("worker_not_assigned", f"worker {worker_id!r} is not the worker this request is assigned to")
+        if before_transition is not None:
+            before_transition(service_request, worker)
         return transition_service_request(conn, request_id, next_status, actor_role=ACTOR_WORKER)
 
 
-def accept_service_request(conn: sqlite3.Connection, request_id: str, worker_id) -> dict:
-    """The requested worker accepts: REQUESTED -> ACCEPTED."""
-    return _assigned_worker_transition(
-        conn, request_id, worker_id, expected_status=lifecycle.REQUESTED, next_status=lifecycle.ACCEPTED, action="accepted",
-    )
+def accept_service_request(
+    conn: sqlite3.Connection, request_id: str, worker_id, *, share_contact: bool, contact_phone: str | None = None,
+) -> dict:
+    """The requested worker accepts: REQUESTED -> ACCEPTED (Marketplace M8).
+
+    `share_contact` is required -- there is no default to omit -- and is the
+    worker's answer to sharing their profile contact phone with this
+    request's customer while this attempt stays ACCEPTED. With True,
+    `contact_phone` is required: the exact profile phone the worker was
+    shown and agreed to share. Which answer is allowed is decided here,
+    from the ledger, never by the caller:
+      - an attempt recorded in the ledger (every assignment since
+        Marketplace M6) is accepted only with share_contact=True, and the
+        consent is recorded for exactly that attempt; False raises
+        Conflict("contact_share_required");
+      - an assignment from before the ledger has no attempt to attach
+        consent to: it is accepted only with share_contact=False and never
+        discloses anything; True raises Conflict("contact_share_unavailable");
+      - consent is to one number: a `contact_phone` other than the worker's
+        current profile phone raises Conflict("contact_phone_changed").
+    Every refusal is decided after the assignment and status checks (a
+    request in the wrong state is still invalid_request_state) and before
+    anything is written; the caller's write lock (the accept route's BEGIN
+    IMMEDIATE) keeps the phone from changing between the check and the
+    commit. The acceptance, its event and the consent are one savepoint."""
+    if not isinstance(share_contact, bool):
+        raise ValidationError("share_contact must be a boolean")
+    if share_contact and (not isinstance(contact_phone, str) or not contact_phone):
+        raise ValidationError("contact_phone must be the profile phone being shared")
+    if not share_contact and contact_phone is not None:
+        raise ValidationError("contact_phone is only given when sharing it")
+
+    def check_consent(service_request: dict, worker: dict) -> None:
+        tracked = active_worker_request_event_id(conn, request_id, worker_id) is not None
+        if share_contact and not tracked:
+            raise Conflict(
+                "contact_share_unavailable", "contact sharing is not available for a request sent before it existed",
+            )
+        if not share_contact and tracked:
+            raise Conflict(
+                "contact_share_required", "accepting this request needs your consent to share your contact phone",
+            )
+        if share_contact and worker["phone"] != contact_phone:
+            raise Conflict(
+                "contact_phone_changed", "your profile contact phone has changed; review it and accept again",
+            )
+
+    with _savepoint(conn, "accept_service_request"):
+        accepted = _assigned_worker_transition(
+            conn, request_id, worker_id, expected_status=lifecycle.REQUESTED, next_status=lifecycle.ACCEPTED,
+            action="accepted", before_transition=check_consent,
+        )
+        if share_contact:
+            _record_contact_share(conn, request_id, worker_id)
+        return accepted
 
 
 def decline_service_request(conn: sqlite3.Connection, request_id: str, worker_id) -> dict:
@@ -964,6 +1035,131 @@ def list_worker_service_requests(conn: sqlite3.Connection, worker_id: str) -> li
            WHERE requested_worker_id = ? AND status IN (?, ?)
            ORDER BY requested_at DESC, id""",
         (worker_id, *WORKER_INBOX_STATUSES),
+    )
+    return [dict(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Accepted-job handoff (Marketplace M8). assignment_contact_share holds one
+# append-only consent per attempt, written only by accept_service_request.
+# Consent never discloses anything by itself: every read below requires the
+# request to be ACCEPTED now, for the attempt that holds it now, so a
+# completion, cancellation, decline or reassignment ends disclosure.
+# ---------------------------------------------------------------------------
+
+def _record_contact_share(conn: sqlite3.Connection, request_id: str, worker_id: str) -> dict:
+    """Record consent for the attempt `worker_id` has just accepted. Runs
+    inside accept_service_request's savepoint, after the acceptance and its
+    event, under the caller's write lock."""
+    attempt_id = active_worker_request_event_id(conn, request_id, worker_id)
+    accepted = None
+    if attempt_id is not None:
+        accepted = conn.execute(
+            "SELECT id, occurred_at FROM service_request_event WHERE worker_request_event_id = ? AND event_type = ?",
+            (attempt_id, EVENT_ACCEPTED),
+        ).fetchone()
+    if accepted is None:
+        raise Conflict(
+            "contact_share_unavailable", "contact sharing is not available for a request sent before it existed",
+        )
+    share = {
+        "worker_request_event_id": attempt_id, "accepted_event_id": accepted["id"], "request_id": request_id,
+        "worker_id": worker_id, "shared_at": accepted["occurred_at"],
+    }
+    conn.execute(
+        """INSERT INTO assignment_contact_share (worker_request_event_id, accepted_event_id, request_id, worker_id, shared_at)
+           VALUES (:worker_request_event_id, :accepted_event_id, :request_id, :worker_id, :shared_at)""",
+        share,
+    )
+    return share
+
+
+def get_contact_share(conn: sqlite3.Connection, worker_request_event_id: str) -> dict | None:
+    """The consent recorded for one attempt, or None. Says nothing about
+    whether anything may be disclosed now."""
+    row = conn.execute(
+        "SELECT * FROM assignment_contact_share WHERE worker_request_event_id = ?", (worker_request_event_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+# The request `sr` is in its current handoff: ACCEPTED, and `share` is the
+# consent of the attempt that holds it now (its assigned worker's latest
+# worker_requested event that nothing has ended -- the rule of
+# active_worker_request_event_id). Used inside one statement, so status,
+# assignment, attempt and consent are read from one snapshot.
+_CURRENT_HANDOFF_CONDITION = """
+    sr.status = 'ACCEPTED'
+    AND share.request_id = sr.id AND share.worker_id = sr.requested_worker_id
+    AND share.worker_request_event_id = (
+        SELECT attempt.id FROM service_request_event AS attempt
+        WHERE attempt.request_id = sr.id AND attempt.worker_id = sr.requested_worker_id
+          AND attempt.event_type = 'worker_requested'
+          AND NOT EXISTS (
+              SELECT 1 FROM service_request_event AS ending
+              WHERE ending.worker_request_event_id = attempt.id
+                AND ending.event_type IN ('declined', 'completed', 'cancelled'))
+        ORDER BY attempt.sequence DESC LIMIT 1)
+"""
+
+
+def get_accepted_job_worker_contact(conn: sqlite3.Connection, request_id: str, customer_id: str) -> dict | None:
+    """For the customer who owns `request_id`: the assigned worker's id and
+    current profile contact phone, only while the request is ACCEPTED, its
+    current attempt carries the worker's consent, and the worker's account
+    exists and is not disabled. None otherwise -- alike for another
+    customer's request, a missing one, any other status, no consent, and a
+    disabled or account-less worker. Never the account's login phone."""
+    row = conn.execute(
+        f"""SELECT sr.id AS request_id, worker.id AS worker_id, worker.phone AS contact_phone
+            FROM service_request AS sr
+            JOIN assignment_contact_share AS share ON share.request_id = sr.id
+            JOIN worker ON worker.id = sr.requested_worker_id
+            JOIN account ON account.worker_id = worker.id AND account.role = 'worker' AND account.disabled_at IS NULL
+            WHERE sr.id = ? AND sr.customer_id = ? AND {_CURRENT_HANDOFF_CONDITION}""",
+        (request_id, customer_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_accepted_job_customer(conn: sqlite3.Connection, request_id: str, worker_id: str) -> dict | None:
+    """For the worker who holds `request_id`: the customer's name, only
+    while the request is ACCEPTED by this worker for an attempt they
+    consented to share contact on. None otherwise -- alike for a missing
+    request, one assigned to another worker or to none, any other status,
+    and an acceptance without consent. Never the customer's phone."""
+    row = conn.execute(
+        f"""SELECT sr.id AS request_id, customer.name AS customer_name
+            FROM service_request AS sr
+            JOIN assignment_contact_share AS share ON share.request_id = sr.id
+            JOIN customer ON customer.id = sr.customer_id
+            WHERE sr.id = ? AND sr.requested_worker_id = ? AND {_CURRENT_HANDOFF_CONDITION}""",
+        (request_id, worker_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+# What a worker's job history shows of a request: the job itself, never the
+# customer (no customer_id).
+WORKER_JOB_HISTORY_FIELDS = (
+    "id", "description", "category_id", "zone_id", "budget", "urgency", "status", "created_at", "requested_at",
+    "accepted_at", "completed_at", "cancelled_at",
+)
+
+
+def list_worker_job_history(conn: sqlite3.Connection, worker_id: str) -> list[dict]:
+    """The worker's finished jobs: COMPLETED requests they completed, and
+    CANCELLED requests that were assigned to them (REQUESTED or ACCEPTED)
+    when cancelled -- a cancel keeps the assigned worker, a decline clears
+    it, so a request this worker declined never appears, even if it was
+    later cancelled or completed by someone else. Most recently finished
+    first. No customer-identifying fields."""
+    columns = ", ".join(WORKER_JOB_HISTORY_FIELDS)  # fixed field names only
+    rows = conn.execute(
+        f"""SELECT {columns} FROM service_request
+            WHERE requested_worker_id = ? AND status IN (?, ?)
+            ORDER BY COALESCE(completed_at, cancelled_at) DESC, id""",
+        (worker_id, lifecycle.COMPLETED, lifecycle.CANCELLED),
     )
     return [dict(row) for row in rows]
 

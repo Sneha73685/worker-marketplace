@@ -457,7 +457,7 @@ def test_b1_recommendations_persist_and_get_preserves_stored_order(b1_client, db
     # Hiring and lifecycle are unchanged.
     requested = _post(client, f"{REQUESTS}/{request['id']}/request-worker", {"worker_id": far["id"]})
     assert requested["status"] == "REQUESTED" and requested["requested_worker_id"] == far["id"]
-    assert _post(far_client, f"{REQUESTS}/{request['id']}/accept", {"worker_id": far["id"]})["status"] == "ACCEPTED"
+    assert _post(far_client, f"{REQUESTS}/{request['id']}/accept", {"worker_id": far["id"], "share_contact": True, "contact_phone": far["phone"]})["status"] == "ACCEPTED"
     assert _post(far_client, f"{REQUESTS}/{request['id']}/complete", {"worker_id": far["id"]})["status"] == "COMPLETED"
 
 

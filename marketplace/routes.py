@@ -173,7 +173,7 @@ RECOMMENDER_CONFIG_KEY = "MARKETPLACE_RECOMMENDER"
 CUSTOMER_ENDPOINTS = frozenset(f"marketplace.{name}" for name in (
     "get_customer", "list_customer_service_requests", "create_service_request", "get_service_request_by_key",
     "get_service_request", "update_service_request", "cancel_service_request", "create_recommendations",
-    "get_recommendations", "request_worker",
+    "get_recommendations", "request_worker", "get_service_request_assignment",
 ))
 
 # The worker endpoints: the profile, inbox and action routes need a
@@ -182,7 +182,7 @@ CUSTOMER_ENDPOINTS = frozenset(f"marketplace.{name}" for name in (
 # None of their responses is ever cached either.
 WORKER_ENDPOINTS = frozenset(f"marketplace.{name}" for name in (
     "create_worker", "get_worker", "update_worker", "list_worker_service_requests", "accept_service_request",
-    "decline_service_request", "complete_service_request",
+    "decline_service_request", "complete_service_request", "get_accepted_job_customer", "list_worker_jobs",
 ))
 
 # What a customer may see of a worker they have not hired: the profile
@@ -629,6 +629,33 @@ def _acting_worker_id() -> str:
     if worker_id != _current_worker_id():
         raise ApiError(403, "worker_mismatch", "worker_id must be the signed-in worker's own id")
     return worker_id
+
+
+def _accept_body() -> tuple[str, bool, str | None]:
+    """The body of an accept: {"worker_id": "...", "share_contact": true,
+    "contact_phone": "..."} or {"worker_id": "...", "share_contact": false}
+    (share_contact optional, false when omitted). worker_id must be the
+    signed-in worker's own id -- checked, like every worker action, before
+    any database access. share_contact is the worker's explicit consent to
+    share their profile contact phone with this request's customer, and
+    contact_phone (required with true, refused otherwise) the exact number
+    they were shown and agreed to share."""
+    body = _json_object()
+    _reject_unknown_fields(body, ("worker_id", "share_contact", "contact_phone"), SERVICE_REQUEST_READ_ONLY)
+    _require_fields(body, ("worker_id",))
+    share_contact = body.get("share_contact", False)
+    if not isinstance(share_contact, bool):
+        raise ApiError(400, "invalid_field", "share_contact must be true or false")
+    contact_phone = body.get("contact_phone")
+    if share_contact:
+        _require_fields(body, ("contact_phone",))
+        if not isinstance(contact_phone, str) or not contact_phone:
+            raise ApiError(400, "invalid_field", "contact_phone must be the profile contact phone you agreed to share")
+    elif "contact_phone" in body:
+        raise ApiError(400, "invalid_field", "contact_phone is only sent with share_contact: true")
+    if body["worker_id"] != _current_worker_id():
+        raise ApiError(403, "worker_mismatch", "worker_id must be the signed-in worker's own id")
+    return body["worker_id"], share_contact, contact_phone
 
 
 def _require_dev_endpoints() -> None:
@@ -1282,7 +1309,7 @@ def request_worker(request_id: str):
         raise
 
 
-def _worker_action(request_id: str, action, after=None):
+def _worker_action(worker_id: str, request_id: str, action, after=None):
     """One worker action on a request assigned to the signed-in worker.
 
     In order: the body's worker_id is the session's (403 worker_mismatch,
@@ -1296,8 +1323,8 @@ def _worker_action(request_id: str, action, after=None):
     request someone else), so the check and the transition share the write
     lock: no other writer can reassign the request in between. Any error
     rolls the whole transaction back. `after(request_id, worker_id)`, if
-    given, runs once the action has succeeded, still under the lock."""
-    worker_id = _acting_worker_id()
+    given, runs once the action has succeeded, still under the lock.
+    `worker_id` is the body's, already checked against the session."""
     db.init_db()
     with db.transaction(immediate=True) as conn:
         if db.get_service_request_for_worker(conn, request_id, worker_id) is None:
@@ -1311,8 +1338,26 @@ def _worker_action(request_id: str, action, after=None):
 @marketplace_bp.post("/service-requests/<request_id>/accept")
 @require_account("worker")
 def accept_service_request(request_id: str):
-    """The assigned worker accepts: REQUESTED -> ACCEPTED."""
-    return _worker_action(request_id, db.accept_service_request)
+    """The assigned worker accepts: REQUESTED -> ACCEPTED (Marketplace M8).
+
+    An attempt recorded in the ledger is accepted only with
+    `"share_contact": true`, the worker's consent to share their profile
+    contact phone with this customer while the job stays ACCEPTED; without
+    it, 409 contact_share_required and nothing changes. The consent is
+    written with the acceptance, in the same transaction. An assignment
+    from before the ledger cannot carry consent: it is accepted without
+    `share_contact` (or with false), and `true` is 409
+    contact_share_unavailable, nothing accepted. With `true`,
+    `"contact_phone"` is required: the number the worker was shown. If their
+    profile phone is now another, 409 contact_phone_changed and nothing
+    changes. Never retried here."""
+    worker_id, share_contact, contact_phone = _accept_body()
+    return _worker_action(
+        worker_id, request_id,
+        lambda conn, request_id, worker_id: db.accept_service_request(
+            conn, request_id, worker_id, share_contact=share_contact, contact_phone=contact_phone,
+        ),
+    )
 
 
 @marketplace_bp.post("/service-requests/<request_id>/decline")
@@ -1325,7 +1370,7 @@ def decline_service_request(request_id: str):
     the lock always sees it. If the commit then fails, the cooldown stays,
     which only delays a re-request of a worker who has not declined."""
     return _worker_action(
-        request_id, db.decline_service_request,
+        _acting_worker_id(), request_id, db.decline_service_request,
         after=lambda request_id, worker_id: security.STATE.decline_cooldowns.record(request_id, worker_id),
     )
 
@@ -1334,7 +1379,7 @@ def decline_service_request(request_id: str):
 @require_account("worker")
 def complete_service_request(request_id: str):
     """The assigned worker marks the job done: ACCEPTED -> COMPLETED."""
-    return _worker_action(request_id, db.complete_service_request)
+    return _worker_action(_acting_worker_id(), request_id, db.complete_service_request)
 
 
 @marketplace_bp.get("/workers/<worker_id>/service-requests")
@@ -1349,6 +1394,92 @@ def list_worker_service_requests(worker_id: str):
         _worker_or_404(conn, worker_id)
         service_requests = db.list_worker_service_requests(conn, worker_id)
     return jsonify({"worker_id": worker_id, "count": len(service_requests), "service_requests": service_requests})
+
+
+# Accepted-job handoff (Marketplace M8) --------------------------------------
+
+# Why a customer's assignment response carries no contact phone.
+NO_WORKER_ASSIGNED = "no_worker_assigned"  # OPEN, or cancelled while OPEN
+NOT_ACCEPTED = "not_accepted"  # REQUESTED: the worker has not accepted yet
+JOB_CLOSED = "job_closed"  # COMPLETED, or CANCELLED while assigned
+CONTACT_NOT_SHARED = "contact_not_shared"  # ACCEPTED, but no consent for this attempt, or the worker's account is unavailable
+
+
+@marketplace_bp.get("/service-requests/<request_id>/assignment")
+@require_account("customer")
+def get_service_request_assignment(request_id: str):
+    """The signed-in customer's own request's assigned worker: their public
+    profile (no contact details) whenever the request names one, and their
+    profile contact phone only while the request is ACCEPTED for an attempt
+    whose worker consented when accepting, and that worker's account is
+    enabled. Otherwise `contact_phone` is null and
+    `contact_unavailable_reason` says why. Another customer's request is
+    the 404 a nonexistent one gets. One read snapshot; nothing written."""
+    db.init_db()
+    with db.transaction() as conn:
+        db.begin_read(conn)
+        service_request = _owned_service_request_or_404(conn, request_id)
+        status, worker_id = service_request["status"], service_request["requested_worker_id"]
+        worker = _public_worker(db.get_worker(conn, worker_id)) if worker_id is not None else None
+        contact = None
+        if worker_id is None:
+            reason = NO_WORKER_ASSIGNED
+        elif status == lifecycle.REQUESTED:
+            reason = NOT_ACCEPTED
+        elif status != lifecycle.ACCEPTED:
+            reason = JOB_CLOSED
+        else:
+            contact = db.get_accepted_job_worker_contact(conn, request_id, _current_customer_id())
+            reason = None if contact is not None and contact["worker_id"] == worker_id else CONTACT_NOT_SHARED
+    return jsonify({
+        "request_id": service_request["id"],
+        "status": status,
+        "worker": worker,
+        "contact_phone": contact["contact_phone"] if reason is None else None,
+        "contact_unavailable_reason": reason,
+    })
+
+
+@marketplace_bp.get("/workers/<worker_id>/service-requests/<request_id>/customer")
+@require_account("worker")
+def get_accepted_job_customer(worker_id: str, request_id: str):
+    """The customer's name for the signed-in worker's own accepted job --
+    only while the request is ACCEPTED by this worker for an attempt they
+    consented to share contact on. Another worker's id is the 404 an
+    unknown one gets (no lookup); a request not assigned to this worker is
+    404 service_request_not_found, like a missing one; an own assigned
+    request without that handoff is 409 customer_details_unavailable. Never
+    the customer's phone or id."""
+    _require_own_worker_id(worker_id)
+    db.init_db()
+    with db.transaction() as conn:
+        db.begin_read(conn)
+        _worker_or_404(conn, worker_id)
+        if db.get_service_request_for_worker(conn, request_id, worker_id) is None:
+            raise ApiError(404, "service_request_not_found", f"no service request with id {request_id!r}")
+        customer = db.get_accepted_job_customer(conn, request_id, worker_id)
+    if customer is None:
+        raise ApiError(
+            409, "customer_details_unavailable",
+            "customer details are shown only for an accepted job you agreed to share your contact phone on",
+        )
+    return jsonify({"request_id": customer["request_id"], "customer_name": customer["customer_name"]})
+
+
+@marketplace_bp.get("/workers/<worker_id>/jobs")
+@require_account("worker")
+def list_worker_jobs(worker_id: str):
+    """The signed-in worker's own job history: COMPLETED requests and
+    requests CANCELLED while assigned to them, most recently finished first
+    (db.list_worker_job_history; WORKER_JOB_HISTORY_FIELDS only -- no
+    customer id, name or phone). Another worker's id is the 404 an unknown
+    one gets."""
+    _require_own_worker_id(worker_id)
+    db.init_db()
+    with db.transaction() as conn:
+        _worker_or_404(conn, worker_id)
+        jobs = db.list_worker_job_history(conn, worker_id)
+    return jsonify({"worker_id": worker_id, "count": len(jobs), "jobs": jobs})
 
 
 # Development ----------------------------------------------------------------
@@ -1384,6 +1515,9 @@ _only("/service-requests/<request_id>/accept", ("POST",))
 _only("/service-requests/<request_id>/decline", ("POST",))
 _only("/service-requests/<request_id>/complete", ("POST",))
 _only("/workers/<worker_id>/service-requests", ("GET",))
+_only("/service-requests/<request_id>/assignment", ("GET",))
+_only("/workers/<worker_id>/service-requests/<request_id>/customer", ("GET",))
+_only("/workers/<worker_id>/jobs", ("GET",))
 _only("/dev/demo-workers", ("GET",))
 _only("/auth/signup", ("POST",))
 _only("/auth/login", ("POST",))
