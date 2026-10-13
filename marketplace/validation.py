@@ -34,6 +34,16 @@ URGENCIES = ("flexible", "soon", "urgent")
 DESCRIPTION_MAX_LENGTH = 1000
 NAME_MAX_LENGTH = 100
 BIO_MAX_LENGTH = 1000
+# Marketplace M9 ratings: an integer score on the 1-5 scale and an optional
+# short comment.
+RATING_SCORE_MIN = 1
+RATING_SCORE_MAX = 5
+RATING_COMMENT_MAX_LENGTH = 500
+# What a comment is trimmed of: everything str.strip() removes, plus U+FEFF
+# (the byte-order mark), which JavaScript's trim() also removes. So no
+# stored comment is blank to the frontend either -- a BOM-only comment would
+# otherwise be stored, then refused by every client that reads it.
+RATING_COMMENT_TRIM = "".join(c for c in map(chr, range(0x3001)) if c.isspace()) + "\ufeff"
 # Upper bounds keep values realistic and inside SQLite's 64-bit INTEGER.
 # The farthest pair of zones in config/zones.yaml is ~38 km by the candidate
 # filter's distance (haversine x detour 1.3), so 50 km covers the whole city.
@@ -199,3 +209,23 @@ def validate_service_request(request: dict) -> None:
     require_int("budget", request["budget"], maximum=BUDGET_MAX, nullable=True)
     if request["urgency"] is not None and request["urgency"] not in URGENCIES:
         raise ValidationError(f"urgency must be one of {list(URGENCIES)} or null, got {request['urgency']!r}")
+
+
+def validate_rating_score(score) -> None:
+    """An integer from 1 to 5; booleans are refused (bool is an int)."""
+    require_int("score", score, minimum=RATING_SCORE_MIN, maximum=RATING_SCORE_MAX)
+
+
+def normalize_rating_comment(comment) -> str | None:
+    """The comment as stored: None stays None; a string loses its
+    surrounding whitespace and must then be 1-500 characters. A blank
+    comment is refused rather than stored as None."""
+    if comment is None:
+        return None
+    require_text("comment", comment)
+    normalized = comment.strip(RATING_COMMENT_TRIM)
+    if not normalized:
+        raise ValidationError("comment must be a non-empty string")
+    if len(normalized) > RATING_COMMENT_MAX_LENGTH:
+        raise ValidationError(f"comment must be at most {RATING_COMMENT_MAX_LENGTH} characters")
+    return normalized

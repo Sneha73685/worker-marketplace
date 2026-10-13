@@ -6,6 +6,7 @@ import type { Category, WorkerJob, Zone } from '../lib/types'
 import { jobOutcome, loadJobHistory, SESSION_LOST_TEXT } from './jobHandoff'
 import type { JobHistoryState } from './jobHandoff'
 import { URGENCY_OPTIONS } from './labels'
+import { RatingSummary } from './RatingSummary'
 import type { WorkerActions } from './workerInbox'
 import styles from './Marketplace.module.css'
 
@@ -15,7 +16,9 @@ import styles from './Marketplace.module.css'
  * most recently finished first. Only the job's own fields are shown: the
  * endpoint returns nothing about the customer, and nothing is added from
  * anywhere else. Loaded when the inbox opens; the inbox remounts it (a new
- * key) to reload after a completion or Refresh.
+ * key) to reload after a completion or Refresh. A completed job the
+ * customer rated shows that rating (Marketplace M9) — its score, comment
+ * and time, never who gave it; an unrated one shows nothing about ratings.
  */
 export function WorkerJobHistory({
   actions,
@@ -116,6 +119,7 @@ function PastJob({ job, zones, categories }: { job: WorkerJob; zones: Zone[]; ca
           <dd>{outcome.at ? dateTime(outcome.at) : 'Time not recorded'}</dd>
         </div>
       </dl>
+      {job.status === 'COMPLETED' && job.rating !== null ? <RatingSummary rating={job.rating} title="The customer’s rating" /> : null}
     </article>
   )
 }

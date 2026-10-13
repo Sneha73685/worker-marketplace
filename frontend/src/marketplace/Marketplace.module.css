@@ -821,3 +821,104 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ---- ratings (Marketplace M9) ---- */
+
+.ratingPanel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: var(--border-width) solid var(--color-border);
+}
+
+.scoreGroup {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.scoreOptions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.scoreOption {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 var(--space-3);
+  border: var(--border-width) solid var(--color-border-control);
+  border-radius: var(--radius-pill);
+  background: var(--color-paper);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.scoreOption:hover {
+  border-color: var(--color-ink);
+}
+
+/* The native radio is visually hidden: its checked and focus states show here. */
+.scoreOption:has(input:checked) {
+  border-color: var(--color-ink);
+  background: var(--color-ink);
+  color: var(--color-paper);
+}
+
+.scoreOption:has(input:focus-visible) {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.scoreOption:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.scoreWord {
+  font-weight: 400;
+}
+
+.ratingPrivacy {
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  color: var(--color-ink-soft);
+}
+
+.fieldHint[data-over='true'] {
+  color: var(--color-error);
+}
+
+.ratingSummary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.ratingTitle {
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 600;
+}
+
+.ratingScore {
+  font-weight: 600;
+}
+
+.ratingStars {
+  letter-spacing: 0.08em;
+}
+
+/* Customer text: kept as written (line breaks too), wrapped, never markup. */
+.ratingComment {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  color: var(--color-ink-soft);
+}

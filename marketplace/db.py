@@ -34,8 +34,8 @@ from typing import Iterator
 
 from marketplace import lifecycle
 from marketplace.validation import (  # noqa: F401 -- ValidationError re-exported for callers
-    ValidationError, canonical_login_phone, normalize_login_phone, require_role, validate_customer,
-    validate_service_request, validate_worker,
+    ValidationError, canonical_login_phone, normalize_login_phone, normalize_rating_comment, require_role,
+    validate_customer, validate_rating_score, validate_service_request, validate_worker,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +47,9 @@ EVENTS_SCHEMA_PATH = Path(__file__).resolve().parent / "schema_events.sql"
 # Marketplace M8's additive contact-share consents, applied after both: see
 # "Accepted-job handoff" below.
 HANDOFF_SCHEMA_PATH = Path(__file__).resolve().parent / "schema_handoff.sql"
+# Marketplace M9's additive ratings, applied after all three: see "Ratings"
+# below.
+FEEDBACK_SCHEMA_PATH = Path(__file__).resolve().parent / "schema_feedback.sql"
 
 # Research-owned directories the marketplace database may never live in.
 RESEARCH_DATA_DIRS = (REPO_ROOT / "data", REPO_ROOT / "runs")
@@ -201,13 +204,15 @@ def begin_immediate(conn: sqlite3.Connection) -> None:
 
 def init_db(db_path: str | os.PathLike | None = None) -> Path:
     """Create the schema if it does not exist yet. Safe to call repeatedly.
-    Also adds the Marketplace M6 event ledger (EVENTS_SCHEMA_PATH) and the
-    Marketplace M8 contact-share table (HANDOFF_SCHEMA_PATH) to a database
-    created before them, leaving existing rows untouched."""
+    Also adds the Marketplace M6 event ledger (EVENTS_SCHEMA_PATH), the
+    Marketplace M8 contact-share table (HANDOFF_SCHEMA_PATH) and the
+    Marketplace M9 rating table (FEEDBACK_SCHEMA_PATH) to a database created
+    before them, leaving existing rows untouched."""
     with transaction(db_path) as conn:
         conn.executescript(SCHEMA_PATH.read_text())
         conn.executescript(EVENTS_SCHEMA_PATH.read_text())
         conn.executescript(HANDOFF_SCHEMA_PATH.read_text())
+        conn.executescript(FEEDBACK_SCHEMA_PATH.read_text())
     return resolve_db_path(db_path)
 
 
@@ -1162,6 +1167,99 @@ def list_worker_job_history(conn: sqlite3.Connection, worker_id: str) -> list[di
         (worker_id, lifecycle.COMPLETED, lifecycle.CANCELLED),
     )
     return [dict(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Ratings (Marketplace M9). service_request_rating holds at most one
+# immutable rating per COMPLETED request, by that request's customer, of the
+# worker who completed it. The customer and worker always come from the
+# request row, never from the caller's rating fields. Ratings are product
+# feedback only: the recommender and the outcome report never read them.
+# ---------------------------------------------------------------------------
+
+# What a rating read returns: the rating itself, never the customer or
+# worker ids it is stored with.
+RATING_FIELDS = ("request_id", "score", "comment", "created_at")
+
+
+def _rating(row) -> dict:
+    return {field: row[field] for field in RATING_FIELDS}
+
+
+def submit_rating(conn: sqlite3.Connection, request_id: str, customer_id: str, *, score, comment=None) -> tuple[dict, bool]:
+    """The customer's rating of their own COMPLETED request. Returns
+    (rating, created):
+      - no rating yet: it is stored, with the request's customer_id and
+        requested_worker_id, and `created` is True;
+      - a rating with the same score and (normalized) comment already
+        exists: it is returned unchanged and `created` is False -- a safe
+        retry of a submission whose response was lost;
+      - a different rating exists: Conflict("rating_already_submitted"),
+        nothing changed. A rating is never overwritten.
+    The score must be an integer from 1 to 5 (ValidationError, booleans
+    included); the comment is None or text, stored without its surrounding
+    whitespace, 1-500 characters after that (ValidationError for blank or
+    longer). Then: NotFound("service_request_not_found") alike for a missing
+    request and another customer's; Conflict("request_not_completed") for
+    any status but COMPLETED.
+
+    The caller holds the write lock (transaction(immediate=True)), so the
+    status read, the duplicate check and the insert cannot interleave with
+    another writer."""
+    validate_rating_score(score)
+    comment = normalize_rating_comment(comment)
+    with _savepoint(conn, "submit_rating"):
+        service_request = get_service_request_for_customer(conn, request_id, customer_id)
+        if service_request is None:
+            raise NotFound(f"no service request with id {request_id!r}", "service_request_not_found")
+        if service_request["status"] != lifecycle.COMPLETED:
+            raise Conflict(
+                "request_not_completed",
+                f"only a {lifecycle.COMPLETED} request can be rated; this one is {service_request['status']}",
+            )
+        existing = conn.execute("SELECT * FROM service_request_rating WHERE request_id = ?", (request_id,)).fetchone()
+        if existing is not None:
+            if existing["score"] == score and existing["comment"] == comment:
+                return _rating(existing), False
+            raise Conflict("rating_already_submitted", "this job has already been rated; a rating cannot be changed")
+        rating = {
+            "request_id": request_id, "customer_id": service_request["customer_id"],
+            "worker_id": service_request["requested_worker_id"], "score": score, "comment": comment,
+            "created_at": _now(),
+        }
+        conn.execute(
+            """INSERT INTO service_request_rating (request_id, customer_id, worker_id, score, comment, created_at)
+               VALUES (:request_id, :customer_id, :worker_id, :score, :comment, :created_at)""",
+            rating,
+        )
+        return _rating(rating), True
+
+
+def get_rating_for_customer(conn: sqlite3.Connection, request_id: str, customer_id: str) -> dict | None:
+    """The rating of `customer_id`'s own request, or None -- alike for an
+    unrated request, a missing one and another customer's. A caller that
+    must tell those apart checks ownership first
+    (get_service_request_for_customer)."""
+    row = conn.execute(
+        """SELECT rating.* FROM service_request_rating AS rating
+           JOIN service_request AS sr ON sr.id = rating.request_id
+           WHERE rating.request_id = ? AND sr.customer_id = ?""",
+        (request_id, customer_id),
+    ).fetchone()
+    return _rating(row) if row else None
+
+
+def list_worker_job_ratings(conn: sqlite3.Connection, worker_id: str) -> dict[str, dict]:
+    """The ratings of the COMPLETED jobs this worker completed, keyed by
+    request id, for the worker's job history (list_worker_job_history).
+    No customer-identifying fields."""
+    rows = conn.execute(
+        """SELECT rating.* FROM service_request_rating AS rating
+           JOIN service_request AS sr ON sr.id = rating.request_id
+           WHERE rating.worker_id = ? AND sr.requested_worker_id = rating.worker_id AND sr.status = ?""",
+        (worker_id, lifecycle.COMPLETED),
+    )
+    return {row["request_id"]: _rating(row) for row in rows}
 
 
 # ---------------------------------------------------------------------------

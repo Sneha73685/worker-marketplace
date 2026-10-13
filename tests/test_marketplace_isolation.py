@@ -117,6 +117,7 @@ def test_worker_api_writes_only_the_marketplace_database(tmp_path, monkeypatch, 
         assert tables == {
             "customer", "worker", "worker_skill", "service_request", "service_request_idempotency", "recommendation_set",
             "recommendation", "account", "auth_session", "service_request_event", "assignment_contact_share",
+            "service_request_rating",
         }
         assert conn.execute("SELECT COUNT(*) FROM service_request").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM service_request_event").fetchone()[0] == 0
@@ -313,6 +314,7 @@ def test_marketplace_routes_live_under_their_own_namespace(app):
         "/api/marketplace/service-requests/<request_id>/assignment",
         "/api/marketplace/workers/<worker_id>/service-requests/<request_id>/customer",
         "/api/marketplace/workers/<worker_id>/jobs",
+        "/api/marketplace/service-requests/<request_id>/rating",
         "/api/marketplace/dev/demo-workers",
         "/api/marketplace/auth/signup",
         "/api/marketplace/auth/login",

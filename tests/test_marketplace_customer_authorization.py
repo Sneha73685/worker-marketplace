@@ -172,7 +172,7 @@ def _send(client, method, path, kwargs):
 
 
 def _customer_routes(customer_id, request_id, key, worker_id):
-    """All eleven customer-owned endpoints, as (endpoint, method, path, kwargs)."""
+    """All thirteen customer-owned endpoints, as (endpoint, method, path, kwargs)."""
     request = f"{REQUESTS}/{request_id}"
     return [
         ("get_customer", "GET", f"{CUSTOMERS}/{customer_id}", {}),
@@ -189,11 +189,13 @@ def _customer_routes(customer_id, request_id, key, worker_id):
         ("get_recommendations", "GET", f"{request}/recommendations", {}),
         ("request_worker", "POST", f"{request}/request-worker", {"json": {"worker_id": worker_id}}),
         ("get_service_request_assignment", "GET", f"{request}/assignment", {}),
+        ("create_service_request_rating", "POST", f"{request}/rating", {"json": {"score": 5}}),
+        ("get_service_request_rating", "GET", f"{request}/rating", {}),
     ]
 
 
 def _resource_routes(customer_id, request_id, key, worker_id):
-    """The ten that READ or act on an existing resource (not the create)."""
+    """The twelve that READ or act on an existing resource (not the create)."""
     return [route for route in _customer_routes(customer_id, request_id, key, worker_id) if route[0] != "create_service_request"]
 
 
@@ -212,9 +214,9 @@ def _assert_identical_404(foreign, unknown, foreign_id, unknown_id):
 # Coverage: the list above is exactly the protected set
 # ---------------------------------------------------------------------------
 
-def test_the_eleven_customer_routes_are_exactly_the_protected_endpoints(app):
+def test_the_thirteen_customer_routes_are_exactly_the_protected_endpoints(app):
     covered = {f"marketplace.{name}" for name, *_ in _customer_routes("c", "r", "k", "w")}
-    assert len(covered) == 11
+    assert len(covered) == 13
     assert covered == routes.CUSTOMER_ENDPOINTS
     assert covered <= set(app.view_functions)
 
@@ -636,7 +638,7 @@ def test_a_failing_ownership_query_is_500_never_404(a, worker, monkeypatch, db_p
         response = _send(a_client, method, path, kwargs)
         assert (response.status_code, response.get_json()) == (500, INTERNAL_ERROR), name
         checked += 1
-    assert checked == (1 if failing.endswith("key_for_customer") else 8)
+    assert checked == (1 if failing.endswith("key_for_customer") else 10)
     monkeypatch.undo()
     assert _snapshot(db_path) == before
 

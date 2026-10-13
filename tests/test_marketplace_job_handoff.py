@@ -242,6 +242,7 @@ def test_init_db_upgrades_an_m7_database_without_touching_or_backfilling(tmp_pat
 
     after = _state(path)
     assert after.pop("assignment_contact_share") == []  # nothing backfilled
+    assert after.pop("service_request_rating") == []  # Marketplace M9's table, also empty
     assert after == before
     with db.transaction(path) as conn:
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

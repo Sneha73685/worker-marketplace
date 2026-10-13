@@ -25,6 +25,7 @@ const ASSIGNMENT = { request_id: 'req-1', status: 'ACCEPTED', worker: PUBLIC_WOR
 const JOB = {
   id: 'req-9', description: 'Fan sparks', category_id: 'electrical', zone_id: 'koramangala', budget: null, urgency: null,
   status: 'COMPLETED', created_at: 't0', requested_at: 't1', accepted_at: 't2', completed_at: 't3', cancelled_at: null,
+  rating: null,
 }
 
 function stubFetch(status: number, body: unknown) {
@@ -168,7 +169,7 @@ describe('getWorkerJobHistory', () => {
     expect(history.jobs.map((job) => [job.id, job.status])).toEqual([['req-8', 'CANCELLED'], ['req-9', 'COMPLETED']])
     expect(history.jobs[1]).toEqual({
       id: 'req-9', description: 'Fan sparks', categoryId: 'electrical', zoneId: 'koramangala', budget: null, urgency: null,
-      status: 'COMPLETED', createdAt: 't0', requestedAt: 't1', acceptedAt: 't2', completedAt: 't3', cancelledAt: null,
+      status: 'COMPLETED', createdAt: 't0', requestedAt: 't1', acceptedAt: 't2', completedAt: 't3', cancelledAt: null, rating: null,
     })
   })
 

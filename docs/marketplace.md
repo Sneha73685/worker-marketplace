@@ -14,9 +14,13 @@ sits **alongside** the research system (`simulator/`, `features/`,
   `/api/marketplace/health` calls before touching the database.
 - Schema: `marketplace/schema.sql` — `customer`, `worker`, `worker_skill`,
   `service_request`, `service_request_idempotency`, `recommendation_set`,
-  `recommendation`, `account`, `auth_session` — plus Marketplace M6's
-  additive `marketplace/schema_events.sql` (`service_request_event`, see
-  "Lifecycle events"). IDs are UUID strings, never simulator IDs such as
+  `recommendation`, `account`, `auth_session` — plus three additive
+  files applied after it, none of which changes an earlier one: Marketplace
+  M6's `marketplace/schema_events.sql` (`service_request_event`, see
+  "Lifecycle events"), Marketplace M8's `marketplace/schema_handoff.sql`
+  (`assignment_contact_share`, see "Accepted-job handoff API") and
+  Marketplace M9's `marketplace/schema_feedback.sql`
+  (`service_request_rating`, see "Ratings and feedback"). IDs are UUID strings, never simulator IDs such as
   `worker_000017` or `task_*`. Every statement is `CREATE … IF NOT EXISTS`,
   so `init_db()` also upgrades an existing database by adding any table it
   lacks (existing rows are untouched).
@@ -60,12 +64,13 @@ simulator, whose worlds remain Parquet under `data/`.
 Customers and workers can create accounts and sign in (see "Authentication"
 below).
 
-**Customer-owned endpoints are authorized (M3).** The eleven endpoints that
+**Customer-owned endpoints are authorized (M3).** The thirteen endpoints that
 read or change a customer's own records — the customer's profile and
 request list, request creation and the idempotency-key lookup, reading,
 editing and cancelling a request, generating and reading its
-recommendations, requesting a worker, and (Marketplace M8) reading its
-assignment — need a signed-in **customer**
+recommendations, requesting a worker, (Marketplace M8) reading its
+assignment, and (Marketplace M9) rating it and reading its rating — need a
+signed-in **customer**
 account (401 `not_authenticated` without one, 403 `wrong_role` for a
 worker account). They act only for that account's own customer profile,
 taken from the session; a customer ID in a URL or body is never proof of
@@ -360,7 +365,7 @@ exist.
 | GET | `/api/marketplace/workers/<id>/service-requests` | the signed-in worker's **own** inbox (REQUESTED and ACCEPTED requests addressed to them), else 404 `worker_not_found` |
 | POST | `/api/marketplace/service-requests/<id>/accept`, `…/decline`, `…/complete` | the assigned worker's actions; body `{"worker_id": <own id>}` (else 403 `worker_mismatch`) — accept also takes `"share_contact": true\|false` and, with true, `"contact_phone"` (M8, see "Accepted-job handoff API"); not assigned to the signed-in worker → 404 `service_request_not_found`; wrong state → 409 `invalid_request_state` |
 | GET | `/api/marketplace/workers/<id>/service-requests/<request_id>/customer` | M8: the customer's name for the signed-in worker's **own** accepted, consented job (see "Accepted-job handoff API") |
-| GET | `/api/marketplace/workers/<id>/jobs` | M8: the signed-in worker's **own** job history (see "Accepted-job handoff API") |
+| GET | `/api/marketplace/workers/<id>/jobs` | M8: the signed-in worker's **own** job history (see "Accepted-job handoff API"); M9: each job carries its customer's `rating` (see "Ratings and feedback") |
 
 See "Worker authorization" for the rules. A real worker's profile is
 created by signup; a profile `phone` change does not change the login
@@ -386,7 +391,7 @@ All marketplace endpoints return `{"error", "message"}`:
 | 403 | `wrong_role`, `customer_mismatch`, `worker_mismatch`, `cross_origin_request`; app-wide `loopback_only` |
 | 404 | `worker_not_found`, `customer_not_found`, `service_request_not_found`, `recommendation_not_found`, `idempotency_key_not_found`, `not_found` (a disabled development route) |
 | 405 | `method_not_allowed`, with an `Allow` header |
-| 409 | `request_not_open` (edit, recommend or request a worker for a non-OPEN request), `request_not_cancellable` (cancel a COMPLETED or CANCELLED request), `invalid_transition`, `invalid_request_state` (a worker action in the wrong state), `contact_share_required`, `contact_share_unavailable`, `contact_phone_changed` (accept, M8), `customer_details_unavailable` (M8), `worker_not_available`, `worker_not_eligible`, `worker_not_requestable`, `too_many_open_requests`, `idempotency_key_reused`, `phone_already_registered` |
+| 409 | `request_not_open` (edit, recommend or request a worker for a non-OPEN request), `request_not_cancellable` (cancel a COMPLETED or CANCELLED request), `invalid_transition`, `invalid_request_state` (a worker action in the wrong state), `contact_share_required`, `contact_share_unavailable`, `contact_phone_changed` (accept, M8), `customer_details_unavailable` (M8), `request_not_completed`, `rating_already_submitted` (rating, M9), `worker_not_available`, `worker_not_eligible`, `worker_not_requestable`, `too_many_open_requests`, `idempotency_key_reused`, `phone_already_registered` |
 | 413 | `request_too_large` |
 | 415 | `unsupported_media_type` (below) |
 | 429 | `too_many_attempts`, `daily_request_limit`, `recommendation_cooldown`, `daily_recommendation_limit`, `daily_worker_request_limit`, `worker_request_cooldown` — each with `Retry-After` (seconds) |
@@ -466,6 +471,8 @@ deliberately no endpoint that lists every customer's requests.
 | PATCH | `/api/marketplace/service-requests/<id>` | edit an own OPEN request |
 | POST | `/api/marketplace/service-requests/<id>/cancel` | OPEN, REQUESTED or ACCEPTED → CANCELLED (no body, or `{}`) |
 | GET | `/api/marketplace/service-requests/<id>/assignment` | M8: the request's assigned worker, and their contact phone once an accepted job's worker consented (see "Accepted-job handoff API") |
+| POST | `/api/marketplace/service-requests/<id>/rating` | M9: rate an own COMPLETED request, once (see "Ratings and feedback") |
+| GET | `/api/marketplace/service-requests/<id>/rating` | M9: an own request's rating, and whether it can be rated now (see "Ratings and feedback") |
 
 Every endpoint here needs a signed-in customer; another customer's request
 is 404 `service_request_not_found`, exactly like a missing one (see
@@ -589,6 +596,149 @@ to this worker, most recently finished first. Each job has exactly `id`,
 `cancelled_at` — no customer id, name or phone (the free-text description
 is shown as the customer wrote it). A decline unassigns the worker, so a
 declined request never appears; nor does another worker's.
+
+## Ratings and feedback (Marketplace M9)
+
+A customer may rate each of their own COMPLETED requests **once**: a score
+from 1 to 5 and an optional comment. The rating is about the worker who
+completed the job, and is shown to that customer and that worker only — in
+the customer's request history and the worker's job history. No worker
+card, average or ranking reads it. The worker's **complete** stays
+authoritative: there is no customer confirmation step, no dispute and no
+reopening, and M9 adds no request status and no event type.
+
+**Storage.** `service_request_rating` (`marketplace/schema_feedback.sql`,
+additive like the M6 and M8 files): one row per request (`request_id` is
+the primary key) with `customer_id`, `worker_id`, `score`, `comment` and
+`created_at`. Only `db.submit_rating` writes it, and it takes the customer
+and worker from the request row — never from the request body. The
+database enforces the rest:
+- an insert is refused unless the request is COMPLETED and the row's
+  `customer_id` and `worker_id` are the request's own `customer_id` and
+  `requested_worker_id`;
+- updates and deletes are refused: a rating is **immutable**;
+- `score` is stored with no declared column type, so its
+  `typeof(score) = 'integer'` check really refuses `'4'` and `4.0` (an
+  INTEGER column would convert them first), and must be 1–5;
+- `comment` is NULL or 1–500 characters, not all ASCII whitespace (the
+  application's own rule, below, is stricter).
+
+**Score and comment.**
+- `score`: a JSON integer from 1 to 5. `true`/`false`, `4.0`, `1e0`,
+  `"4"`, `null` and anything out of range are 400 `invalid_field`.
+- `comment`: optional — omitted or `null` means no comment. A string is
+  trimmed of surrounding whitespace — everything Python's `str.strip()`
+  removes, plus U+FEFF (the byte-order mark), which JavaScript's `trim()`
+  also removes, so no stored comment is ever blank to the frontend — and
+  must then be 1–500 characters (Unicode code points). An empty or
+  whitespace-only string is 400 `invalid_field`, never stored as "no
+  comment". A byte-order mark inside the text is kept.
+
+**`POST /service-requests/<id>/rating`** (signed-in customer) with
+`{"score": 1-5, "comment"?: string | null}`. Any other field is 400
+`unknown_field`; `request_id`, `customer_id`, `worker_id`, `created_at` and
+`status` are 400 `read_only_field`; no `score` is 400 `missing_fields`. The
+body is checked **before** the request is looked up, so a malformed body is
+the same 400 whoever's request it names. Then, in one `BEGIN IMMEDIATE`
+transaction:
+- another customer's request, or a missing one: 404
+  `service_request_not_found`, alike;
+- any status but COMPLETED: 409 `request_not_completed`;
+- no rating yet: stored → **201**, with a `Location` header;
+- the **same** rating already stored (same score and same normalized
+  comment): **200** with the original rating and its original
+  `created_at` — a safe resend after a lost response;
+- a **different** rating already stored: 409 `rating_already_submitted`,
+  nothing changed. A rating is never overwritten.
+The response is the GET's (below). The server never retries; the comment
+is never logged and never appears in an error message.
+
+**`GET /service-requests/<id>/rating`** (signed-in customer; the same 404
+rule):
+
+    {"request_id", "status",
+     "rating": {"score", "comment", "created_at"} | null,
+     "can_rate": true | false}
+
+`can_rate` is true only for a COMPLETED request with no rating. One read
+snapshot; nothing is written. Both endpoints answer `Cache-Control:
+no-store`, and neither ever names the customer or the worker.
+
+**In the worker's job history.** `GET /workers/<id>/jobs` gives every job
+one more field, `rating`: `{"score", "comment", "created_at"}` on a rated
+COMPLETED job, `null` otherwise — on an unrated job, and always on a
+CANCELLED one. It is read in the same snapshot as the jobs, only for the
+signed-in worker's own completed jobs, and never says who gave it. Every
+other job field is unchanged.
+
+**What ratings don't touch.** The lifecycle, the M6 ledger and outcome
+report, and M8's contact disclosure (a completed job discloses nothing,
+rated or not) are unchanged. Recommendations ignore ratings: the
+recommender still passes `empty_history()`, so the frozen history features
+(`smoothed_reputation`, `completion_rate`, `contact_booking_conversion`)
+keep their cold-start priors; tests pin identical rankings and feature
+frames with ratings present. Using marketplace ratings in ranking would be
+a separate, explicitly scoped research decision.
+
+**In the frontend.**
+- **Your requests** (customer): each COMPLETED request reads its rating.
+  A stored rating is shown, with "Ratings can't be changed once they're
+  sent"; while the request can be rated, a form: a radio group of five
+  scores (keyboard-operable, the chosen one highlighted), an optional
+  comment with a live count of its characters (counted as the backend
+  counts them), and a visible warning that the rating and comment are
+  shown to the worker and must not include phone numbers, addresses or
+  other personal details. The form checks the backend's own rules before
+  sending. Other statuses show no form.
+- **Sending** is one POST per press: the form is locked while it is in
+  flight, and a second press can't start another. A stored rating then
+  replaces the form; there is no edit or delete.
+- **Past jobs** (worker): a rated completed job shows its score and comment
+  — as text, never markup; an unrated job shows nothing about ratings.
+- **Recovering an unknown outcome.** A POST can be stored even when its
+  answer never arrives, so it is **never resent automatically**. Definite
+  answers are shown as such: 400 and 403 (including `cross_origin_request`)
+  keep the form and the draft; 404 and 409 `request_not_completed` explain
+  that the job can't be rated; 409 `rating_already_submitted` reads the
+  stored rating back and shows it. A lost session (401, 403 `wrong_role`)
+  keeps the draft and re-checks the sign-in — nothing was written. Only no
+  answer, a 5xx, or a 2xx that can't be read is **unknown**, and is
+  followed by one GET:
+  - a rating is found: it is shown (with a note if it isn't the one sent);
+  - the GET confirms there is none: **Send the same rating again** — an
+    explicit button that sends exactly the same score and normalized
+    comment (a resend the backend had stored after all is a 200);
+  - the GET fails too: the rating stays on screen as unconfirmed, with
+    **Check again**, which only reads — it never sends.
+- The client refuses a rating response with any other field, a score
+  outside 1–5, a blank comment, or a rating on a request that isn't
+  COMPLETED, rather than show it.
+
+**Limitations.**
+- Comments are customer-written free text, shown to the worker exactly as
+  written; nothing moderates them, and the warning is advice — a customer
+  can still type personal details.
+- Ratings are immutable: no edit, no delete, and no operator tool.
+- A draft, or a rating whose outcome is unconfirmed, lives only in the open
+  page: a reload, reloading the list after an error, or losing the session
+  drops it. Nothing is resent; on return the page's GET shows whether the
+  rating was stored.
+- Your requests makes one rating GET per completed request.
+- Requests completed before Marketplace M6 can be rated too (the request
+  row names their customer and worker).
+- No public ratings, averages, worker replies, disputes or rating
+  deadlines.
+
+**Verification.** Automated only: `tests/test_marketplace_ratings.py`,
+`tests/test_marketplace_ratings_api.py`,
+`tests/test_marketplace_worker_job_ratings_api.py`, and the frontend's
+`src/marketplace/ratings.test.ts` and `src/lib/api/marketplaceRatings.test.ts`.
+**Not yet manually verified in a browser:**
+1. a customer rating a completed request;
+2. a customer revisiting a saved rating;
+3. a worker viewing a rated completed job;
+4. a network interruption or lost POST response, confirming that no
+   duplicate POST is sent automatically.
 
 ## Idempotent creation
 
@@ -879,6 +1029,8 @@ the local database.
   around it.
 - **Refreshing.** The list is loaded when the page opens and when
   **Refresh** is pressed; it does not refresh itself.
+- **Rating** (Marketplace M9). A COMPLETED request shows its rating, or the
+  form to give it; see "Ratings and feedback".
 
 ### Your profile (worker)
 
@@ -1006,7 +1158,8 @@ OPEN | REQUESTED | ACCEPTED → CANCELLED
 ```
 
 The hire lives on `service_request` itself (`requested_worker_id` and the
-timestamps) until payments or ratings need a separate record. The
+timestamps) until payments need a separate record (ratings have their own
+since Marketplace M9). The
 customer's cancel offers OPEN, REQUESTED and ACCEPTED → CANCELLED (M5); the
 lifecycle itself is unchanged. Since Marketplace M6 every creation and
 transition also appends one event to the request's history, in the same
@@ -1173,8 +1326,8 @@ only `marketplace.db` — never `data/`, `runs/`, interactions or exposure
 with marketplace-derived statistics as real requests, hires and ratings
 accumulate; logged recommendation sets, and since Marketplace M6 the
 lifecycle events that link them to hires and outcomes (below), are the
-record such evaluation and training will need. Nothing reads that record
-back into ranking yet.
+record such evaluation and training will need. Nothing reads that record —
+or Marketplace M9's ratings — back into ranking yet.
 
 ## Lifecycle events (Marketplace M6)
 
@@ -1707,6 +1860,15 @@ records and endpoints above, not on simulated research tasks:
   before the Marketplace M6 ledger are accepted without contact sharing.
   The frontend recovers from ambiguous acceptance outcomes (see
   "Accepted-job handoff API (Marketplace M8)").
+- Marketplace M9: ratings and feedback. A customer rates each own
+  COMPLETED request once — an integer score from 1 to 5 and an optional
+  comment of up to 500 characters — in an immutable record
+  (`marketplace/schema_feedback.sql`, additive). An identical resend is
+  200 with the stored rating, a different one 409; the worker sees it in
+  their job history. Ratings change no lifecycle, event, outcome report,
+  contact disclosure or recommendation. The customer page reads an unknown
+  outcome back and never resends by itself (see "Ratings and feedback").
+  Its four browser flows are not yet manually verified.
 
 **Not built / accepted limitations.**
 - **Account-less and disabled workers** stay in the recommendation pool
@@ -1719,7 +1881,8 @@ records and endpoints above, not on simulated research tasks:
   M8 the customer's name for an accepted, consented job — never the
   customer's phone.
 - Password change and recovery, account deletion and data export.
-- Payments and ratings.
+- Payments; public ratings, rating averages, worker replies and disputes
+  (Marketplace M9's ratings are private to the customer and worker).
 - Marketplace-derived ranking statistics: the ranker still uses synthetic
   price medians and empty-history priors (see "Recommendations"); the
   Marketplace M6 ledger is not read back into ranking.

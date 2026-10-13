@@ -169,6 +169,36 @@ export interface WorkerJob {
   acceptedAt: string | null
   completedAt: string | null
   cancelledAt: string | null
+  /** The customer's rating (Marketplace M9); only ever on a COMPLETED job. */
+  rating: JobRating | null
+}
+
+/** A customer's rating of a completed job (Marketplace M9), as both the
+ * customer who gave it and the worker it is about see it: never who gave
+ * it. `comment` is the customer's own text, already trimmed by the
+ * marketplace — untrusted, shown only as text. */
+export interface JobRating {
+  /** An integer from 1 to 5. */
+  score: number
+  comment: string | null
+  createdAt: string
+}
+
+/** What a customer sends to rate a completed job: a 1–5 integer score and
+ * an optional comment, trimmed (never blank). */
+export interface RatingSubmission {
+  score: number
+  comment: string | null
+}
+
+/** A customer's own request's rating
+ * (GET/POST /api/marketplace/service-requests/<id>/rating). `canRate` is
+ * true only for a COMPLETED request with no rating yet. */
+export interface ServiceRequestRating {
+  requestId: string
+  status: ServiceRequestStatus
+  rating: JobRating | null
+  canRate: boolean
 }
 
 /** A worker's job history (GET /api/marketplace/workers/<id>/jobs):

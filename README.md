@@ -307,9 +307,11 @@ signed-in customer creates a service request, gets recommended workers
 the B1 heuristic), requests one and can cancel. The requested worker
 accepts or declines in the Worker Inbox, then completes the job. Customers
 see their own request history; workers edit their own profile and set
-their availability (Marketplace M7). Cards show
-public profile facts only — no scores, no ratings (the marketplace has
-none yet), no model explanations. There are no payments. Since Marketplace
+their availability (Marketplace M7). Customers rate their completed jobs
+once (a 1–5 score and an optional comment), and only the rated worker sees
+that rating, in their past jobs (Marketplace M9); ratings never affect
+ranking. Cards show public profile facts only — no scores, no ratings, no
+model explanations. There are no payments. Since Marketplace
 M6 every request's lifecycle is kept in an append-only event ledger, and
 `python -m marketplace.outcomes --db-path …` prints a read-only,
 descriptive outcome report by model version. It must stay on loopback.
@@ -341,16 +343,16 @@ the legacy-URL redirects.
 
 ## Testing
 
-Validated state as of Marketplace M8 (commit `f28eb02`, pushed to
-`origin/main`):
+Validated state as of Marketplace M9 (run on the M9 working tree before
+its commit, on top of `3779377`):
 
-- **3852 Python tests passing** (`pytest tests -q`, 98 test files under
+- **4058 Python tests passing** (`pytest tests -q`, 101 test files under
   `tests/`).
-- **Marketplace and leakage tests: 1780 passing**
+- **Marketplace and leakage tests: 1986 passing**
   (`pytest tests/test_marketplace_*.py tests/test_no_leakage_imports.py`);
   the leakage suite (`tests/test_no_leakage_imports.py`, 9 tests) mechanically
   enforces the architecture boundaries above.
-- **Frontend unit tests passing**: 694 Vitest tests in 18 files
+- **Frontend unit tests passing**: 786 Vitest tests in 20 files
   (`npx vitest run`).
 - **Frontend TypeScript and Vite production build passing**
   (`npm run build`, which runs `tsc -b`); the existing large-chunk warning
@@ -359,6 +361,12 @@ Validated state as of Marketplace M8 (commit `f28eb02`, pushed to
   `react(only-export-components)` fast-refresh warning in
   `src/app/theme.tsx:80`, which exports both the `ThemeProvider` component
   and its `useTheme` hook.
+- **Marketplace M9 browser checks: none performed yet.** Covered only by
+  the automated tests above, and **not yet verified in a browser**: a
+  customer rating a completed request; a customer revisiting a saved
+  rating; a worker viewing a rated completed job; and a network
+  interruption or lost rating response, confirming no duplicate POST is
+  sent automatically.
 - **Marketplace M8 browser check, by hand** — verified: the consent panel
   shows the worker's current profile phone, and dismissing it leaves the
   request pending without sending an accept request. **Not yet verified in
@@ -370,7 +378,7 @@ Validated state as of Marketplace M8 (commit `f28eb02`, pushed to
   fixture).
 - **Live backend smoke test** — `demo/app.py` serving real responses on
   every endpoint above to the frontend's live stages; last run for the
-  research-console release, not repeated for Marketplace M6–M8.
+  research-console release, not repeated for Marketplace M6–M9.
 
 These are the counts as of this release; treat them as the validation
 snapshot at release time, not a hard-coded invariant — they will change as

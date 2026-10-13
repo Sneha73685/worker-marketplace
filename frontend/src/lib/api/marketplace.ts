@@ -5,12 +5,15 @@ import type {
   ContactUnavailableReason,
   CustomerServiceRequests,
   CustomerSessionProfile,
+  JobRating,
   MarketplaceAccount,
   MarketplaceRecommendations,
   MarketplaceServiceRequest,
   NewServiceRequest,
   PublicWorkerProfile,
+  RatingSubmission,
   ServiceRequestAssignment,
+  ServiceRequestRating,
   WorkerInbox,
   ServiceRequestStatus,
   ServiceRequestUrgency,
@@ -156,9 +159,13 @@ const CONTACT_UNAVAILABLE: readonly ContactUnavailableReason[] = ['no_worker_ass
 const ACCEPTED_JOB_CUSTOMER_KEYS = ['customer_name', 'request_id']
 const WORKER_JOBS_KEYS = ['count', 'jobs', 'worker_id']
 const WORKER_JOB_KEYS = [
-  'accepted_at', 'budget', 'cancelled_at', 'category_id', 'completed_at', 'created_at', 'description', 'id', 'requested_at',
-  'status', 'urgency', 'zone_id',
+  'accepted_at', 'budget', 'cancelled_at', 'category_id', 'completed_at', 'created_at', 'description', 'id', 'rating',
+  'requested_at', 'status', 'urgency', 'zone_id',
 ]
+// Marketplace M9 (marketplace/routes.py), sorted. A rating never names who
+// gave it: no customer ID, name or phone can slip in.
+const RATING_KEYS = ['comment', 'created_at', 'score']
+const REQUEST_RATING_KEYS = ['can_rate', 'rating', 'request_id', 'status']
 const FINISHED: readonly WorkerJob['status'][] = ['COMPLETED', 'CANCELLED']
 
 function mapper(route: string) {
@@ -330,9 +337,37 @@ function mapper(route: string) {
     return { requestId: str(r, 'request_id', 'response'), customerName: str(r, 'customer_name', 'response') }
   }
 
+  /** A rating, or null: an integer score from 1 to 5, a comment that is
+   * null or non-blank text, and its time. */
+  const jobRating = (raw: unknown, path: string): JobRating | null => {
+    if (raw === null) return null
+    const r = obj(raw, path)
+    exactly(r, RATING_KEYS, path)
+    const score = int(r, 'score', path)
+    if (!Number.isInteger(score) || score < 1 || score > 5) fail(`${path}.score`, 'an integer from 1 to 5')
+    const comment = optStr(r, 'comment', path)
+    if (comment !== null && comment.trim() === '') fail(`${path}.comment`, 'null or non-blank text')
+    return { score, comment, createdAt: str(r, 'created_at', path) }
+  }
+
+  const requestRating = (raw: unknown): ServiceRequestRating => {
+    const r = obj(raw, 'response')
+    exactly(r, REQUEST_RATING_KEYS, 'response')
+    const status = oneOf(STATUSES, r, 'status', 'response')
+    const rating = jobRating(r.rating, 'rating')
+    const canRate = read.bool(r, 'can_rate', 'response')
+    // Only a COMPLETED request is rated, or can be; it can be only while unrated.
+    if (rating !== null && status !== 'COMPLETED') fail('response.rating', 'null unless the request is COMPLETED')
+    if (canRate !== (status === 'COMPLETED' && rating === null)) fail('response.can_rate', 'true exactly for an unrated COMPLETED request')
+    return { requestId: str(r, 'request_id', 'response'), status, rating, canRate }
+  }
+
   const workerJob = (raw: unknown, path: string): WorkerJob => {
     const r = obj(raw, path)
     exactly(r, WORKER_JOB_KEYS, path)
+    const status = oneOf(FINISHED, r, 'status', path)
+    const rating = jobRating(r.rating, `${path}.rating`)
+    if (rating !== null && status !== 'COMPLETED') fail(`${path}.rating`, 'null unless the job is COMPLETED')
     return {
       id: str(r, 'id', path),
       description: str(r, 'description', path),
@@ -340,12 +375,13 @@ function mapper(route: string) {
       zoneId: str(r, 'zone_id', path),
       budget: opt(r, 'budget', path),
       urgency: r.urgency === null ? null : oneOf(URGENCIES, r, 'urgency', path),
-      status: oneOf(FINISHED, r, 'status', path),
+      status,
       createdAt: str(r, 'created_at', path),
       requestedAt: optStr(r, 'requested_at', path),
       acceptedAt: optStr(r, 'accepted_at', path),
       completedAt: optStr(r, 'completed_at', path),
       cancelledAt: optStr(r, 'cancelled_at', path),
+      rating,
     }
   }
 
@@ -360,7 +396,7 @@ function mapper(route: string) {
 
   return {
     serviceRequest, recommendations, inbox, demoWorkers, signedIn, signedOut, workerProfile, customerRequests, assignment,
-    acceptedJobCustomer, workerJobs,
+    acceptedJobCustomer, workerJobs, requestRating,
   }
 }
 
@@ -722,4 +758,52 @@ export async function getWorkerJobHistory(workerId: string, signal?: AbortSignal
     if (history.workerId !== workerId) shapeReader(route).fail('response.worker_id', 'the worker that was asked for')
     return history
   })
+}
+
+// ---------------------------------------------------------------------------
+// Ratings (Marketplace M9)
+// ---------------------------------------------------------------------------
+
+/** The 409 codes of a rating the request's state or an earlier rating refuses. */
+export const REQUEST_NOT_COMPLETED = 'request_not_completed'
+export const RATING_ALREADY_SUBMITTED = 'rating_already_submitted'
+
+function requestRatingFor(route: string, raw: unknown, requestId: string): ServiceRequestRating {
+  const rating = mapper(route).requestRating(raw)
+  if (rating.requestId !== requestId) shapeReader(route).fail('response.request_id', 'the request that was asked for')
+  return rating
+}
+
+/** GET /api/marketplace/service-requests/<id>/rating — the signed-in
+ * customer's own request's rating (null if none yet) and whether it can be
+ * rated now. Another customer's request is 404 `service_request_not_found`.
+ * A response about another request, with fields beyond the documented
+ * ones, or inconsistent with its status, is refused. */
+export async function getServiceRequestRating(requestId: string, signal?: AbortSignal): Promise<ServiceRequestRating> {
+  const raw = await call('GET', `/service-requests/${encodeURIComponent(requestId)}/rating`, undefined, signal)
+  return mapped(() => requestRatingFor('GET /api/marketplace/service-requests/<id>/rating', raw, requestId))
+}
+
+/** POST /api/marketplace/service-requests/<id>/rating — rate the signed-in
+ * customer's own COMPLETED request, once. `created` is true for a new
+ * rating (201) and false when the same rating was already stored (200: a
+ * resend after a lost response). A different second rating is 409
+ * `rating_already_submitted`; a request that isn't COMPLETED is 409
+ * `request_not_completed`. The comment is sent only when there is one.
+ *
+ * Never retried here. A 2xx whose body cannot be read or mapped throws a
+ * MarketplaceApiError carrying that 2xx `status`: the rating was stored,
+ * so read it back with getServiceRequestRating. */
+export async function submitServiceRequestRating(
+  requestId: string,
+  submission: RatingSubmission,
+  signal?: AbortSignal,
+): Promise<{ rating: ServiceRequestRating; created: boolean }> {
+  const body = submission.comment === null ? { score: submission.score } : { score: submission.score, comment: submission.comment }
+  const { status, parsed } = await send('POST', `/service-requests/${encodeURIComponent(requestId)}/rating`, body, signal)
+  try {
+    return { rating: requestRatingFor('POST /api/marketplace/service-requests/<id>/rating', parsed, requestId), created: status === 201 }
+  } catch (error) {
+    throw new MarketplaceApiError(error instanceof Error ? error.message : 'The marketplace returned an unexpected response.', status, null)
+  }
 }

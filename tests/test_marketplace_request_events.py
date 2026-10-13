@@ -874,7 +874,8 @@ def _rows(path):
     conn = sqlite3.connect(path)
     tables = [row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table'"
-        " AND name NOT IN ('service_request_event', 'assignment_contact_share') ORDER BY name",
+        " AND name NOT IN ('service_request_event', 'assignment_contact_share', 'service_request_rating')"
+        " ORDER BY name",
     )]
     rows = {table: sorted(conn.execute(f"SELECT * FROM {table}").fetchall()) for table in tables}
     conn.close()

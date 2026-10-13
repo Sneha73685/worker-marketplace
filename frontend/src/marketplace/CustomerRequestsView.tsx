@@ -8,6 +8,7 @@ import type { Category, MarketplaceServiceRequest, Zone } from '../lib/types'
 import { useReference } from '../stages/shared/useReference'
 import { readAccountRecovery, recoveryOwner } from './accountRecovery'
 import type { CustomerAccount } from './accountRecovery'
+import { CustomerRating } from './CustomerRating'
 import { bindCustomerHistory, loadHistory, OPEN_BLOCK_MESSAGE, openBlock, openFromHistory, requestTimeline, STATUS_DETAIL } from './customerHistory'
 import type { OpenBlock } from './customerHistory'
 import { STATUS_LABEL, URGENCY_OPTIONS } from './labels'
@@ -33,6 +34,10 @@ type HistoryState =
  * the customer ID sent is always the session's, and the page is keyed by
  * account, so nothing carries over to another account. A session lost
  * mid-page (sessionLost) clears the list and re-checks the session.
+ *
+ * A COMPLETED request also shows its rating (Marketplace M9): the stored
+ * one, or the form to give it (CustomerRating). Rating is the one thing
+ * done here; it never changes the request.
  */
 export function CustomerRequestsView({ account }: { account: CustomerAccount }) {
   const { zones, categories } = useReference()
@@ -144,6 +149,7 @@ export function CustomerRequestsView({ account }: { account: CustomerAccount }) 
             openError={openError}
             onOpen={open}
             onRetry={() => void load(false)}
+            session={session}
           />
 
           {state.status === 'ready' ? (
@@ -168,6 +174,7 @@ function HistoryBody({
   openError,
   onOpen,
   onRetry,
+  session,
 }: {
   state: HistoryState
   zones: Zone[]
@@ -176,6 +183,7 @@ function HistoryBody({
   openError: { requestId: string; message: string } | null
   onOpen: (request: MarketplaceServiceRequest) => void
   onRetry: () => void
+  session: { verify(): boolean }
 }) {
   if (state.status === 'loading') return <LoadingState label="Loading your requests…" minHeight={160} />
   if (state.status === 'session-lost') {
@@ -207,6 +215,7 @@ function HistoryBody({
             canOpen={canOpen}
             error={openError?.requestId === request.id ? openError.message : null}
             onOpen={onOpen}
+            session={session}
           />
         </li>
       ))}
@@ -221,6 +230,7 @@ function HistoryItem({
   canOpen,
   error,
   onOpen,
+  session,
 }: {
   request: MarketplaceServiceRequest
   zones: Zone[]
@@ -228,6 +238,7 @@ function HistoryItem({
   canOpen: boolean
   error: string | null
   onOpen: (request: MarketplaceServiceRequest) => void
+  session: { verify(): boolean }
 }) {
   const headingId = useId()
   const urgency = URGENCY_OPTIONS.find((o) => o.value === request.urgency)?.label
@@ -260,6 +271,7 @@ function HistoryItem({
           </div>
         ))}
       </dl>
+      {request.status === 'COMPLETED' ? <CustomerRating requestId={request.id} session={session} /> : null}
       <footer className={styles.cardFoot}>
         <div className={styles.actions}>
           <button type="button" className={styles.secondaryButton} onClick={() => onOpen(request)} disabled={!canOpen} aria-describedby={headingId}>

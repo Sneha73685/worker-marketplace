@@ -397,7 +397,7 @@ describe('the customer’s name, for the worker', () => {
 
 const COMPLETED: WorkerJob = {
   id: 'req-9', description: 'Fan', categoryId: 'electrical', zoneId: 'koramangala', budget: null, urgency: null, status: 'COMPLETED',
-  createdAt: 't0', requestedAt: 't1', acceptedAt: 't2', completedAt: 't3', cancelledAt: null,
+  createdAt: 't0', requestedAt: 't1', acceptedAt: 't2', completedAt: 't3', cancelledAt: null, rating: null,
 }
 
 describe('job history', () => {

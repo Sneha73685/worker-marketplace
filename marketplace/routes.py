@@ -59,6 +59,15 @@ controls in docs/marketplace.md exist.
 [W] POST  /api/marketplace/service-requests/<request_id>/decline          worker:   REQUESTED -> OPEN
 [W] POST  /api/marketplace/service-requests/<request_id>/complete         worker:   ACCEPTED -> COMPLETED
 [W] GET   /api/marketplace/workers/<worker_id>/service-requests           own REQUESTED/ACCEPTED requests
+[C] GET   /api/marketplace/service-requests/<request_id>/assignment       own request's assigned worker; their contact
+                                                                          phone once an accepted job's worker consented (M8)
+[W] GET   /api/marketplace/workers/<worker_id>/service-requests/<request_id>/customer
+                                                                          the customer's name for an own accepted,
+                                                                          consented job (M8)
+[W] GET   /api/marketplace/workers/<worker_id>/jobs                       own job history (M8), each job with its
+                                                                          customer's rating or null (M9)
+[C] POST  /api/marketplace/service-requests/<request_id>/rating           rate an own COMPLETED request, once (M9)
+[C] GET   /api/marketplace/service-requests/<request_id>/rating           an own request's rating and can_rate (M9)
     GET   /api/marketplace/dev/demo-workers                               DEVELOPMENT: the seeded demo profiles only
                                                                           (404 unless MARKETPLACE_DEV_ENDPOINTS=1)
 
@@ -88,8 +97,8 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from marketplace import auth, db, demo_seed, lifecycle, security
 from marketplace.recommender import FEATURE_SET, RecommenderContext, request_snapshot
 from marketplace.validation import (
-    ValidationError, canonical_login_phone, normalize_login_phone, require_role, validate_customer, validate_password,
-    validate_worker,
+    ValidationError, canonical_login_phone, normalize_login_phone, normalize_rating_comment, require_role,
+    validate_customer, validate_password, validate_rating_score, validate_worker,
 )
 
 marketplace_bp = Blueprint("marketplace", __name__, url_prefix="/api/marketplace")
@@ -173,7 +182,8 @@ RECOMMENDER_CONFIG_KEY = "MARKETPLACE_RECOMMENDER"
 CUSTOMER_ENDPOINTS = frozenset(f"marketplace.{name}" for name in (
     "get_customer", "list_customer_service_requests", "create_service_request", "get_service_request_by_key",
     "get_service_request", "update_service_request", "cancel_service_request", "create_recommendations",
-    "get_recommendations", "request_worker", "get_service_request_assignment",
+    "get_recommendations", "request_worker", "get_service_request_assignment", "create_service_request_rating",
+    "get_service_request_rating",
 ))
 
 # The worker endpoints: the profile, inbox and action routes need a
@@ -1472,14 +1482,96 @@ def list_worker_jobs(worker_id: str):
     """The signed-in worker's own job history: COMPLETED requests and
     requests CANCELLED while assigned to them, most recently finished first
     (db.list_worker_job_history; WORKER_JOB_HISTORY_FIELDS only -- no
-    customer id, name or phone). Another worker's id is the 404 an unknown
-    one gets."""
+    customer id, name or phone), each with its customer's `rating`
+    (Marketplace M9): {score, comment, created_at} on a rated COMPLETED job,
+    null otherwise. Another worker's id is the 404 an unknown one gets. One
+    read snapshot; nothing written."""
     _require_own_worker_id(worker_id)
     db.init_db()
     with db.transaction() as conn:
+        db.begin_read(conn)
         _worker_or_404(conn, worker_id)
         jobs = db.list_worker_job_history(conn, worker_id)
+        ratings = db.list_worker_job_ratings(conn, worker_id)
+    for job in jobs:
+        rating = ratings.get(job["id"]) if job["status"] == lifecycle.COMPLETED else None
+        job["rating"] = _rating_fields(rating)
     return jsonify({"worker_id": worker_id, "count": len(jobs), "jobs": jobs})
+
+
+# Ratings (Marketplace M9) ---------------------------------------------------
+
+# A rating body is {"score": 1-5, "comment"?: string | null}; these are the
+# marketplace's own fields, refused as read_only_field.
+RATING_FIELDS = ("score", "comment")
+RATING_READ_ONLY = ("request_id", "customer_id", "worker_id", "created_at", "status")
+
+
+def _rating_body() -> tuple[int, str | None]:
+    """The validated score and normalized comment, checked before any
+    database access -- so a malformed body is the same 400 whoever's
+    request it names, and reveals nothing about it. Messages never echo the
+    comment."""
+    body = _json_object()
+    _reject_unknown_fields(body, RATING_FIELDS, RATING_READ_ONLY)
+    _require_fields(body, ("score",))
+    validate_rating_score(body["score"])
+    return body["score"], normalize_rating_comment(body.get("comment"))
+
+
+def _rating_fields(rating: dict | None) -> dict | None:
+    """A rating as the API shows it, to the customer who gave it and the
+    worker it is about: its score, comment and time -- never who gave it."""
+    return None if rating is None else {field: rating[field] for field in ("score", "comment", "created_at")}
+
+
+def _rating_json(service_request: dict, rating: dict | None) -> dict:
+    """A request's rating as its customer sees it: no customer or worker
+    id. `can_rate` only while COMPLETED and unrated."""
+    return {
+        "request_id": service_request["id"],
+        "status": service_request["status"],
+        "rating": _rating_fields(rating),
+        "can_rate": service_request["status"] == lifecycle.COMPLETED and rating is None,
+    }
+
+
+@marketplace_bp.post("/service-requests/<request_id>/rating")
+@require_account("customer")
+def create_service_request_rating(request_id: str):
+    """The signed-in customer rates their own COMPLETED request: 201 with
+    the stored rating; 200 with the original, unchanged, for an identical
+    retry (same score and normalized comment); 409 rating_already_submitted
+    for a different one -- a rating is never overwritten. 409
+    request_not_completed for any other status; another customer's request
+    is the 404 a nonexistent one gets. The customer and worker come from the
+    request, never the body. Ownership, the status check, the duplicate
+    check and the insert share one BEGIN IMMEDIATE transaction. Never
+    retried here."""
+    score, comment = _rating_body()
+    db.init_db()
+    with db.transaction(immediate=True) as conn:
+        service_request = _owned_service_request_or_404(conn, request_id)
+        rating, created = db.submit_rating(conn, request_id, _current_customer_id(), score=score, comment=comment)
+    response = jsonify(_rating_json(service_request, rating))
+    if not created:
+        return response, 200
+    response.headers["Location"] = url_for(".get_service_request_rating", request_id=request_id)
+    return response, 201
+
+
+@marketplace_bp.get("/service-requests/<request_id>/rating")
+@require_account("customer")
+def get_service_request_rating(request_id: str):
+    """The signed-in customer's own request's rating (null if none yet) and
+    whether it can be rated now. Another customer's request is the 404 a
+    nonexistent one gets. One read snapshot; nothing written."""
+    db.init_db()
+    with db.transaction() as conn:
+        db.begin_read(conn)
+        service_request = _owned_service_request_or_404(conn, request_id)
+        rating = db.get_rating_for_customer(conn, request_id, _current_customer_id())
+    return jsonify(_rating_json(service_request, rating))
 
 
 # Development ----------------------------------------------------------------
@@ -1518,6 +1610,7 @@ _only("/workers/<worker_id>/service-requests", ("GET",))
 _only("/service-requests/<request_id>/assignment", ("GET",))
 _only("/workers/<worker_id>/service-requests/<request_id>/customer", ("GET",))
 _only("/workers/<worker_id>/jobs", ("GET",))
+_only("/service-requests/<request_id>/rating", ("GET", "POST"))
 _only("/dev/demo-workers", ("GET",))
 _only("/auth/signup", ("POST",))
 _only("/auth/login", ("POST",))

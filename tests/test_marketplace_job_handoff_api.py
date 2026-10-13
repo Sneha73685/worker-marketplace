@@ -560,7 +560,8 @@ def test_job_history_has_no_customer_identifying_fields(customer, worker):
     request = _accepted(customer, worker)
     _act(worker, request, "complete")
     (job,) = _ok(_jobs(worker))["jobs"]
-    assert set(job) == set(db.WORKER_JOB_HISTORY_FIELDS)
+    assert set(job) == set(db.WORKER_JOB_HISTORY_FIELDS) | {"rating"}  # Marketplace M9's rating, null until rated
+    assert job["rating"] is None
     assert job["description"] == "Ceiling fan sparks" and job["status"] == "COMPLETED"
     assert customer[1]["id"] not in job.values()
     assert customer[1]["name"] not in job.values() and customer[1]["phone"] not in job.values()
