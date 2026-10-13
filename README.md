@@ -341,21 +341,36 @@ the legacy-URL redirects.
 
 ## Testing
 
-Validated state as of Marketplace M6:
+Validated state as of Marketplace M8 (commit `f28eb02`, pushed to
+`origin/main`):
 
-- **3754 Python tests passing** (`pytest`, 96 test files under `tests/`).
-- **Leakage suite: 9/9 passing** (`tests/test_no_leakage_imports.py`,
-  mechanically enforcing the architecture boundaries above).
-- **Frontend unit tests passing**: 267 Vitest tests in 10 files (`npm test`).
-- **Frontend TypeScript build passing** (`npx tsc -b`).
-- **Vite production build passing** (`npm run build`).
-- **1 pre-existing oxlint warning** (`npm run lint`) — a
-  `react(only-export-components)` fast-refresh warning on a file that
-  intentionally exports both a component and shared constants; not an
-  error.
+- **3852 Python tests passing** (`pytest tests -q`, 98 test files under
+  `tests/`).
+- **Marketplace and leakage tests: 1780 passing**
+  (`pytest tests/test_marketplace_*.py tests/test_no_leakage_imports.py`);
+  the leakage suite (`tests/test_no_leakage_imports.py`, 9 tests) mechanically
+  enforces the architecture boundaries above.
+- **Frontend unit tests passing**: 694 Vitest tests in 18 files
+  (`npx vitest run`).
+- **Frontend TypeScript and Vite production build passing**
+  (`npm run build`, which runs `tsc -b`); the existing large-chunk warning
+  remains.
+- **1 pre-existing oxlint warning, 0 errors** (`npm run lint`) — a
+  `react(only-export-components)` fast-refresh warning in
+  `src/app/theme.tsx:80`, which exports both the `ThemeProvider` component
+  and its `useTheme` hook.
+- **Marketplace M8 browser check, by hand** — verified: the consent panel
+  shows the worker's current profile phone, and dismissing it leaves the
+  request pending without sending an accept request. **Not yet verified in
+  a browser** (covered only by the automated tests above): a successful
+  acceptance with the customer's and worker's disclosures; recovery when
+  the phone changes during consent; completed and cancelled job history;
+  network-failure, backend-outage and session-loss recovery; and the
+  legacy acceptance without contact sharing (needs a safe pre-ledger
+  fixture).
 - **Live backend smoke test** — `demo/app.py` serving real responses on
   every endpoint above to the frontend's live stages; last run for the
-  research-console release, not repeated for Marketplace M6.
+  research-console release, not repeated for Marketplace M6–M8.
 
 These are the counts as of this release; treat them as the validation
 snapshot at release time, not a hard-coded invariant — they will change as

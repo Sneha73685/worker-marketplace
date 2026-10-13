@@ -1695,6 +1695,18 @@ records and endpoints above, not on simulated research tasks:
   lost-session handling on the Marketplace, Your requests and Your profile
   pages; and recovery that keeps saved and pending records on inconclusive
   failures (see "Account pages (Marketplace M7)").
+- Marketplace M8: accepted-job handoff. Acceptance requires the worker's
+  explicit consent to share their profile contact phone, recorded per
+  worker-request attempt (`marketplace/schema_handoff.sql`, additive) in the
+  same transaction as the acceptance and its `accepted` event; a phone that
+  changed after it was shown is refused with 409 `contact_phone_changed`,
+  nothing changed, and needs fresh consent. The customer sees the assigned
+  worker and, while the consented attempt is ACCEPTED, their contact phone;
+  the worker sees the customer's name for that job, and their own history
+  of completed jobs and jobs cancelled while assigned. Assignments made
+  before the Marketplace M6 ledger are accepted without contact sharing.
+  The frontend recovers from ambiguous acceptance outcomes (see
+  "Accepted-job handoff API (Marketplace M8)").
 
 **Not built / accepted limitations.**
 - **Account-less and disabled workers** stay in the recommendation pool
@@ -1703,8 +1715,9 @@ records and endpoints above, not on simulated research tasks:
   phone, not the account's login phone.
 - Phone verification: a registered phone proves nothing, and signup's 409
   reveals that a phone is registered.
-- Assigned workers see the request's `customer_id` (never the customer's
-  phone).
+- Assigned workers see the request's `customer_id`, and since Marketplace
+  M8 the customer's name for an accepted, consented job — never the
+  customer's phone.
 - Password change and recovery, account deletion and data export.
 - Payments and ratings.
 - Marketplace-derived ranking statistics: the ranker still uses synthetic
